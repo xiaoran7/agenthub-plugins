@@ -1,0 +1,565 @@
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { pathToFileURL } from "node:url";
+
+const PLUGIN_NAME = "agenthub-gemini-cli-acp";
+const PLUGIN_VERSION = "1.0.1";
+
+function homeDir() {
+  return process.env.GEMINI_CLI_HOME || process.env.USERPROFILE || process.env.HOME || os.homedir();
+}
+
+function geminiRoot() {
+  return path.join(homeDir(), ".gemini");
+}
+
+function toPrefixedId(id) {
+  if (!id) return "";
+  return id.startsWith("gemini_") ? id : `gemini_${id}`;
+}
+
+function toNativeId(id) {
+  if (!id) return "";
+  return id.startsWith("gemini_") ? id.slice(7) : id;
+}
+
+function parseNpmCmdTarget(cmdPath) {
+  try {
+    const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
+    const patterns = [
+      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+    ];
+    for (const re of patterns) {
+      const match = re.exec(content);
+      if (!match) continue;
+      const rel = match[1].replace(/^[\\/]+/, "").replace(/\\/g, path.sep);
+      const candidate = path.resolve(path.dirname(cmdPath), rel);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    }
+  } catch {
+    // fall through to cmd shell wrapper
+  }
+  return null;
+}
+
+export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    const jsTarget = parseNpmCmdTarget(bin);
+    if (jsTarget) {
+      return {
+        command: process.execPath,
+        args: [jsTarget, ...args],
+        options: { windowsHide: true },
+      };
+    }
+    const unsafe = /[\r\n&|<>^%!"']/;
+    for (const arg of args) {
+      if (unsafe.test(String(arg))) {
+        throw new Error("Unsafe shell metacharacter in Windows command argument");
+      }
+    }
+    return {
+      command: bin,
+      args,
+      options: { shell: true, windowsHide: true },
+    };
+  }
+  return {
+    command: bin,
+    args,
+    options: {},
+  };
+}
+
+function discoverGeminiBinary() {
+  const override = (process.env.GEMINI_BINARY || "").trim();
+  if (override) {
+    return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
+  }
+  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  const candidates = [
+    path.join(home, ".local", "bin", "gemini"),
+    path.join(home, ".local", "bin", "gemini.exe"),
+    path.join(home, "AppData", "Roaming", "npm", "gemini.cmd"),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+  }
+  const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of pathEnv) {
+    for (const ext of exts) {
+      const full = path.join(dir, `gemini${ext}`);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+    }
+  }
+  return null;
+}
+
+function readJsonSafe(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function parseProjectCwd(projectDir) {
+  const rootFile = path.join(projectDir, ".project_root");
+  if (fs.existsSync(rootFile)) {
+    try {
+      const txt = fs.readFileSync(rootFile, "utf8").trim();
+      if (txt) return txt;
+    } catch {
+      // ignore
+    }
+  }
+  const projectsJson = readJsonSafe(path.join(geminiRoot(), "projects.json"));
+  const hash = path.basename(projectDir);
+  if (projectsJson?.projects && typeof projectsJson.projects === "object") {
+    for (const [p, h] of Object.entries(projectsJson.projects)) {
+      if (h === hash) return p;
+    }
+  }
+  return homeDir();
+}
+
+function parseChatFile(filePath) {
+  const raw = fs.readFileSync(filePath, "utf8");
+  let sessionId = path.basename(filePath, path.extname(filePath));
+  let messages = [];
+  if (filePath.endsWith(".jsonl")) {
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      let val;
+      try {
+        val = JSON.parse(t);
+      } catch {
+        continue;
+      }
+      if (val.sessionId) sessionId = String(val.sessionId);
+      const arr = val.messages || val.$set?.messages;
+      if (Array.isArray(arr)) messages.push(...arr);
+      else if (val.type) messages.push(val);
+    }
+  } else {
+    try {
+      const val = JSON.parse(raw);
+      if (val.sessionId) sessionId = String(val.sessionId);
+      if (Array.isArray(val.messages)) messages = val.messages;
+    } catch {
+      return null;
+    }
+  }
+  return { sessionId, messages };
+}
+
+function extractText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((c) => (typeof c === "string" ? c : c?.text || ""))
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (content && typeof content === "object" && typeof content.text === "string") {
+    return content.text;
+  }
+  return "";
+}
+
+function discoverSessions() {
+  const tmpRoot = path.join(geminiRoot(), "tmp");
+  if (!fs.existsSync(tmpRoot) || !fs.statSync(tmpRoot).isDirectory()) return [];
+
+  const seen = new Map();
+  for (const proj of fs.readdirSync(tmpRoot, { withFileTypes: true })) {
+    if (!proj.isDirectory()) continue;
+    const projDir = path.join(tmpRoot, proj.name);
+    const chatsDir = path.join(projDir, "chats");
+    if (!fs.existsSync(chatsDir) || !fs.statSync(chatsDir).isDirectory()) continue;
+    const cwd = parseProjectCwd(projDir);
+    for (const file of fs.readdirSync(chatsDir, { withFileTypes: true })) {
+      if (!file.isFile()) continue;
+      if (!file.name.startsWith("session-") || (!file.name.endsWith(".json") && !file.name.endsWith(".jsonl"))) {
+        continue;
+      }
+      const fullPath = path.join(chatsDir, file.name);
+      const parsed = parseChatFile(fullPath);
+      if (!parsed || !parsed.sessionId) continue;
+
+      let title = null;
+      let model = null;
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let cachedTokens = 0;
+      let requests = 0;
+      let lastMs = Math.floor(fs.statSync(fullPath).mtimeMs || 0);
+
+      for (const m of parsed.messages) {
+        const ts = m.timestamp ? Date.parse(m.timestamp) : 0;
+        if (Number.isFinite(ts) && ts > lastMs) lastMs = ts;
+        if (m.type === "user" && !title) {
+          const t = extractText(m.content).trim();
+          if (t) title = t.slice(0, 120);
+        }
+        if (m.type === "gemini") {
+          if (m.model) model = String(m.model);
+          if (m.tokens && typeof m.tokens === "object") {
+            requests += 1;
+            const rawIn = Number(m.tokens.input || 0);
+            const cached = Number(m.tokens.cached || 0);
+            const out = Number(m.tokens.output || 0) + Number(m.tokens.thoughts || 0);
+            inputTokens += Math.max(0, rawIn - cached);
+            cachedTokens += cached;
+            outputTokens += out;
+          }
+        }
+      }
+      const prefixed = toPrefixedId(parsed.sessionId);
+      const existing = seen.get(prefixed);
+      if (!existing || lastMs >= (existing.last_activity_at_ms || 0)) {
+        seen.set(prefixed, {
+          id: prefixed,
+          cwd,
+          title,
+          model,
+          prompt_tokens: inputTokens,
+          completion_tokens: outputTokens,
+          total_tokens: inputTokens + outputTokens,
+          cache_read_tokens: cachedTokens,
+          context_used_tokens: inputTokens + cachedTokens,
+          context_window_tokens: 1_000_000,
+          request_count: Math.max(1, requests),
+          last_activity_at_ms: lastMs,
+          resumable: Boolean(discoverGeminiBinary()),
+          status: { type: "idle" },
+        });
+      }
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) => (b.last_activity_at_ms || 0) - (a.last_activity_at_ms || 0));
+}
+
+function loadHistory(sessionId) {
+  const nativeId = toNativeId(sessionId);
+  const tmpRoot = path.join(geminiRoot(), "tmp");
+  if (!fs.existsSync(tmpRoot)) return [];
+
+  let target = null;
+  for (const proj of fs.readdirSync(tmpRoot, { withFileTypes: true })) {
+    if (!proj.isDirectory()) continue;
+    const chatsDir = path.join(tmpRoot, proj.name, "chats");
+    if (!fs.existsSync(chatsDir)) continue;
+    for (const file of fs.readdirSync(chatsDir, { withFileTypes: true })) {
+      if (!file.isFile()) continue;
+      if (!file.name.startsWith("session-") || (!file.name.endsWith(".json") && !file.name.endsWith(".jsonl"))) {
+        continue;
+      }
+      const parsed = parseChatFile(path.join(chatsDir, file.name));
+      if (parsed && parsed.sessionId === nativeId) {
+        target = parsed;
+        break;
+      }
+    }
+    if (target) break;
+  }
+  if (!target) return [];
+
+  const items = [];
+  let idx = 0;
+  for (const m of target.messages) {
+    if (m.type === "user") {
+      const text = extractText(m.content).trim();
+      if (text) {
+        idx += 1;
+        items.push({ id: `gem_hist_${idx}`, type: "userMessage", text });
+      }
+    } else if (m.type === "gemini") {
+      if (Array.isArray(m.thoughts)) {
+        for (const th of m.thoughts) {
+          const text = String(th?.description || th?.subject || th || "").trim();
+          if (text) {
+            idx += 1;
+            items.push({ id: `gem_hist_${idx}`, type: "thinking", text });
+          }
+        }
+      }
+      if (Array.isArray(m.toolCalls)) {
+        for (const tc of m.toolCalls) {
+          idx += 1;
+          items.push({
+            id: `gem_hist_${idx}`,
+            type: "commandExecution",
+            command: String(tc?.name || tc?.displayName || "tool"),
+            output: typeof tc?.resultDisplay === "string" ? tc.resultDisplay : "",
+            status: String(tc?.status || "completed"),
+          });
+        }
+      }
+      const text = extractText(m.content).trim();
+      if (text) {
+        idx += 1;
+        items.push({ id: `gem_hist_${idx}`, type: "agentMessage", text });
+      }
+    }
+  }
+  return items;
+}
+
+function listModels() {
+  const root = geminiRoot();
+  const seen = new Set();
+  const models = [];
+  const add = (id, source) => {
+    const clean = String(id || "").trim();
+    if (!clean || seen.has(clean.toLowerCase())) return;
+    seen.add(clean.toLowerCase());
+    models.push({
+      id: clean,
+      name: clean,
+      display_name: clean,
+      supports_1m: true,
+      upstream_provider: source,
+    });
+  };
+  const settings = readJsonSafe(path.join(root, "settings.json"));
+  if (settings) {
+    const m = typeof settings.model === "string" ? settings.model : settings.model?.name;
+    add(m, "gemini-settings");
+  }
+  const envFile = path.join(root, ".env");
+  if (fs.existsSync(envFile)) {
+    try {
+      for (const line of fs.readFileSync(envFile, "utf8").split(/\r?\n/)) {
+        const match = /^GEMINI_MODEL\s*=\s*(.+)$/.exec(line.trim());
+        if (match) add(match[1].replace(/^['"]|['"]$/g, ""), "gemini-env");
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return models;
+}
+
+function writeOut(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\n");
+}
+
+function sendResult(id, result) {
+  writeOut({ jsonrpc: "2.0", id, result });
+}
+
+function sendError(id, code, message) {
+  writeOut({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+let childProc = null;
+let childInitialized = false;
+let childNextId = 1;
+const childPending = new Map();
+const hostPermissions = new Map();
+
+function ensureGeminiChild() {
+  if (childProc && !childProc.killed && childProc.exitCode === null) {
+    return childProc;
+  }
+  const bin = discoverGeminiBinary();
+  if (!bin) throw new Error("gemini CLI 未在 PATH 或 ~/.local/bin 中找到");
+  const spec = resolveSpawnSpec(bin, ["--experimental-acp"]);
+  childProc = spawn(spec.command, spec.args, { stdio: ["pipe", "pipe", "ignore"], ...spec.options });
+  childInitialized = false;
+
+  const rl = readline.createInterface({ input: childProc.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (msg.id !== undefined && msg.method === undefined) {
+      const p = childPending.get(String(msg.id));
+      if (p) {
+        childPending.delete(String(msg.id));
+        if (msg.error) p.reject(new Error(msg.error.message || "gemini_acp_error"));
+        else p.resolve(msg.result ?? null);
+      }
+      return;
+    }
+    if (msg.method === "session/update" && msg.params?.sessionId) {
+      msg.params.sessionId = toPrefixedId(String(msg.params.sessionId));
+      writeOut(msg);
+      return;
+    }
+    if (msg.method === "session/request_permission") {
+      const hostReqId = `gemperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      hostPermissions.set(hostReqId, msg.id);
+      if (msg.params?.sessionId) msg.params.sessionId = toPrefixedId(String(msg.params.sessionId));
+      writeOut({ ...msg, id: hostReqId });
+    }
+  });
+  childProc.on("exit", () => {
+    for (const [, p] of childPending.entries()) p.reject(new Error("gemini_acp_exited"));
+    childPending.clear();
+    childProc = null;
+    childInitialized = false;
+  });
+  return childProc;
+}
+
+function childRequest(method, params) {
+  const proc = ensureGeminiChild();
+  const id = childNextId++;
+  return new Promise((resolve, reject) => {
+    childPending.set(String(id), { resolve, reject });
+    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+  });
+}
+
+async function ensureChildInit() {
+  ensureGeminiChild();
+  if (childInitialized) return;
+  await childRequest("initialize", {
+    protocolVersion: "1.0",
+    clientInfo: { name: "AgentHub", version: "2.8.0" },
+    clientCapabilities: {},
+  });
+  childInitialized = true;
+}
+
+async function handleRequest(msg) {
+  const { id, method, params = {} } = msg;
+  try {
+    switch (method) {
+      case "initialize": {
+        sendResult(id, {
+          protocolVersion: "1.0",
+          agentInfo: { name: PLUGIN_NAME, version: PLUGIN_VERSION },
+          agentCapabilities: { loadSession: true },
+          capabilities: {
+            discover: true,
+            launch: true,
+            resume: true,
+            models: true,
+            history: true,
+            approvals: true,
+          },
+        });
+        break;
+      }
+      case "agenthub/probe": {
+        const bin = discoverGeminiBinary();
+        let version = null;
+        if (bin) {
+          const probeSpec = resolveSpawnSpec(bin, ["--version"]);
+          const out = spawnSync(probeSpec.command, probeSpec.args, { encoding: "utf8", timeout: 2500, ...probeSpec.options });
+          if (out.status === 0) version = (out.stdout || "").trim().slice(0, 80) || null;
+        }
+        sendResult(id, {
+          available: Boolean(bin),
+          binary_path: bin,
+          version,
+          error: bin ? null : "gemini CLI 未在 PATH 或 ~/.local/bin 中找到",
+        });
+        break;
+      }
+      case "agenthub/discover": {
+        sendResult(id, { sessions: discoverSessions() });
+        break;
+      }
+      case "agenthub/models": {
+        sendResult(id, { models: listModels() });
+        break;
+      }
+      case "agenthub/history": {
+        sendResult(id, { items: loadHistory(String(params.sessionId || "")) });
+        break;
+      }
+      case "session/new": {
+        await ensureChildInit();
+        const res = await childRequest("session/new", params);
+        const sid = res?.sessionId ? toPrefixedId(String(res.sessionId)) : "";
+        sendResult(id, { ...res, sessionId: sid });
+        break;
+      }
+      case "session/load": {
+        await ensureChildInit();
+        const nextParams = { ...params, sessionId: toNativeId(String(params.sessionId || "")) };
+        const res = await childRequest("session/load", nextParams);
+        sendResult(id, { ...res, sessionId: toPrefixedId(nextParams.sessionId) });
+        break;
+      }
+      case "session/prompt": {
+        await ensureChildInit();
+        const nextParams = { ...params, sessionId: toNativeId(String(params.sessionId || "")) };
+        const res = await childRequest("session/prompt", nextParams);
+        sendResult(id, res);
+        break;
+      }
+      default: {
+        sendError(id, -32601, `Method not found: ${method}`);
+      }
+    }
+  } catch (err) {
+    sendError(id, -32000, err instanceof Error ? err.message : String(err));
+  }
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+
+if (isMain) {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (msg.id !== undefined && msg.method === undefined) {
+      const childReqId = hostPermissions.get(String(msg.id));
+      if (childReqId !== undefined && childProc && !childProc.killed) {
+        hostPermissions.delete(String(msg.id));
+        childProc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: childReqId, result: msg.result }) + "\n");
+      }
+      return;
+    }
+    if (msg.method === "session/cancel") {
+      if (childProc && !childProc.killed) {
+        const nextParams = { ...(msg.params || {}), sessionId: toNativeId(String(msg.params?.sessionId || "")) };
+        childProc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n");
+      }
+      return;
+    }
+    if (msg.id !== undefined && msg.method) {
+      void handleRequest(msg);
+    }
+  });
+
+  rl.on("close", () => {
+    if (childProc && !childProc.killed) {
+      try {
+        childProc.kill();
+      } catch {
+        // ignore
+      }
+    }
+    process.exit(0);
+  });
+}

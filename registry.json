@@ -1,0 +1,183 @@
+{
+  "schema_version": 1,
+  "name": "AgentHub Official Plugins",
+  "generated_at": "2026-11-20T00:00:00.000Z",
+  "plugins": [
+    {
+      "id": "gemini_cli",
+      "name": "Gemini CLI",
+      "display_name": "Google Gemini CLI",
+      "version": "1.0.1",
+      "category": "agent",
+      "description": "Google Gemini CLI ACP 适配插件，支持本地对话发现、历史读取与官方 --experimental-acp 协议代理",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/gemini-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "gemini_",
+      "icon": "icon.svg",
+      "aliases": [
+        "gemini"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "gemini"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/gemini-cli/adapter.mjs",
+          "sha256": "c8efab9872bf9a0bc4690c1c7a0a454d8e49cba0f9694289fc0e58f179b6f73d",
+          "size": 17996
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/gemini-cli/icon.svg",
+          "sha256": "c2f54ebaa4c3b9191c6a07f7b0c66bc78e4abe486003dc564469cf650672663e",
+          "size": 921
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/gemini-cli/plugin.json",
+          "sha256": "dc8f0622a787fa643bc869aa29c13f1d2b7ed9b2f63df6c1c7aab1dbd13ff6ef",
+          "size": 861
+        }
+      ]
+    },
+    {
+      "id": "grok_build",
+      "name": "Grok",
+      "display_name": "xAI Grok Build",
+      "version": "1.0.1",
+      "category": "agent",
+      "description": "xAI Grok Build ACP 适配插件，支持本地会话扫描、历史读取与流式远程对话",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/grok-build",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "grok_",
+      "icon": "icon.svg",
+      "aliases": [
+        "grok",
+        "grokbuild"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "grok"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/grok-build/adapter.mjs",
+          "sha256": "1d46e833d523006a9c66a82f9af500aa75277a699632caeafe4d7575d1f1a9a7",
+          "size": 16711
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/grok-build/icon.svg",
+          "sha256": "89eb7de9f0d02a41cfecd9109e253d7fd3529e27467dee4254faa67f3ac21451",
+          "size": 372
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/grok-build/plugin.json",
+          "sha256": "e3eb81d88292851c2241faa0e1eb0808db29a2732e879dcce676d9d08ea8532a",
+          "size": 841
+        }
+      ]
+    },
+    {
+      "id": "zcode",
+      "name": "ZCode",
+      "display_name": "ZCode Agent",
+      "version": "1.0.1",
+      "category": "agent",
+      "description": "ZCode / OpenCode ACP 适配插件，支持本地 SQLite 会话发现、历史回放、模型列表与双向审批",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/zcode",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "zcode_",
+      "session_prefixes": [
+        "zcode_",
+        "sess_"
+      ],
+      "icon": "icon.png",
+      "aliases": [
+        "opencode",
+        "z_code"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "zcode.cjs",
+          "zcode",
+          "node"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/zcode/adapter.mjs",
+          "sha256": "631050cdcdadff60b3f43837ac3a2a6af7132faab10326add8457ce853f5f669",
+          "size": 26054
+        },
+        {
+          "path": "icon.png",
+          "url": "plugins/zcode/icon.png",
+          "sha256": "df3aba17ddb55b9cfb21f1f30d11fde7ea93d3193c40b3d6433cf684af942b99",
+          "size": 8170
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/zcode/plugin.json",
+          "sha256": "4423e20aab9b3693bd9b2117d2c48671a61a05743a0a11c12c0774a744f8c9d0",
+          "size": 938
+        }
+      ]
+    }
+  ]
+}

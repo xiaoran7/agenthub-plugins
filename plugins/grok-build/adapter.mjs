@@ -1,0 +1,531 @@
+import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { pathToFileURL } from "node:url";
+
+const PLUGIN_NAME = "agenthub-grok-build-acp";
+const PLUGIN_VERSION = "1.0.1";
+
+function homeDir() {
+  return process.env.USERPROFILE || process.env.HOME || os.homedir();
+}
+
+function discoverGrokHome() {
+  const override = (process.env.GROK_HOME || "").trim();
+  return override || path.join(homeDir(), ".grok");
+}
+
+function toPrefixedId(id) {
+  if (!id) return "";
+  return id.startsWith("grok_") ? id : `grok_${id}`;
+}
+
+function toNativeId(id) {
+  if (!id) return "";
+  return id.startsWith("grok_") ? id.slice(5) : id;
+}
+
+function parseNpmCmdTarget(cmdPath) {
+  try {
+    const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
+    const patterns = [
+      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+    ];
+    for (const re of patterns) {
+      const match = re.exec(content);
+      if (!match) continue;
+      const rel = match[1].replace(/^[\\/]+/, "").replace(/\\/g, path.sep);
+      const candidate = path.resolve(path.dirname(cmdPath), rel);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    }
+  } catch {
+    // fall through to cmd shell wrapper
+  }
+  return null;
+}
+
+export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    const jsTarget = parseNpmCmdTarget(bin);
+    if (jsTarget) {
+      return {
+        command: process.execPath,
+        args: [jsTarget, ...args],
+        options: { windowsHide: true },
+      };
+    }
+    const unsafe = /[\r\n&|<>^%!"']/;
+    for (const arg of args) {
+      if (unsafe.test(String(arg))) {
+        throw new Error("Unsafe shell metacharacter in Windows command argument");
+      }
+    }
+    return {
+      command: bin,
+      args,
+      options: { shell: true, windowsHide: true },
+    };
+  }
+  return {
+    command: bin,
+    args,
+    options: {},
+  };
+}
+
+function discoverGrokBinary() {
+  const override = (process.env.GROK_BINARY || "").trim();
+  if (override) {
+    return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
+  }
+  const home = homeDir();
+  const candidates = [
+    path.join(home, ".local", "bin", "grok"),
+    path.join(home, ".local", "bin", "grok.exe"),
+    path.join(home, ".local", "bin", "grok.cmd"),
+    path.join(home, "AppData", "Roaming", "npm", "grok.cmd"),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+  }
+  const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of pathEnv) {
+    for (const ext of exts) {
+      const full = path.join(dir, `grok${ext}`);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+    }
+  }
+  return null;
+}
+
+function readJsonSafe(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function parseTimeMs(str) {
+  if (!str) return 0;
+  const ms = Date.parse(str);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function discoverSessions() {
+  const grokHome = discoverGrokHome();
+  const sessionsDir = path.join(grokHome, "sessions");
+  if (!fs.existsSync(sessionsDir) || !fs.statSync(sessionsDir).isDirectory()) return [];
+
+  const activeSet = new Set();
+  const activeArr = readJsonSafe(path.join(grokHome, "active_sessions.json"));
+  if (Array.isArray(activeArr)) {
+    for (const item of activeArr) {
+      if (item?.session_id) activeSet.add(String(item.session_id));
+    }
+  }
+
+  const out = [];
+  for (const group of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
+    if (!group.isDirectory()) continue;
+    const groupDir = path.join(sessionsDir, group.name);
+    let groupCwd = "";
+    const cwdMarker = path.join(groupDir, ".cwd");
+    if (fs.existsSync(cwdMarker)) {
+      try {
+        groupCwd = fs.readFileSync(cwdMarker, "utf8").trim();
+      } catch {
+        // ignore
+      }
+    }
+    for (const child of fs.readdirSync(groupDir, { withFileTypes: true })) {
+      if (!child.isDirectory()) continue;
+      const summaryPath = path.join(groupDir, child.name, "summary.json");
+      const summary = readJsonSafe(summaryPath);
+      if (!summary) continue;
+      const rawId = String(summary.info?.id || child.name).trim();
+      if (!rawId) continue;
+      const cwd = String(summary.info?.cwd || groupCwd || ".").trim() || ".";
+      const timeMs =
+        parseTimeMs(summary.last_active_at) ||
+        parseTimeMs(summary.updated_at) ||
+        parseTimeMs(summary.created_at) ||
+        Math.floor(fs.statSync(summaryPath).mtimeMs || 0);
+      out.push({
+        id: toPrefixedId(rawId),
+        cwd,
+        title: typeof summary.generated_title === "string" ? summary.generated_title.trim().slice(0, 160) : null,
+        model: summary.current_model_id || null,
+        last_activity_at_ms: timeMs,
+        resumable: true,
+        status: { type: activeSet.has(rawId) ? "running" : "idle" },
+      });
+    }
+  }
+  out.sort((a, b) => (b.last_activity_at_ms || 0) - (a.last_activity_at_ms || 0));
+  return out.slice(0, 200);
+}
+
+function findSessionCwd(nativeId) {
+  const grokHome = discoverGrokHome();
+  const sessionsDir = path.join(grokHome, "sessions");
+  if (!fs.existsSync(sessionsDir)) return null;
+  for (const group of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
+    if (!group.isDirectory()) continue;
+    const summaryPath = path.join(sessionsDir, group.name, nativeId, "summary.json");
+    const summary = readJsonSafe(summaryPath);
+    if (summary?.info?.cwd) return String(summary.info.cwd);
+    const cwdMarker = path.join(sessionsDir, group.name, ".cwd");
+    if (fs.existsSync(cwdMarker)) {
+      try {
+        const val = fs.readFileSync(cwdMarker, "utf8").trim();
+        if (val) return val;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return null;
+}
+
+function findUpdatesFile(nativeId) {
+  const grokHome = discoverGrokHome();
+  const sessionsDir = path.join(grokHome, "sessions");
+  if (!fs.existsSync(sessionsDir)) return null;
+  for (const group of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
+    if (!group.isDirectory()) continue;
+    const updates = path.join(sessionsDir, group.name, nativeId, "updates.jsonl");
+    if (fs.existsSync(updates) && fs.statSync(updates).isFile()) return updates;
+  }
+  return null;
+}
+
+function loadHistory(sessionId) {
+  const nativeId = toNativeId(sessionId);
+  const updatesPath = findUpdatesFile(nativeId);
+  if (!updatesPath) return [];
+  const raw = fs.readFileSync(updatesPath, "utf8");
+  const lines = raw.split(/\r?\n/).filter(Boolean).slice(-600);
+  const items = [];
+  let idx = 0;
+  let assistantBuf = "";
+
+  const flushAssistant = () => {
+    const trimmed = assistantBuf.trim();
+    if (trimmed) {
+      idx += 1;
+      items.push({ id: `grok_hist_${idx}`, type: "agentMessage", text: trimmed });
+    }
+    assistantBuf = "";
+  };
+
+  for (const line of lines) {
+    let val;
+    try {
+      val = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const kind = val.type || val.role || "";
+    if (kind === "user" || val.role === "user") {
+      flushAssistant();
+      const text = String(val.text || val.data || val.content || "").trim();
+      if (text) {
+        idx += 1;
+        items.push({ id: `grok_hist_${idx}`, type: "userMessage", text });
+      }
+    } else if (kind === "text") {
+      assistantBuf += String(val.data || val.text || "");
+    } else if (kind === "end" || kind === "assistant") {
+      const endText = String(val.text || val.data || val.content || "");
+      if (endText && !assistantBuf) assistantBuf = endText;
+      flushAssistant();
+    } else if (kind === "tool_call") {
+      flushAssistant();
+      idx += 1;
+      items.push({
+        id: `grok_hist_${idx}`,
+        type: "commandExecution",
+        command: String(val.toolName || val.name || "tool"),
+        output: "",
+        status: "running",
+      });
+    } else if (kind === "tool_call_update") {
+      flushAssistant();
+      idx += 1;
+      items.push({
+        id: `grok_hist_${idx}`,
+        type: "commandExecution",
+        command: String(val.toolName || val.name || "tool"),
+        output: typeof val.output === "string" ? val.output : "",
+        status: String(val.status || "completed"),
+      });
+    }
+  }
+  flushAssistant();
+  return items;
+}
+
+function listModels() {
+  const grokHome = discoverGrokHome();
+  const seen = new Set();
+  const models = [];
+  const add = (id) => {
+    const clean = String(id || "").trim();
+    if (!clean || seen.has(clean.toLowerCase())) return;
+    seen.add(clean.toLowerCase());
+    models.push({ id: clean, name: clean, display_name: clean, upstream_provider: "grok-config" });
+  };
+  for (const cfgName of ["config.json", "settings.json"]) {
+    const val = readJsonSafe(path.join(grokHome, cfgName));
+    if (!val || typeof val !== "object") continue;
+    for (const k of ["model", "default_model", "current_model_id"]) add(val[k]);
+    if (Array.isArray(val.models)) {
+      for (const item of val.models) {
+        add(typeof item === "string" ? item : item?.id);
+      }
+    }
+  }
+  return models;
+}
+
+function writeOut(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\n");
+}
+
+function sendResult(id, result) {
+  writeOut({ jsonrpc: "2.0", id, result });
+}
+
+function sendError(id, code, message) {
+  writeOut({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+function sendUpdate(sessionId, update) {
+  writeOut({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId: toPrefixedId(sessionId), update },
+  });
+}
+
+const sessionState = new Map();
+
+function runGrokPrompt(nativeId, text, meta) {
+  const binary = discoverGrokBinary();
+  if (!binary) {
+    return Promise.reject(new Error("grok CLI 未找到，请先安装并配置在 PATH 或 ~/.local/bin"));
+  }
+  const st = sessionState.get(nativeId) || { cwd: ".", isNew: false };
+  const tmpFile = path.join(os.tmpdir(), `agenthub_grok_prompt_${crypto.randomUUID()}.txt`);
+  fs.writeFileSync(tmpFile, text, "utf8");
+  const args = st.isNew
+    ? ["--prompt-file", tmpFile, "--output-format", "streaming-json"]
+    : ["--resume", nativeId, "--prompt-file", tmpFile, "--output-format", "streaming-json"];
+  const model = meta?.model || st.model;
+  if (model) args.push("--model", String(model));
+
+  return new Promise((resolve, reject) => {
+    const spawnSpec = resolveSpawnSpec(binary, args);
+    const child = spawn(spawnSpec.command, spawnSpec.args, {
+      cwd: st.cwd && fs.existsSync(st.cwd) ? st.cwd : undefined,
+      stdio: ["ignore", "pipe", "pipe"],
+      ...spawnSpec.options,
+    });
+    st.child = child;
+    st.cancelled = false;
+    sessionState.set(nativeId, st);
+
+    let stderrBuf = "";
+    child.stderr.on("data", (chunk) => {
+      if (stderrBuf.length < 4096) stderrBuf += chunk.toString("utf8");
+    });
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      let val;
+      try {
+        val = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (val.type === "text" && typeof val.data === "string" && val.data) {
+        sendUpdate(nativeId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: val.data },
+        });
+      } else if (val.type === "tool_call") {
+        sendUpdate(nativeId, {
+          sessionUpdate: "tool_call",
+          toolCallId: String(val.id || "grok_tool"),
+          kind: "execute",
+          title: String(val.toolName || "Tool"),
+        });
+      } else if (val.type === "tool_call_update") {
+        sendUpdate(nativeId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: String(val.id || "grok_tool"),
+          status: String(val.status || "completed"),
+        });
+      }
+    });
+
+    const cleanup = () => {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore
+      }
+      if (st.child === child) st.child = null;
+    };
+
+    child.on("error", (err) => {
+      cleanup();
+      reject(err);
+    });
+
+    child.on("close", (code) => {
+      cleanup();
+      st.isNew = false;
+      if (st.cancelled) {
+        resolve({ stopReason: "cancelled" });
+      } else if (code === 0) {
+        resolve({ stopReason: "end_turn" });
+      } else {
+        reject(new Error(stderrBuf.trim() || `grok exited with code ${code}`));
+      }
+    });
+  });
+}
+
+async function handleRequest(msg) {
+  const { id, method, params = {} } = msg;
+  try {
+    switch (method) {
+      case "initialize": {
+        sendResult(id, {
+          protocolVersion: "1.0",
+          agentInfo: { name: PLUGIN_NAME, version: PLUGIN_VERSION },
+          agentCapabilities: { loadSession: true },
+          capabilities: {
+            discover: true,
+            launch: true,
+            resume: true,
+            models: true,
+            history: true,
+            approvals: false,
+          },
+        });
+        break;
+      }
+      case "agenthub/probe": {
+        const binary = discoverGrokBinary();
+        let version = null;
+        if (binary) {
+          const probeSpec = resolveSpawnSpec(binary, ["--version"]);
+          const out = spawnSync(probeSpec.command, probeSpec.args, { encoding: "utf8", timeout: 2500, ...probeSpec.options });
+          if (out.status === 0) version = (out.stdout || "").trim().slice(0, 80) || null;
+        }
+        sendResult(id, {
+          available: Boolean(binary),
+          binary_path: binary,
+          version,
+          error: binary ? null : "grok CLI 未在 PATH 或 ~/.local/bin 中找到",
+        });
+        break;
+      }
+      case "agenthub/discover": {
+        sendResult(id, { sessions: discoverSessions() });
+        break;
+      }
+      case "agenthub/models": {
+        sendResult(id, { models: listModels() });
+        break;
+      }
+      case "agenthub/history": {
+        sendResult(id, { items: loadHistory(String(params.sessionId || "")) });
+        break;
+      }
+      case "session/new": {
+        const nativeId = crypto.randomUUID();
+        const cwd = String(params.cwd || ".");
+        sessionState.set(nativeId, {
+          cwd,
+          model: params._meta?.model || null,
+          isNew: true,
+          child: null,
+          cancelled: false,
+        });
+        sendResult(id, { sessionId: toPrefixedId(nativeId) });
+        break;
+      }
+      case "session/load": {
+        const nativeId = toNativeId(String(params.sessionId || ""));
+        const cwd = String(params.cwd || findSessionCwd(nativeId) || ".");
+        sessionState.set(nativeId, { cwd, model: null, isNew: false, child: null, cancelled: false });
+        sendResult(id, { sessionId: toPrefixedId(nativeId), cwd });
+        break;
+      }
+      case "session/prompt": {
+        const nativeId = toNativeId(String(params.sessionId || ""));
+        const text = (Array.isArray(params.prompt) ? params.prompt : [])
+          .map((p) => (typeof p?.text === "string" ? p.text : ""))
+          .filter(Boolean)
+          .join("\n");
+        const outcome = await runGrokPrompt(nativeId, text, params._meta || {});
+        sendResult(id, outcome);
+        break;
+      }
+      default: {
+        sendError(id, -32601, `Method not found: ${method}`);
+      }
+    }
+  } catch (err) {
+    sendError(id, -32000, err instanceof Error ? err.message : String(err));
+  }
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+
+if (isMain) {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (msg.method === "session/cancel") {
+      const nativeId = toNativeId(String(msg.params?.sessionId || ""));
+      const st = sessionState.get(nativeId);
+      if (st?.child && !st.child.killed) {
+        st.cancelled = true;
+        try {
+          st.child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    if (msg.id !== undefined && msg.method) {
+      void handleRequest(msg);
+    }
+  });
+}

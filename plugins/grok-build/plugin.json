@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "id": "grok_build",
+  "name": "Grok",
+  "display_name": "xAI Grok Build",
+  "version": "1.0.1",
+  "category": "agent",
+  "description": "xAI Grok Build ACP 适配插件，支持本地会话扫描、历史读取与流式远程对话",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/grok-build",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "grok_",
+  "icon": "icon.svg",
+  "aliases": [
+    "grok",
+    "grokbuild"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "grok"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "resume": true,
+    "models": true,
+    "history": true,
+    "approvals": false
+  }
+}

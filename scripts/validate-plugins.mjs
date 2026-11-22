@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const registryPath = path.join(rootDir, "registry.json");
+const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+
+assert.equal(registry.schema_version, 1);
+assert.ok(Array.isArray(registry.plugins) && registry.plugins.length >= 3);
+
+for (const plugin of registry.plugins) {
+  assert.match(plugin.id, /^[a-z][a-z0-9_-]{1,63}$/);
+  assert.ok(Array.isArray(plugin.files) && plugin.files.length >= 2);
+  for (const file of plugin.files) {
+    const abs = path.join(rootDir, file.url);
+    assert.ok(fs.existsSync(abs), `Missing file ${abs}`);
+    const bytes = fs.readFileSync(abs);
+    const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+    assert.equal(sha, file.sha256, `SHA mismatch for ${file.url}`);
+    assert.equal(bytes.length, file.size, `Size mismatch for ${file.url}`);
+  }
+}
+console.log("PASS: registry.json SHA-256 & manifest validation");
+
+async function callAdapter(pluginDir, envOverrides, requests) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+  const child = spawn(process.execPath, manifest.runtime.args, {
+    cwd: pluginDir,
+    env: { ...process.env, ...envOverrides },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const pending = new Map();
+  let nextId = 1;
+  rl.on("line", (line) => {
+    const t = line.trim();
+    if (!t.startsWith("{")) return;
+    const msg = JSON.parse(t);
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error.message));
+      else p.resolve(msg.result);
+    }
+  });
+  const rpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+
+  try {
+    const results = [];
+    for (const [method, params] of requests) {
+      results.push(await rpc(method, params));
+    }
+    return results;
+  } finally {
+    child.kill();
+  }
+}
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-plugins-test-"));
+try {
+  // 1. ZCode synthetic SQLite + config fixture
+  const zcodeDbDir = path.join(tmpHome, ".zcode", "cli", "db");
+  const zcodeCfgDir = path.join(tmpHome, ".zcode", "v2");
+  fs.mkdirSync(zcodeDbDir, { recursive: true });
+  fs.mkdirSync(zcodeCfgDir, { recursive: true });
+  const dbPath = path.join(zcodeDbDir, "db.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, sequence INTEGER, time_created INTEGER, data TEXT);
+    CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, sequence INTEGER, data TEXT);
+    INSERT INTO session VALUES ('sess_001', NULL, 'Fix bug', '/tmp/proj', 1000, 2000);
+    INSERT INTO message VALUES ('m1', 'sess_001', 1, 1000, '{"role":"user"}');
+    INSERT INTO part VALUES ('p1', 'm1', 1, '{"type":"text","text":"hello zcode"}');
+    INSERT INTO message VALUES ('m2', 'sess_001', 2, 1500, '{"role":"assistant","modelId":"glm-5","tokens":{"total":150,"input":100,"output":50,"cache":{"read":20}}}');
+    INSERT INTO part VALUES ('p2', 'm2', 1, '{"type":"text","text":"done fixing"}');
+  `);
+  db.close();
+  fs.writeFileSync(
+    path.join(zcodeCfgDir, "config.json"),
+    JSON.stringify({
+      provider: {
+        zhipu: {
+          enabled: true,
+          options: { baseURL: "https://api.example.com/v1" },
+          models: { "glm-5": { limit: { context: 128000 } } },
+        },
+      },
+    }),
+  );
+
+  const [zInit, zProbe, zDisc, zModels, zHist, zHistLegacy] = await callAdapter(
+    path.join(rootDir, "plugins/zcode"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["agenthub/models", {}],
+      ["agenthub/history", { sessionId: "zcode_sess_001" }],
+      ["agenthub/history", { sessionId: "sess_001" }],
+    ],
+  );
+  assert.equal(zInit.protocolVersion, "1.0");
+  assert.equal(typeof zProbe.available, "boolean");
+  assert.equal(zDisc.sessions.length, 1);
+  assert.equal(zDisc.sessions[0].id, "zcode_sess_001");
+  assert.equal(zDisc.sessions[0].total_tokens, 150);
+  assert.equal(zModels.models[0].id, "glm-5");
+  assert.equal(zHist.items.length, 2);
+  assert.equal(zHist.items[0].text, "hello zcode");
+  assert.equal(zHistLegacy.items.length, 2);
+  assert.equal(zHistLegacy.items[0].text, "hello zcode");
+  const zEntry = registry.plugins.find((p) => p.id === "zcode");
+  assert.ok(zEntry?.session_prefixes?.includes("sess_"));
+  console.log("PASS: zcode ACP plugin fixture test");
+
+  // 2. Grok Build synthetic fixture
+  const grokSessDir = path.join(tmpHome, ".grok", "sessions", "grp1", "s_grok_1");
+  fs.mkdirSync(grokSessDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(grokSessDir, "summary.json"),
+    JSON.stringify({
+      info: { id: "s_grok_1", cwd: "/tmp/grokproj" },
+      generated_title: "Grok Task",
+      current_model_id: "grok-3-developer",
+      last_active_at: "2026-11-20T00:00:00.000Z",
+    }),
+  );
+  fs.writeFileSync(
+    path.join(grokSessDir, "updates.jsonl"),
+    [
+      JSON.stringify({ type: "user", text: "hi grok" }),
+      JSON.stringify({ type: "text", data: "hello from grok" }),
+      JSON.stringify({ type: "end" }),
+    ].join("\n"),
+  );
+  fs.writeFileSync(
+    path.join(tmpHome, ".grok", "config.json"),
+    JSON.stringify({ default_model: "grok-3-developer" }),
+  );
+  const [gInit, gProbe, gDisc, gModels, gHist] = await callAdapter(
+    path.join(rootDir, "plugins/grok-build"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok") },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["agenthub/models", {}],
+      ["agenthub/history", { sessionId: "grok_s_grok_1" }],
+    ],
+  );
+  assert.equal(gInit.protocolVersion, "1.0");
+  assert.equal(typeof gProbe.available, "boolean");
+  assert.equal(gDisc.sessions.length, 1);
+  assert.equal(gDisc.sessions[0].id, "grok_s_grok_1");
+  assert.equal(gModels.models[0].id, "grok-3-developer");
+  assert.equal(gHist.items.length, 2);
+  console.log("PASS: grok_build ACP plugin fixture test");
+
+  // 3. Gemini CLI synthetic fixture
+  const gemProjDir = path.join(tmpHome, ".gemini", "tmp", "hash1");
+  const gemChatsDir = path.join(gemProjDir, "chats");
+  fs.mkdirSync(gemChatsDir, { recursive: true });
+  fs.writeFileSync(path.join(gemProjDir, ".project_root"), "/tmp/gemproj");
+  fs.writeFileSync(
+    path.join(gemChatsDir, "session-001.json"),
+    JSON.stringify({
+      sessionId: "gem_abc",
+      messages: [
+        { type: "user", timestamp: "2026-11-20T00:00:00Z", content: "explain acp" },
+        {
+          type: "gemini",
+          timestamp: "2026-11-20T00:00:02Z",
+          model: "gemini-2.5-pro",
+          content: "ACP stands for Agent Client Protocol.",
+          tokens: { input: 120, cached: 20, output: 40, thoughts: 10 },
+        },
+      ],
+    }),
+  );
+  fs.writeFileSync(
+    path.join(tmpHome, ".gemini", "settings.json"),
+    JSON.stringify({ model: "gemini-2.5-pro" }),
+  );
+  const [mInit, mProbe, mDisc, mModels, mHist] = await callAdapter(
+    path.join(rootDir, "plugins/gemini-cli"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["agenthub/models", {}],
+      ["agenthub/history", { sessionId: "gemini_gem_abc" }],
+    ],
+  );
+  assert.equal(mInit.protocolVersion, "1.0");
+  assert.equal(typeof mProbe.available, "boolean");
+  assert.equal(mDisc.sessions.length, 1);
+  assert.equal(mDisc.sessions[0].id, "gemini_gem_abc");
+  assert.equal(mDisc.sessions[0].cwd, "/tmp/gemproj");
+  assert.equal(mDisc.sessions[0].prompt_tokens, 100);
+  assert.equal(mDisc.sessions[0].completion_tokens, 50);
+  assert.equal(mModels.models[0].id, "gemini-2.5-pro");
+  assert.equal(mHist.items.length, 2);
+  console.log("PASS: gemini_cli ACP plugin fixture test");
+
+  // 4. Version bump and Windows npm .cmd shim resolution checks
+  const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
+  const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
+  assert.equal(gemEntry?.version, "1.0.1");
+  assert.equal(grokEntry?.version, "1.0.1");
+
+  const shimDir = path.join(tmpHome, "npm-shims");
+  const targetScriptDir = path.join(shimDir, "node_modules", "@acme", "cli", "dist");
+  fs.mkdirSync(targetScriptDir, { recursive: true });
+  const jsTarget = path.join(targetScriptDir, "index.js");
+  fs.writeFileSync(jsTarget, "console.log('1.0.1');\n");
+  const cmdShim = path.join(shimDir, "tool.cmd");
+  fs.writeFileSync(
+    cmdShim,
+    '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@acme\\cli\\dist\\index.js" %*\r\n',
+  );
+  const { resolveSpawnSpec: resolveGemSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/gemini-cli/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveGrokSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+    const resolved = resolver(cmdShim, ["--version"], "win32");
+    assert.equal(resolved.command, process.execPath);
+    assert.deepEqual(resolved.args, [jsTarget, "--version"]);
+    assert.equal(resolved.options.shell, undefined);
+    const plainCmd = path.join(shimDir, "plain.cmd");
+    fs.writeFileSync(plainCmd, "@echo off\r\nmybin.exe %*\r\n");
+    const fallback = resolver(plainCmd, ["--version"], "win32");
+    assert.equal(fallback.command, plainCmd);
+    assert.equal(fallback.options.shell, true);
+    assert.equal(fallback.options.windowsHide, true);
+    assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
+  }
+  console.log("PASS: Windows .cmd npm shim resolver tests");
+} finally {
+  fs.rmSync(tmpHome, { recursive: true, force: true });
+}

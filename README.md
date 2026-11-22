@@ -1,0 +1,48 @@
+# AgentHub Plugins
+
+Official ACP (Agent Client Protocol) plugin registry and runtime adapters for AgentHub (`>= 2.8.0`).
+
+AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `claude_desktop`, `claude_code`, `deepseek_harness`). All additional coding agents and CLI adapters live in this external repository and are downloaded, SHA-256 verified, and managed authoritatively by `agenthub-runner` on the user's workstation.
+
+## Included Plugins
+
+| Plugin ID | Name | Session Prefix | Capabilities |
+| --- | --- | --- | --- |
+| `zcode` | ZCode | `zcode_` | discover, launch, resume, models, history, approvals |
+| `grok_build` | xAI Grok Build | `grok_` | discover, launch, resume, models, history |
+| `gemini_cli` | Google Gemini CLI | `gemini_` | discover, launch, resume, models, history, approvals |
+
+## Plugin Manifest v1 (`plugin.json`)
+
+Each plugin directory under `plugins/<dir>/` contains:
+
+- `plugin.json`: declarative manifest (`schema_version: 1`, `id`, `name`, `display_name`, `version`, `category`, `description`, `author`, `license`, `min_runner_version`, `session_prefix`, `icon`, `runtime`, `capabilities`, `aliases`).
+- `adapter.mjs`: zero-dependency Node.js (>= 22) ESM JSON-RPC 2.0 stdio adapter speaking ACP + optional `agenthub/*` metadata methods.
+- `icon.svg` / `icon.png`: vector or raster brand icon.
+
+## ACP + AgentHub Metadata Protocol
+
+Every plugin adapter speaks line-delimited JSON-RPC 2.0 over stdin/stdout:
+
+- **Standard ACP methods**:
+  - `initialize`
+  - `session/new` (`cwd`, `mcpServers`, optional `_meta: { model, permissionMode }`)
+  - `session/load` (`sessionId`, `cwd`, `mcpServers`)
+  - `session/prompt` (`sessionId`, `prompt`, optional `_meta`)
+  - `session/cancel` (`sessionId`)
+  - `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `usage_update`)
+  - `session/request_permission` (bidirectional request)
+- **Optional AgentHub extensions**:
+  - `agenthub/probe` -> `{ available, binary_path?, version?, error? }`
+  - `agenthub/discover` -> `{ sessions: [...] }`
+  - `agenthub/models` -> `{ models: [...] }`
+  - `agenthub/history` (`{ sessionId, cwd? }`) -> `{ items: [...] }`
+
+## Registry Generation & Validation
+
+```bash
+node scripts/build-registry.mjs
+node scripts/validate-plugins.mjs
+```
+
+`registry.json` lists each plugin's files with exact SHA-256 digests and byte lengths so `agenthub-runner` can download and verify every file atomically into `~/.agenthub/plugins/installed/<plugin_id>/`.
