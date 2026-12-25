@@ -1,6 +1,8 @@
 # AgentHub Plugins
 
-Official ACP (Agent Client Protocol) plugin registry and runtime adapters for AgentHub (`>= 2.8.0`).
+Official ACP (Agent Client Protocol) plugin registry and runtime adapters for [AgentHub](https://github.com/xiaoran7/agenthub) (`>= 2.8.0`).
+
+Use these coding-agent adapters with AgentHub's workstation runner to discover local sessions, start or resume supported agents, and read session history. For setup, start with the [AgentHub README](https://github.com/xiaoran7/agenthub#readme). The [registry manifest](registry.json) identifies the supported adapters and exact file digests.
 
 AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `claude_desktop`, `claude_code`, `deepseek_harness`). All additional coding agents and CLI adapters live in this external repository and are downloaded, SHA-256 verified, and managed authoritatively by `agenthub-runner` on the user's workstation.
 
@@ -8,9 +10,9 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 
 | Plugin ID | Name | Session Prefix | Capabilities |
 | --- | --- | --- | --- |
-| `zcode` | ZCode | `zcode_` | discover, launch, resume, models, history, approvals |
-| `grok_build` | xAI Grok Build | `grok_` | discover, launch, resume, models, history |
-| `gemini_cli` | Google Gemini CLI | `gemini_` | discover, launch, resume, models, history, approvals |
+| `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
+| `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
+| `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
 
 ## Plugin Manifest v1 (`plugin.json`)
 
@@ -39,6 +41,8 @@ Every plugin adapter speaks line-delimited JSON-RPC 2.0 over stdin/stdout:
   - `agenthub/history` (`{ sessionId, cwd? }`) -> `{ items: [...] }`
 
 ## Registry Generation & Validation
+
+For local validation, use Node.js 24 or newer (the ZCode adapter and validation fixtures use `node:sqlite`).
 
 ```bash
 node scripts/build-registry.mjs
