@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-zcode-acp";
 const PLUGIN_VERSION = "1.0.0";
@@ -187,6 +188,54 @@ function cleanMessageText(raw) {
   return trimmed;
 }
 
+export const DISCOVERY_SQL = {
+  parentSessions:
+    "SELECT id, parent_id FROM session WHERE parent_id IS NOT NULL AND parent_id != ''",
+  assistantStatsAndLatestModel: `SELECT
+          session_id,
+          COUNT(id) as calls,
+          COALESCE(SUM(CAST(json_extract(data, '$.tokens.total') AS INTEGER)), 0) as total,
+          COALESCE(SUM(CAST(json_extract(data, '$.tokens.input') AS INTEGER)), 0) as input,
+          COALESCE(SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)), 0) as output,
+          COALESCE(SUM(CAST(json_extract(data, '$.tokens.cache.read') AS INTEGER)), 0) as cache_read,
+          MAX(time_created) as latest_time_created,
+          COALESCE(
+            NULLIF(json_extract(data, '$.modelId'), ''),
+            NULLIF(json_extract(data, '$.modelID'), ''),
+            NULLIF(json_extract(data, '$.model.id'), '')
+          ) as latest_model
+        FROM message
+        WHERE data LIKE '%"role":"assistant"%'
+        GROUP BY session_id`,
+  rootSessions: `SELECT
+          s.id,
+          NULLIF(TRIM(s.title), '') as title,
+          s.directory,
+          s.time_created,
+          s.time_updated
+        FROM session s
+        WHERE (s.parent_id IS NULL OR s.parent_id = '')
+          AND s.id NOT LIKE 'sess_subagent%'
+        ORDER BY s.time_updated DESC
+        LIMIT 5000`,
+  fallbackTitles: `SELECT session_id, text
+        FROM (
+          SELECT
+            m.session_id,
+            json_extract(p.data, '$.text') as text,
+            ROW_NUMBER() OVER (
+              PARTITION BY m.session_id
+              ORDER BY m.sequence ASC, p.sequence ASC
+            ) as rn
+          FROM part p
+          JOIN message m ON p.message_id = m.id
+          WHERE m.session_id IN (SELECT value FROM json_each(?))
+            AND json_extract(m.data, '$.role') = 'user'
+            AND json_extract(p.data, '$.type') = 'text'
+        )
+        WHERE rn = 1`,
+};
+
 async function discoverSessions() {
   const dbPath = discoverZcodeDatabase();
   if (!dbPath) return [];
@@ -195,25 +244,16 @@ async function discoverSessions() {
   try {
     const windows = loadContextWindowsFromConfig();
     const parentMap = new Map();
-    for (const row of db.prepare("SELECT id, parent_id FROM session WHERE parent_id IS NOT NULL AND parent_id != ''").all()) {
+    for (const row of db.prepare(DISCOVERY_SQL.parentSessions).all()) {
       parentMap.set(row.id, row.parent_id);
     }
     const rootStats = new Map();
-    const msgRows = db
-      .prepare(
-        `SELECT
-          session_id,
-          COUNT(id) as calls,
-          COALESCE(SUM(CAST(json_extract(data, '$.tokens.total') AS INTEGER)), 0) as total,
-          COALESCE(SUM(CAST(json_extract(data, '$.tokens.input') AS INTEGER)), 0) as input,
-          COALESCE(SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)), 0) as output,
-          COALESCE(SUM(CAST(json_extract(data, '$.tokens.cache.read') AS INTEGER)), 0) as cache_read
-        FROM message
-        WHERE data LIKE '%"role":"assistant"%'
-        GROUP BY session_id`,
-      )
-      .all();
+    const latestModelBySession = new Map();
+    const msgRows = db.prepare(DISCOVERY_SQL.assistantStatsAndLatestModel).all();
     for (const row of msgRows) {
+      if (row.latest_model) {
+        latestModelBySession.set(row.session_id, row.latest_model);
+      }
       let rootId = row.session_id;
       const visited = new Set();
       while (parentMap.has(rootId) && !visited.has(rootId)) {
@@ -230,65 +270,47 @@ async function discoverSessions() {
     }
 
     const sessions = db
-      .prepare(
-        `SELECT
-          s.id,
-          COALESCE(
-            NULLIF(TRIM(s.title), ''),
-            (SELECT json_extract(p.data, '$.text')
-             FROM part p
-             JOIN message m ON p.message_id = m.id
-             WHERE m.session_id = s.id
-               AND json_extract(m.data, '$.role') = 'user'
-               AND json_extract(p.data, '$.type') = 'text'
-             ORDER BY m.sequence ASC, p.sequence ASC
-             LIMIT 1)
-          ) as title,
-          s.directory,
-          s.time_created,
-          s.time_updated,
-          (SELECT COALESCE(
-            NULLIF(json_extract(data, '$.modelId'), ''),
-            NULLIF(json_extract(data, '$.modelID'), ''),
-            NULLIF(json_extract(data, '$.model.id'), '')
-           )
-           FROM message
-           WHERE session_id = s.id AND data LIKE '%"role":"assistant"%'
-           ORDER BY time_created DESC LIMIT 1) as model
-        FROM session s
-        WHERE (s.parent_id IS NULL OR s.parent_id = '')
-          AND s.id NOT LIKE 'sess_subagent%'
-        ORDER BY s.time_updated DESC
-        LIMIT 5000`,
-      )
-      .all();
+      .prepare(DISCOVERY_SQL.rootSessions)
+      .all()
+      .filter((r) => typeof r.id === "string" && r.id.length > 0);
+
+    const untitledIds = sessions.filter((r) => !r.title).map((r) => r.id);
+    const fallbackTitleBySession = new Map();
+    if (untitledIds.length > 0) {
+      const titleRows = db
+        .prepare(DISCOVERY_SQL.fallbackTitles)
+        .all(JSON.stringify(untitledIds));
+      for (const row of titleRows) {
+        fallbackTitleBySession.set(row.session_id, row.text);
+      }
+    }
 
     const hasServer = Boolean(resolveZcodeAppServerScript());
-    return sessions
-      .filter((r) => typeof r.id === "string" && r.id.length > 0)
-      .map((r) => {
-        const st = rootStats.get(r.id) || { calls: 0, total: 0, input: 0, output: 0, cache_read: 0 };
-        const totalTokens = st.total || st.input + st.output;
-        const ctxUsed = st.input > 0 ? st.input : totalTokens;
-        const ctxWin = resolveModelContextWindow(r.model || "", windows);
-        const title = typeof r.title === "string" && r.title.trim() ? r.title.trim().slice(0, 160) : null;
-        return {
-          id: toPrefixedId(r.id),
-          cwd: String(r.directory || "."),
-          title,
-          model: r.model || null,
-          prompt_tokens: st.input,
-          completion_tokens: st.output,
-          total_tokens: totalTokens,
-          cache_read_tokens: st.cache_read,
-          context_used_tokens: ctxUsed,
-          context_window_tokens: ctxWin,
-          request_count: Math.max(1, st.calls),
-          last_activity_at_ms: Number(r.time_updated || r.time_created || 0),
-          resumable: hasServer,
-          status: { type: "idle" },
-        };
-      });
+    return sessions.map((r) => {
+      const st = rootStats.get(r.id) || { calls: 0, total: 0, input: 0, output: 0, cache_read: 0 };
+      const model = latestModelBySession.get(r.id) || null;
+      const totalTokens = st.total || st.input + st.output;
+      const ctxUsed = st.input > 0 ? st.input : totalTokens;
+      const ctxWin = resolveModelContextWindow(model || "", windows);
+      const rawTitle = r.title ?? fallbackTitleBySession.get(r.id) ?? null;
+      const title = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim().slice(0, 160) : null;
+      return {
+        id: toPrefixedId(r.id),
+        cwd: String(r.directory || "."),
+        title,
+        model,
+        prompt_tokens: st.input,
+        completion_tokens: st.output,
+        total_tokens: totalTokens,
+        cache_read_tokens: st.cache_read,
+        context_used_tokens: ctxUsed,
+        context_window_tokens: ctxWin,
+        request_count: Math.max(1, st.calls),
+        last_activity_at_ms: Number(r.time_updated || r.time_created || 0),
+        resumable: hasServer,
+        status: { type: "idle" },
+      };
+    });
   } finally {
     db.close();
   }
@@ -740,51 +762,57 @@ async function handleRequest(msg) {
   }
 }
 
-const hostRl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-hostRl.on("line", (line) => {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("{")) return;
-  let msg;
-  try {
-    msg = JSON.parse(trimmed);
-  } catch {
-    return;
-  }
-  if (msg.id !== undefined && msg.method === undefined) {
-    const childReqId = hostPendingPermissions.get(String(msg.id));
-    if (childReqId !== undefined) {
-      hostPendingPermissions.delete(String(msg.id));
-      const outcome = msg.result?.outcome || {};
-      const optId = String(outcome.optionId || "");
-      const allow =
-        outcome.outcome === "selected" && !optId.startsWith("reject");
-      zcodeRespond(childReqId, { decision: allow ? "accept" : "decline" });
-    }
-    return;
-  }
-  if (msg.method === "session/cancel") {
-    const nativeId = toNativeId(String(msg.params?.sessionId || ""));
-    const waiter = promptWaiters.get(nativeId);
-    if (waiter) {
-      promptWaiters.delete(nativeId);
-      clearTimeout(waiter.timer);
-      waiter.resolve({ stopReason: "cancelled" });
-    }
-    zcodeRequest("session/stop", { sessionId: nativeId }).catch(() => {});
-    return;
-  }
-  if (msg.id !== undefined && msg.method) {
-    void handleRequest(msg);
-  }
-});
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
 
-hostRl.on("close", () => {
-  if (zcodeChild && !zcodeChild.killed) {
+if (isMain) {
+  const hostRl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  hostRl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) return;
+    let msg;
     try {
-      zcodeChild.kill();
+      msg = JSON.parse(trimmed);
     } catch {
-      // ignore
+      return;
     }
-  }
-  process.exit(0);
-});
+    if (msg.id !== undefined && msg.method === undefined) {
+      const childReqId = hostPendingPermissions.get(String(msg.id));
+      if (childReqId !== undefined) {
+        hostPendingPermissions.delete(String(msg.id));
+        const outcome = msg.result?.outcome || {};
+        const optId = String(outcome.optionId || "");
+        const allow =
+          outcome.outcome === "selected" && !optId.startsWith("reject");
+        zcodeRespond(childReqId, { decision: allow ? "accept" : "decline" });
+      }
+      return;
+    }
+    if (msg.method === "session/cancel") {
+      const nativeId = toNativeId(String(msg.params?.sessionId || ""));
+      const waiter = promptWaiters.get(nativeId);
+      if (waiter) {
+        promptWaiters.delete(nativeId);
+        clearTimeout(waiter.timer);
+        waiter.resolve({ stopReason: "cancelled" });
+      }
+      zcodeRequest("session/stop", { sessionId: nativeId }).catch(() => {});
+      return;
+    }
+    if (msg.id !== undefined && msg.method) {
+      void handleRequest(msg);
+    }
+  });
+
+  hostRl.on("close", () => {
+    if (zcodeChild && !zcodeChild.killed) {
+      try {
+        zcodeChild.kill();
+      } catch {
+        // ignore
+      }
+    }
+    process.exit(0);
+  });
+}

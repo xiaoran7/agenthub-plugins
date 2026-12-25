@@ -86,7 +86,48 @@ try {
     INSERT INTO part VALUES ('p1', 'm1', 1, '{"type":"text","text":"hello zcode"}');
     INSERT INTO message VALUES ('m2', 'sess_001', 2, 1500, '{"role":"assistant","modelId":"glm-5","tokens":{"total":150,"input":100,"output":50,"cache":{"read":20}}}');
     INSERT INTO part VALUES ('p2', 'm2', 1, '{"type":"text","text":"done fixing"}');
+    -- Child session under sess_001: tokens roll up to root, but child model must not overwrite root model
+    INSERT INTO session VALUES ('sess_001_child', 'sess_001', 'Child task', '/tmp/proj', 1600, 1900);
+    INSERT INTO message VALUES ('m2_child', 'sess_001_child', 1, 1900, '{"role":"assistant","modelId":"child-model","tokens":{"total":40,"input":30,"output":10,"cache":{"read":5}}}');
+    -- Untitled session with out-of-order user messages/parts, non-text part first, and multi-turn model switch (modelId -> modelID -> model.id)
+    INSERT INTO session VALUES ('sess_002', NULL, '   ', '/tmp/proj2', 2000, 3000);
+    INSERT INTO message VALUES ('m2_u2', 'sess_002', 2, 2200, '{"role":"user"}');
+    INSERT INTO part VALUES ('p2_u2_1', 'm2_u2', 1, '{"type":"text","text":"later user message"}');
+    INSERT INTO message VALUES ('m2_u1', 'sess_002', 1, 2100, '{"role":"user"}');
+    INSERT INTO part VALUES ('p2_u1_3', 'm2_u1', 3, '{"type":"text","text":"second text part on first message"}');
+    INSERT INTO part VALUES ('p2_u1_1', 'm2_u1', 1, '{"type":"tool","text":"ignore non-text"}');
+    INSERT INTO part VALUES ('p2_u1_2', 'm2_u1', 2, '{"type":"text","text":"  first user text part  "}');
+    INSERT INTO message VALUES ('m2_a1', 'sess_002', 3, 2300, '{"role":"assistant","modelId":"old-model","tokens":{"total":30,"input":20,"output":10}}');
+    INSERT INTO message VALUES ('m2_a2', 'sess_002', 4, 2500, '{"role":"assistant","modelID":"mid-model","tokens":{"total":45,"input":30,"output":15}}');
+    INSERT INTO message VALUES ('m2_a3', 'sess_002', 5, 2900, '{"role":"assistant","model":{"id":"glm-5"},"tokens":{"total":60,"input":40,"output":20}}');
+    -- Untitled session with NULL title and latest model via modelID
+    INSERT INTO session VALUES ('sess_003', NULL, NULL, '/tmp/proj3', 3000, 4000);
+    INSERT INTO message VALUES ('m3_u1', 'sess_003', 1, 3100, '{"role":"user"}');
+    INSERT INTO part VALUES ('p3_u1_1', 'm3_u1', 1, '{"type":"text","text":"${"a".repeat(180)}"}');
+    INSERT INTO message VALUES ('m3_a1', 'sess_003', 2, 3200, '{"role":"assistant","model":{"id":"earlier-nested"},"tokens":{"total":10,"input":6,"output":4}}');
+    INSERT INTO message VALUES ('m3_a2', 'sess_003', 3, 3500, '{"role":"assistant","modelID":"latest-camel-id","tokens":{"total":20,"input":12,"output":8}}');
   `);
+
+  // Regression check: EXPLAIN QUERY PLAN for all discovery queries must have zero CORRELATED SCALAR SUBQUERY steps
+  const { DISCOVERY_SQL } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/zcode/adapter.mjs")).href
+  );
+  const planChecks = [
+    ["parentSessions", DISCOVERY_SQL.parentSessions, []],
+    ["assistantStatsAndLatestModel", DISCOVERY_SQL.assistantStatsAndLatestModel, []],
+    ["rootSessions", DISCOVERY_SQL.rootSessions, []],
+    ["fallbackTitles", DISCOVERY_SQL.fallbackTitles, [JSON.stringify(["sess_002", "sess_003"])]],
+  ];
+  for (const [name, sql, params] of planChecks) {
+    const planRows = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
+    for (const row of planRows) {
+      assert.ok(
+        !/CORRELATED SCALAR SUBQUERY/i.test(String(row.detail || "")),
+        `Query ${name} unexpectedly contains CORRELATED SCALAR SUBQUERY: ${row.detail}`,
+      );
+    }
+  }
+  console.log("PASS: zcode discovery EXPLAIN QUERY PLAN regression check");
   db.close();
   fs.writeFileSync(
     path.join(zcodeCfgDir, "config.json"),
@@ -115,9 +156,27 @@ try {
   );
   assert.equal(zInit.protocolVersion, "1.0");
   assert.equal(typeof zProbe.available, "boolean");
-  assert.equal(zDisc.sessions.length, 1);
-  assert.equal(zDisc.sessions[0].id, "zcode_sess_001");
-  assert.equal(zDisc.sessions[0].total_tokens, 150);
+  assert.equal(zDisc.sessions.length, 3);
+  assert.deepEqual(
+    zDisc.sessions.map((s) => s.id),
+    ["zcode_sess_003", "zcode_sess_002", "zcode_sess_001"],
+  );
+  const s1 = zDisc.sessions.find((s) => s.id === "zcode_sess_001");
+  const s2 = zDisc.sessions.find((s) => s.id === "zcode_sess_002");
+  const s3 = zDisc.sessions.find((s) => s.id === "zcode_sess_003");
+  assert.equal(s1.title, "Fix bug");
+  assert.equal(s1.model, "glm-5");
+  assert.equal(s1.total_tokens, 190);
+  assert.equal(s1.cache_read_tokens, 25);
+  assert.equal(s1.context_window_tokens, 128000);
+  assert.equal(s2.title, "first user text part");
+  assert.equal(s2.model, "glm-5");
+  assert.equal(s2.total_tokens, 135);
+  assert.equal(s2.request_count, 3);
+  assert.equal(s2.context_window_tokens, 128000);
+  assert.equal(s3.title, "a".repeat(160));
+  assert.equal(s3.model, "latest-camel-id");
+  assert.equal(s3.total_tokens, 30);
   assert.equal(zModels.models[0].id, "glm-5");
   assert.equal(zHist.items.length, 2);
   assert.equal(zHist.items[0].text, "hello zcode");
