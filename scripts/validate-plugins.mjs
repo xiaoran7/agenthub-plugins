@@ -29,7 +29,7 @@ for (const plugin of registry.plugins) {
 }
 console.log("PASS: registry.json SHA-256 & manifest validation");
 
-async function callAdapter(pluginDir, envOverrides, requests) {
+async function callAdapterRaw(pluginDir, envOverrides, requests) {
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
   const child = spawn(process.execPath, manifest.runtime.args, {
     cwd: pluginDir,
@@ -46,14 +46,13 @@ async function callAdapter(pluginDir, envOverrides, requests) {
     if (msg.id !== undefined && pending.has(msg.id)) {
       const p = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.error) p.reject(new Error(msg.error.message));
-      else p.resolve(msg.result);
+      p.resolve(msg);
     }
   });
   const rpc = (method, params = {}) =>
-    new Promise((resolve, reject) => {
+    new Promise((resolve) => {
       const id = nextId++;
-      pending.set(id, { resolve, reject });
+      pending.set(id, { resolve });
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
 
@@ -66,6 +65,14 @@ async function callAdapter(pluginDir, envOverrides, requests) {
   } finally {
     child.kill();
   }
+}
+
+async function callAdapter(pluginDir, envOverrides, requests) {
+  const responses = await callAdapterRaw(pluginDir, envOverrides, requests);
+  return responses.map((msg) => {
+    if (msg.error) throw new Error(msg.error.message);
+    return msg.result;
+  });
 }
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-plugins-test-"));
@@ -168,6 +175,84 @@ try {
   assert.equal(gDisc.sessions[0].id, "grok_s_grok_1");
   assert.equal(gModels.models[0].id, "grok-3-developer");
   assert.equal(gHist.items.length, 2);
+
+  // 2b. Grok Build sessionId validation & path traversal regression tests
+  const outsideTargetDir = path.join(tmpHome, "outside-target");
+  fs.mkdirSync(outsideTargetDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(outsideTargetDir, "summary.json"),
+    JSON.stringify({ info: { id: "outside", cwd: "/canary/outside/cwd" } }),
+  );
+  fs.writeFileSync(
+    path.join(outsideTargetDir, "updates.jsonl"),
+    JSON.stringify({ type: "user", text: "CANARY_HISTORY_TRAVERSAL_MARKER" }) + "\n",
+  );
+  const symlinkSessDir = path.join(tmpHome, ".grok", "sessions", "grp1", "sym_escape");
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(outsideTargetDir, symlinkSessDir, "dir");
+    symlinkCreated = true;
+  } catch {
+    // Symlinks may require elevated privileges on Windows
+  }
+
+  const grokSecRequests = [
+    ["agenthub/history", { sessionId: "grok_../../../outside-target" }],
+    ["agenthub/history", { sessionId: "../outside-target" }],
+    ["agenthub/history", { sessionId: "grok_-flag" }],
+    ["agenthub/history", { sessionId: "grok_nonexistent_1" }],
+    ["agenthub/history", { sessionId: "s_grok_1" }],
+    ["session/load", { sessionId: "grok_../../../outside-target" }],
+    ["session/load", { sessionId: "../outside-target" }],
+    ["session/load", { sessionId: "-flag" }],
+    ["session/load", { sessionId: "grok_s_grok_1" }],
+    ["session/load", { sessionId: "s_grok_1" }],
+    ["session/prompt", { sessionId: "grok_../../../outside-target", prompt: [{ text: "hi" }] }],
+    ["session/prompt", { sessionId: "grok_-flag", prompt: [{ text: "hi" }] }],
+  ];
+  if (symlinkCreated) {
+    grokSecRequests.push(
+      ["agenthub/history", { sessionId: "grok_sym_escape" }],
+      ["session/load", { sessionId: "grok_sym_escape" }],
+    );
+  }
+  const grokSecResps = await callAdapterRaw(
+    path.join(rootDir, "plugins/grok-build"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok") },
+    grokSecRequests,
+  );
+  const [
+    gHistTravPrefixed,
+    gHistTravRaw,
+    gHistDash,
+    gHistMissing,
+    gHistUnprefixed,
+    gLoadTravPrefixed,
+    gLoadTravRaw,
+    gLoadDash,
+    gLoadValidPrefixed,
+    gLoadValidUnprefixed,
+    gPromptTrav,
+    gPromptDash,
+    gHistSymlink,
+    gLoadSymlink,
+  ] = grokSecResps;
+  assert.deepEqual(gHistTravPrefixed.result?.items, []);
+  assert.deepEqual(gHistTravRaw.result?.items, []);
+  assert.deepEqual(gHistDash.result?.items, []);
+  assert.deepEqual(gHistMissing.result?.items, []);
+  assert.equal(gHistUnprefixed.result?.items?.length, 2);
+  assert.equal(gLoadTravPrefixed.error?.code, -32602);
+  assert.equal(gLoadTravRaw.error?.code, -32602);
+  assert.equal(gLoadDash.error?.code, -32602);
+  assert.equal(gLoadValidPrefixed.result?.cwd, "/tmp/grokproj");
+  assert.equal(gLoadValidUnprefixed.result?.cwd, "/tmp/grokproj");
+  assert.equal(gPromptTrav.error?.code, -32602);
+  assert.equal(gPromptDash.error?.code, -32602);
+  if (symlinkCreated) {
+    assert.deepEqual(gHistSymlink.result?.items, []);
+    assert.notEqual(gLoadSymlink.result?.cwd, "/canary/outside/cwd");
+  }
   console.log("PASS: grok_build ACP plugin fixture test");
 
   // 3. Gemini CLI synthetic fixture
