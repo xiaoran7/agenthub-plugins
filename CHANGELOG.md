@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed & Improved (2026-12-26 PR Review Integration: `#6`)
+
+- **CI 安全与超时加固 (`#6`)**：升级 `.github/workflows/ci.yml` 中 `actions/checkout` 至 `v6.1.0`（固定 SHA 并关闭 `persist-credentials`）与 `actions/setup-node` 至 `v6.5.0`，并为 `validate-plugins` 作业增加 `timeout-minutes: 10`。
+
 ### Fixed & Improved (2026-12-25 PR Review Integration: `#2`, `#3`, `#4`)
 
 - **`zcode` (`#2`)**：将会话发现中的关联子查询重构为集合查询（`DISCOVERY_SQL` + `ROW_NUMBER()` + `json_each`），在 `scripts/validate-plugins.mjs` 新增 `EXPLAIN QUERY PLAN` 回归校验以防止退化为关联标量子查询，并补充 `isMain` 入口守卫。
