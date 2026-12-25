@@ -8,11 +8,23 @@
 
 - **Node.js 24** (or newer) is required for local validation and matches `.github/workflows/ci.yml` (`node:sqlite` is used by the ZCode adapter and validation fixtures).
 
+## Pre-commit Hook Setup
+
+Enable the repository's zero-dependency Git pre-commit hook once per local clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+On every non-empty commit, `.githooks/pre-commit` validates staged `.mjs` syntax (`scripts/check-syntax.mjs --staged`) and staged UTF-8/LF hygiene (`scripts/check-hygiene.mjs --staged`). Whenever staged changes touch `plugins/`, `scripts/`, or `registry.json`, it also runs `scripts/validate-plugins.mjs` and verifies `registry.json` freshness against the staged tree.
+
 ## Local Validation Commands
 
 Run the exact commands executed by CI (`.github/workflows/ci.yml`) before committing or opening a pull request:
 
 ```bash
+node scripts/check-syntax.mjs
+node scripts/check-hygiene.mjs
 node scripts/validate-plugins.mjs
 node scripts/build-registry.mjs
 git diff --exit-code registry.json

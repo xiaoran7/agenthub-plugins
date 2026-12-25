@@ -25,6 +25,11 @@ jobs:
         with:
           node-version: 24
 
+      - name: Check Syntax & Hygiene
+        run: |
+          node scripts/check-syntax.mjs
+          node scripts/check-hygiene.mjs
+
       - name: Validate Plugins
         run: node scripts/validate-plugins.mjs
 
