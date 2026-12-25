@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+STAGED_FILES="$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMRD)"
+if [ -z "$STAGED_FILES" ]; then
+  exit 0
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  printf 'pre-commit: error: required command "node" not found in PATH\n' >&2
+  exit 1
+fi
+
+node scripts/check-syntax.mjs --staged
+node scripts/check-hygiene.mjs --staged
+
+if printf '%s\n' "$STAGED_FILES" | grep -Eq '^(plugins/|scripts/|registry\.json$)'; then
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agenthub-plugins-pre-commit.XXXXXX")"
+  trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+  git checkout-index --all --prefix="$TMP_DIR/"
+
+  node "$TMP_DIR/scripts/validate-plugins.mjs"
+  node "$TMP_DIR/scripts/build-registry.mjs"
+
+  STAGED_REGISTRY="$TMP_DIR/.staged-registry.json"
+  git show :registry.json > "$STAGED_REGISTRY"
+  if ! cmp -s "$STAGED_REGISTRY" "$TMP_DIR/registry.json"; then
+    printf 'pre-commit: error: staged registry.json is out of date.\n' >&2
+    printf 'Run "node scripts/build-registry.mjs" and stage registry.json before committing.\n' >&2
+    exit 1
+  fi
+fi
