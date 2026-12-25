@@ -24,8 +24,37 @@ function toPrefixedId(id) {
 }
 
 function toNativeId(id) {
-  if (!id) return "";
+  if (typeof id !== "string" || !id) return "";
   return id.startsWith("grok_") ? id.slice(5) : id;
+}
+
+const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isValidNativeSessionId(nativeId) {
+  if (typeof nativeId !== "string" || !nativeId) return false;
+  if (nativeId === "." || nativeId === ".." || nativeId.includes("\0")) return false;
+  return NATIVE_SESSION_ID_RE.test(nativeId);
+}
+
+function isContainedPath(parentDir, targetPath) {
+  const prefix = parentDir.endsWith(path.sep) ? parentDir : `${parentDir}${path.sep}`;
+  return targetPath.startsWith(prefix);
+}
+
+function resolveContainedSessionFile(sessionsDir, groupName, nativeId, fileName) {
+  if (!isValidNativeSessionId(nativeId)) return null;
+  const groupDir = path.resolve(sessionsDir, groupName);
+  const candidate = path.resolve(groupDir, nativeId, fileName);
+  if (!isContainedPath(groupDir, candidate)) return null;
+  try {
+    const realGroupDir = fs.realpathSync(groupDir);
+    const realCandidate = fs.realpathSync(candidate);
+    if (!isContainedPath(realGroupDir, realCandidate)) return null;
+    if (!fs.statSync(realCandidate).isFile()) return null;
+    return realCandidate;
+  } catch {
+    return null;
+  }
 }
 
 function parseNpmCmdTarget(cmdPath) {
@@ -176,13 +205,14 @@ function discoverSessions() {
 }
 
 function findSessionCwd(nativeId) {
+  if (!isValidNativeSessionId(nativeId)) return null;
   const grokHome = discoverGrokHome();
   const sessionsDir = path.join(grokHome, "sessions");
   if (!fs.existsSync(sessionsDir)) return null;
   for (const group of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
     if (!group.isDirectory()) continue;
-    const summaryPath = path.join(sessionsDir, group.name, nativeId, "summary.json");
-    const summary = readJsonSafe(summaryPath);
+    const summaryPath = resolveContainedSessionFile(sessionsDir, group.name, nativeId, "summary.json");
+    const summary = summaryPath ? readJsonSafe(summaryPath) : null;
     if (summary?.info?.cwd) return String(summary.info.cwd);
     const cwdMarker = path.join(sessionsDir, group.name, ".cwd");
     if (fs.existsSync(cwdMarker)) {
@@ -198,13 +228,14 @@ function findSessionCwd(nativeId) {
 }
 
 function findUpdatesFile(nativeId) {
+  if (!isValidNativeSessionId(nativeId)) return null;
   const grokHome = discoverGrokHome();
   const sessionsDir = path.join(grokHome, "sessions");
   if (!fs.existsSync(sessionsDir)) return null;
   for (const group of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
     if (!group.isDirectory()) continue;
-    const updates = path.join(sessionsDir, group.name, nativeId, "updates.jsonl");
-    if (fs.existsSync(updates) && fs.statSync(updates).isFile()) return updates;
+    const updates = resolveContainedSessionFile(sessionsDir, group.name, nativeId, "updates.jsonl");
+    if (updates) return updates;
   }
   return null;
 }
@@ -321,6 +352,9 @@ function sendUpdate(sessionId, update) {
 const sessionState = new Map();
 
 function runGrokPrompt(nativeId, text, meta) {
+  if (!isValidNativeSessionId(nativeId)) {
+    return Promise.reject(new Error("Invalid sessionId"));
+  }
   const binary = discoverGrokBinary();
   if (!binary) {
     return Promise.reject(new Error("grok CLI 未找到，请先安装并配置在 PATH 或 ~/.local/bin"));
@@ -454,15 +488,20 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/history": {
-        sendResult(id, { items: loadHistory(String(params.sessionId || "")) });
+        const nativeId = toNativeId(typeof params?.sessionId === "string" ? params.sessionId : "");
+        if (!isValidNativeSessionId(nativeId)) {
+          sendResult(id, { items: [] });
+          break;
+        }
+        sendResult(id, { items: loadHistory(nativeId) });
         break;
       }
       case "session/new": {
         const nativeId = crypto.randomUUID();
-        const cwd = String(params.cwd || ".");
+        const cwd = String(params?.cwd || ".");
         sessionState.set(nativeId, {
           cwd,
-          model: params._meta?.model || null,
+          model: params?._meta?.model || null,
           isNew: true,
           child: null,
           cancelled: false,
@@ -471,19 +510,27 @@ async function handleRequest(msg) {
         break;
       }
       case "session/load": {
-        const nativeId = toNativeId(String(params.sessionId || ""));
-        const cwd = String(params.cwd || findSessionCwd(nativeId) || ".");
+        const nativeId = toNativeId(typeof params?.sessionId === "string" ? params.sessionId : "");
+        if (!isValidNativeSessionId(nativeId)) {
+          sendError(id, -32602, "Invalid sessionId");
+          break;
+        }
+        const cwd = String(params?.cwd || findSessionCwd(nativeId) || ".");
         sessionState.set(nativeId, { cwd, model: null, isNew: false, child: null, cancelled: false });
         sendResult(id, { sessionId: toPrefixedId(nativeId), cwd });
         break;
       }
       case "session/prompt": {
-        const nativeId = toNativeId(String(params.sessionId || ""));
-        const text = (Array.isArray(params.prompt) ? params.prompt : [])
+        const nativeId = toNativeId(typeof params?.sessionId === "string" ? params.sessionId : "");
+        if (!isValidNativeSessionId(nativeId)) {
+          sendError(id, -32602, "Invalid sessionId");
+          break;
+        }
+        const text = (Array.isArray(params?.prompt) ? params.prompt : [])
           .map((p) => (typeof p?.text === "string" ? p.text : ""))
           .filter(Boolean)
           .join("\n");
-        const outcome = await runGrokPrompt(nativeId, text, params._meta || {});
+        const outcome = await runGrokPrompt(nativeId, text, params?._meta || {});
         sendResult(id, outcome);
         break;
       }
@@ -512,7 +559,8 @@ if (isMain) {
       return;
     }
     if (msg.method === "session/cancel") {
-      const nativeId = toNativeId(String(msg.params?.sessionId || ""));
+      const nativeId = toNativeId(typeof msg.params?.sessionId === "string" ? msg.params.sessionId : "");
+      if (!isValidNativeSessionId(nativeId)) return;
       const st = sessionState.get(nativeId);
       if (st?.child && !st.child.killed) {
         st.cancelled = true;

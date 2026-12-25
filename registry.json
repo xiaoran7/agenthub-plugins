@@ -99,8 +99,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/grok-build/adapter.mjs",
-          "sha256": "1d46e833d523006a9c66a82f9af500aa75277a699632caeafe4d7575d1f1a9a7",
-          "size": 16711
+          "sha256": "ddfb0215d674bc7e703b72360c7fca47d603bc5b8e34d0ae609c1b173323b77a",
+          "size": 18685
         },
         {
           "path": "icon.svg",
@@ -162,8 +162,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/zcode/adapter.mjs",
-          "sha256": "631050cdcdadff60b3f43837ac3a2a6af7132faab10326add8457ce853f5f669",
-          "size": 26054
+          "sha256": "7939c37d630114beda2379d31c7fc9441a4c5815e1ac9b106b382b1c4539e991",
+          "size": 27184
         },
         {
           "path": "icon.png",
