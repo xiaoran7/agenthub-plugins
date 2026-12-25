@@ -162,8 +162,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/zcode/adapter.mjs",
-          "sha256": "631050cdcdadff60b3f43837ac3a2a6af7132faab10326add8457ce853f5f669",
-          "size": 26054
+          "sha256": "7939c37d630114beda2379d31c7fc9441a4c5815e1ac9b106b382b1c4539e991",
+          "size": 27184
         },
         {
           "path": "icon.png",
