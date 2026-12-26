@@ -117,6 +117,64 @@
       ]
     },
     {
+      "id": "pi_coding_agent",
+      "name": "Pi",
+      "display_name": "Pi Coding Agent",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Pi Coding Agent (earendil-works/pi) ACP 适配插件，支持本地 JSONL v3 会话扫描、树形历史读取、模型发现与持久 RPC 流式执行",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/pi-coding-agent",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "pi_",
+      "icon": "icon.svg",
+      "aliases": [
+        "pi",
+        "pi-coding-agent",
+        "pi_agent"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "pi"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/pi-coding-agent/adapter.mjs",
+          "sha256": "dc185d29185df9e4b5f5382079509b3716df5245ff9ef66aefbb60c771055c32",
+          "size": 46067
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/pi-coding-agent/icon.svg",
+          "sha256": "4f6cc46386ed3c46e0998563d854160a97a497da351b1f7f35827c14b896c81a",
+          "size": 397
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/pi-coding-agent/plugin.json",
+          "sha256": "ac90447ab190a83f483ca623069ca5da6783fac3842d67b6a1d8b05036ceff41",
+          "size": 923
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",

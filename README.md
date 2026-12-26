@@ -13,6 +13,14 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
+| `pi_coding_agent` | [Pi Coding Agent](plugins/pi-coding-agent) | `pi_` | discover, launch, resume, models, history |
+
+### Pi Coding Agent (`pi_coding_agent`) Usage Notes
+
+- **Upstream CLI**: Requires [earendil-works/pi](https://github.com/earendil-works/pi) (`pi` binary available on `PATH`, `~/.local/bin`, or `PI_BINARY`).
+- **Live execution**: Runs persistent `pi --mode rpc` child processes with strict LF-only JSONL framing, v1.12.0 `prompt`/`agent_settled` retry and abort handling, and clean stdin-EOF shutdown.
+- **Offline sessions & history**: Scans local JSONL v3 session trees under `~/.pi/agent/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl` (respecting `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`) and reconstructs the active branch via `id`/`parentId` without spawning `pi`.
+- **Models & approvals**: Lists models via RPC `get_available_models` (`--offline` / `PI_OFFLINE=1`) with local fallback to `~/.pi/agent/settings.json` and `models.json`. Declares `approvals: false` because built-in Pi tools execute without ACP permission prompts.
 
 ## Plugin Manifest v1 (`plugin.json`)
 

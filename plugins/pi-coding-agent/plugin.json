@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "pi_coding_agent",
+  "name": "Pi",
+  "display_name": "Pi Coding Agent",
+  "version": "1.0.0",
+  "category": "agent",
+  "description": "Pi Coding Agent (earendil-works/pi) ACP 适配插件，支持本地 JSONL v3 会话扫描、树形历史读取、模型发现与持久 RPC 流式执行",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/pi-coding-agent",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "pi_",
+  "icon": "icon.svg",
+  "aliases": [
+    "pi",
+    "pi-coding-agent",
+    "pi_agent"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "pi"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "resume": true,
+    "models": true,
+    "history": true,
+    "approvals": false
+  }
+}
