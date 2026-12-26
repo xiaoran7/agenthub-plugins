@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`augment_code` (`plugins/augment-code`)**：新增零依赖 Augment Code (`auggie --acp`) ACP 适配插件，支持本地 `~/.augment/sessions-v2` 会话发现、历史读取（含路径遍历与符号链接逃逸校验）、`auggie model list --json` 模型查询与回退、工作区/会话级子进程隔离（固定 `--acp --workspace-root <cwd> --no-discover-workspaces --no-cloud`，禁止 `--allow-indexing`）、上游整数 `protocolVersion: 1` 协商、自动以 `reject_once` 拦截 `Allow indexing for` 权限提示、Windows `.cmd` npm shim 解析（`resolveSpawnSpec`），并在 `scripts/validate-plugins.mjs` 补充 6 项离线假 CLI / shim 契约测试。
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
