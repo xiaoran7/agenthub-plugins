@@ -1,0 +1,946 @@
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const RPC_TIMEOUT_MS = 5000;
+const PLUGIN_ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
+
+const RESERVED_NATIVE_AGENTS = new Set([
+  "antigravity", "codex", "claude_desktop", "claude_code", "claude", "deepseek_harness", "acp",
+]);
+const RESERVED_TOKEN_PREFIXES = ["codex", "claude_", "antigravity_", "acp_", "deepseek_harness"];
+
+const FORBIDDEN_ENV_KEYS = new Set([
+  "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+  "PATH", "PATHEXT", "COMSPEC", "SHELL", "IFS", "BASH_ENV", "ENV",
+  "PYTHONSTARTUP", "PYTHONPATH", "RUBYOPT", "PERL5OPT",
+]);
+
+const FORBIDDEN_NODE_FLAGS = new Set([
+  "-e", "--eval", "-p", "--print", "-r", "--require",
+  "--import", "--loader", "--experimental-loader", "--experimental-vm-modules",
+]);
+const FORBIDDEN_NODE_FLAG_PREFIXES = [
+  "--eval=", "--print=", "--require=", "--import=", "--loader=", "--experimental-loader=",
+];
+
+const CAPABILITY_KEYS = ["discover", "launch", "resume", "models", "history", "approvals"];
+const CAPABILITY_RPC_MAP = [
+  ["discover", "agenthub/discover", () => ({})],
+  ["models", "agenthub/models", () => ({})],
+  ["history", "agenthub/history", (prefix) => ({ sessionId: `${prefix}audit_probe` })],
+];
+
+const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isReservedNativeAgent = (v) => RESERVED_NATIVE_AGENTS.has(String(v || "").trim().toLowerCase());
+const addError = (errors, file, field, reason, hint) => {
+  errors.push(`${file}:${field} - ${reason}. Fix: ${hint}`);
+};
+
+function toPosixDisplay(rootDir, targetPath) {
+  const rel = path.relative(rootDir, targetPath).replace(/\\/g, "/");
+  return rel && !rel.startsWith("..") ? rel : targetPath.replace(/\\/g, "/");
+}
+
+function validateRelativePath(rel) {
+  if (typeof rel !== "string") return "Path must be a non-empty POSIX relative string";
+  const trimmed = rel.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed !== rel ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\") ||
+    trimmed.includes("\\") ||
+    trimmed.includes(":") ||
+    trimmed.includes("\0")
+  ) {
+    return `Unsafe or non-POSIX relative path "${rel}"`;
+  }
+  for (const part of trimmed.split("/")) {
+    if (part.length === 0 || part === "." || part === "..") {
+      return `Unsafe path segment in "${rel}"`;
+    }
+  }
+  return null;
+}
+
+function isForbiddenNodeArg(arg) {
+  if (typeof arg !== "string") return false;
+  const trimmed = arg.trim();
+  return FORBIDDEN_NODE_FLAGS.has(trimmed) || FORBIDDEN_NODE_FLAG_PREFIXES.some((p) => trimmed.startsWith(p));
+}
+
+function isInsideDir(realBaseDir, realTargetPath) {
+  const rel = path.relative(realBaseDir, realTargetPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function validateIdentifierToken(value) {
+  if (typeof value !== "string") return "Value must be a string";
+  const trimmed = value.trim();
+  if (trimmed.length < 4 || trimmed.length > 64) {
+    return `Length ${trimmed.length} is outside AgentHub Runner bounds (4-64 chars) for "${value}"`;
+  }
+  const lower = trimmed.toLowerCase();
+  const bare = lower.replace(/_+$/, "");
+  if (
+    isReservedNativeAgent(lower) ||
+    isReservedNativeAgent(bare) ||
+    RESERVED_TOKEN_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  ) {
+    return `Reserved native agent token "${trimmed}"`;
+  }
+  return null;
+}
+
+function scanPluginDirFiles(pluginDir, displayDir, errors) {
+  const regularFiles = [];
+  let realPluginDir;
+  try {
+    realPluginDir = fs.realpathSync(pluginDir);
+  } catch (err) {
+    addError(errors, displayDir, "<dir>", `Cannot resolve plugin directory: ${err.message}`, "Ensure the plugin directory exists and is readable");
+    return { realPluginDir: null, regularFiles };
+  }
+
+  function walk(currentDir, relPrefix) {
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch (err) {
+      addError(errors, relPrefix ? `${displayDir}/${relPrefix}` : displayDir, "<dir>", `Cannot read directory: ${err.message}`, "Ensure directory permissions allow reading");
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      const relPosix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const displayPath = `${displayDir}/${relPosix}`;
+      if (entry.isSymbolicLink()) {
+        let resolved;
+        try {
+          resolved = fs.realpathSync(fullPath);
+        } catch {
+          addError(errors, displayPath, "<symlink>", `Broken symlink "${relPosix}" inside plugin directory`, "Remove the broken symlink or replace it with a regular file inside the plugin directory");
+          continue;
+        }
+        if (!isInsideDir(realPluginDir, resolved)) {
+          addError(errors, displayPath, "<symlink>", `Symlink "${relPosix}" escapes the plugin directory`, "Replace the external symlink with a regular file contained inside the plugin directory");
+        }
+        continue;
+      }
+      if (entry.isDirectory()) {
+        walk(fullPath, relPosix);
+      } else if (entry.isFile() && !/^readme/i.test(entry.name)) {
+        regularFiles.push(relPosix);
+      }
+    }
+  }
+
+  walk(pluginDir, "");
+  return { realPluginDir, regularFiles: regularFiles.sort() };
+}
+
+function checkContainedFile(pluginDir, realPluginDir, relPosix, manifestDisplay, field, label, errors) {
+  const pathErr = validateRelativePath(relPosix);
+  if (pathErr) {
+    const example = label === "icon" ? "icon.svg" : "adapter.mjs";
+    addError(errors, manifestDisplay, field, `${label}: ${pathErr}`, `Use a POSIX '/' relative path inside the plugin directory (for example, "${example}")`);
+    return false;
+  }
+  const abs = path.join(pluginDir, ...relPosix.split("/"));
+  let lstat;
+  try {
+    lstat = fs.lstatSync(abs);
+  } catch {
+    addError(errors, manifestDisplay, field, `Declared ${label} file "${relPosix}" does not exist`, `Add "${relPosix}" inside the plugin directory or update ${field}`);
+    return false;
+  }
+  if (realPluginDir) {
+    let realTarget;
+    try {
+      realTarget = fs.realpathSync(abs);
+    } catch {
+      addError(errors, manifestDisplay, field, `Declared ${label} file "${relPosix}" is a broken symlink`, `Replace "${relPosix}" with a regular file inside the plugin directory`);
+      return false;
+    }
+    if (!isInsideDir(realPluginDir, realTarget)) {
+      addError(errors, manifestDisplay, field, `Declared ${label} file "${relPosix}" resolves outside the plugin directory`, `Move "${relPosix}" inside the plugin directory without escaping symlinks`);
+      return false;
+    }
+    if (!fs.statSync(realTarget).isFile()) {
+      addError(errors, manifestDisplay, field, `Declared ${label} path "${relPosix}" is not a regular file`, `Point ${field} to a regular file inside the plugin directory`);
+      return false;
+    }
+  } else if (!lstat.isFile()) {
+    addError(errors, manifestDisplay, field, `Declared ${label} path "${relPosix}" is not a regular file`, `Point ${field} to a regular file inside the plugin directory`);
+    return false;
+  }
+  return true;
+}
+
+function getEffectivePrefixes(manifest) {
+  const seen = new Set();
+  const list = [];
+  const add = (value, field) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      list.push({ value: trimmed, key, field });
+    }
+  };
+  if (typeof manifest.session_prefix === "string") add(manifest.session_prefix, "session_prefix");
+  if (Array.isArray(manifest.session_prefixes)) {
+    manifest.session_prefixes.forEach((p, idx) => add(p, `session_prefixes[${idx}]`));
+  }
+  if (list.length === 0 && typeof manifest.id === "string" && manifest.id.trim()) {
+    add(`${manifest.id.trim()}_`, "session_prefix");
+  }
+  return list;
+}
+
+function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, errors) {
+  const manifestPath = path.join(pluginDir, "plugin.json");
+  if (!fs.existsSync(manifestPath)) {
+    addError(errors, manifestDisplay, "<file>", "Missing plugin.json manifest", "Create a valid plugin.json manifest in the plugin directory");
+    return { manifest: null, canProbeRpc: false };
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  } catch (err) {
+    addError(errors, manifestDisplay, "<json>", `Invalid JSON in plugin.json (${err.message})`, "Fix JSON syntax errors and save as UTF-8");
+    return { manifest: null, canProbeRpc: false };
+  }
+  if (!isPlainObject(manifest)) {
+    addError(errors, manifestDisplay, "<root>", "Manifest root must be a JSON object", "Wrap plugin fields in a top-level JSON object");
+    return { manifest: null, canProbeRpc: false };
+  }
+
+  if (manifest.schema_version !== 1) {
+    addError(errors, manifestDisplay, "schema_version", `Unsupported schema_version "${manifest.schema_version}" (expected 1)`, 'Set "schema_version": 1');
+  }
+
+  if (typeof manifest.id !== "string" || manifest.id.trim().length === 0) {
+    addError(errors, manifestDisplay, "id", "Missing or empty plugin id", 'Set "id" to a lowercase identifier matching /^[a-z][a-z0-9_-]{1,63}$/');
+  } else {
+    if (!PLUGIN_ID_RE.test(manifest.id)) {
+      addError(errors, manifestDisplay, "id", `Invalid plugin id "${manifest.id}" (must match /^[a-z][a-z0-9_-]{1,63}$/)`, "Use 2-64 lowercase ASCII letters, digits, underscores, or hyphens starting with a letter");
+    }
+    if (isReservedNativeAgent(manifest.id)) {
+      addError(errors, manifestDisplay, "id", `Plugin id "${manifest.id}" is a reserved AgentHub native agent ID`, `Choose a non-reserved id (reserved: ${[...RESERVED_NATIVE_AGENTS].join(", ")})`);
+    }
+  }
+
+  if (typeof manifest.name !== "string" || !manifest.name.trim()) {
+    addError(errors, manifestDisplay, "name", "Missing or empty plugin name", 'Provide a non-empty string for "name"');
+  }
+  if (typeof manifest.version !== "string" || !manifest.version.trim()) {
+    addError(errors, manifestDisplay, "version", "Missing or empty plugin version", 'Provide a semantic version string such as "1.0.0"');
+  }
+
+  if (manifest.session_prefix !== undefined && manifest.session_prefix !== null) {
+    const err = validateIdentifierToken(manifest.session_prefix);
+    if (err) addError(errors, manifestDisplay, "session_prefix", err, 'Use a non-reserved prefix of 4-64 characters (for example, "myplugin_")');
+  }
+  if (manifest.session_prefixes !== undefined) {
+    if (!Array.isArray(manifest.session_prefixes)) {
+      addError(errors, manifestDisplay, "session_prefixes", "session_prefixes must be an array of strings", 'Set "session_prefixes" to an array of 4-64 char prefix strings');
+    } else {
+      manifest.session_prefixes.forEach((prefix, idx) => {
+        const err = validateIdentifierToken(prefix);
+        if (err) addError(errors, manifestDisplay, `session_prefixes[${idx}]`, err, "Use a non-reserved prefix of 4-64 characters");
+      });
+    }
+  }
+  if (manifest.aliases !== undefined) {
+    if (!Array.isArray(manifest.aliases)) {
+      addError(errors, manifestDisplay, "aliases", "aliases must be an array of strings", 'Set "aliases" to an array of 4-64 char alias strings');
+    } else {
+      const seenLocal = new Set();
+      manifest.aliases.forEach((alias, idx) => {
+        const err = validateIdentifierToken(alias);
+        if (err) {
+          addError(errors, manifestDisplay, `aliases[${idx}]`, err, "Use a non-reserved alias of 4-64 characters");
+        } else {
+          const lower = alias.trim().toLowerCase();
+          if (seenLocal.has(lower)) {
+            addError(errors, manifestDisplay, `aliases[${idx}]`, `Duplicate alias "${alias}" within the same plugin`, "Remove the duplicate alias entry");
+          }
+          seenLocal.add(lower);
+        }
+      });
+    }
+  }
+
+  if (manifest.icon !== undefined && manifest.icon !== null && manifest.icon !== "") {
+    checkContainedFile(pluginDir, realPluginDir, manifest.icon, manifestDisplay, "icon", "icon", errors);
+  }
+
+  let canProbeRpc = true;
+  if (!isPlainObject(manifest.runtime)) {
+    addError(errors, manifestDisplay, "runtime", "Missing or invalid runtime object", 'Define "runtime": { "protocol": "acp", "command": "node", "args": ["adapter.mjs"], "env": {} }');
+    canProbeRpc = false;
+  } else {
+    const rt = manifest.runtime;
+    const protocol = rt.protocol === undefined ? "acp" : rt.protocol;
+    if (protocol !== "acp") {
+      addError(errors, manifestDisplay, "runtime.protocol", `Unsupported runtime.protocol "${protocol}" (expected "acp")`, 'Set "runtime.protocol": "acp"');
+      canProbeRpc = false;
+    }
+    if (typeof rt.command !== "string" || !rt.command.trim()) {
+      addError(errors, manifestDisplay, "runtime.command", "Missing or empty runtime.command", 'Set "runtime.command": "node"');
+      canProbeRpc = false;
+    } else if (rt.command.trim().toLowerCase() !== "node") {
+      addError(errors, manifestDisplay, "runtime.command", `Forbidden runtime.command "${rt.command}" (AgentHub Runner only allows "node" by default)`, 'Set "runtime.command": "node" with a local .mjs/.js entrypoint in runtime.args[0]');
+      canProbeRpc = false;
+    }
+
+    if (rt.env !== undefined) {
+      if (!isPlainObject(rt.env)) {
+        addError(errors, manifestDisplay, "runtime.env", "runtime.env must be a JSON object of string key-value pairs", 'Set "runtime.env": {}');
+        canProbeRpc = false;
+      } else {
+        for (const key of Object.keys(rt.env)) {
+          if (FORBIDDEN_ENV_KEYS.has(key.trim().toUpperCase())) {
+            addError(errors, manifestDisplay, `runtime.env.${key}`, `Forbidden runtime.env key "${key}" rejected by AgentHub Runner`, `Remove "${key}" from runtime.env`);
+            canProbeRpc = false;
+          }
+        }
+      }
+    }
+
+    if (!Array.isArray(rt.args) || rt.args.length === 0) {
+      addError(errors, manifestDisplay, "runtime.args", "runtime.args must be a non-empty array with the adapter entrypoint at args[0]", 'Set "runtime.args": ["adapter.mjs"]');
+      canProbeRpc = false;
+    } else {
+      const firstArg = rt.args[0];
+      if (typeof firstArg !== "string" || !/\.(mjs|js)$/i.test(firstArg.trim())) {
+        addError(errors, manifestDisplay, "runtime.args[0]", `Invalid Node.js entrypoint "${firstArg}" (must end with .mjs or .js)`, 'Set runtime.args[0] to a relative .mjs or .js file such as "adapter.mjs"');
+        canProbeRpc = false;
+      } else if (!checkContainedFile(pluginDir, realPluginDir, firstArg, manifestDisplay, "runtime.args[0]", "entrypoint", errors)) {
+        canProbeRpc = false;
+      }
+
+      rt.args.forEach((arg, idx) => {
+        if (typeof arg !== "string") {
+          addError(errors, manifestDisplay, `runtime.args[${idx}]`, "Runtime argument must be a string", "Ensure all elements in runtime.args are strings");
+          canProbeRpc = false;
+        } else if (isForbiddenNodeArg(arg)) {
+          addError(errors, manifestDisplay, `runtime.args[${idx}]`, `Forbidden Node.js runtime flag "${arg}" rejected by AgentHub Runner`, `Remove "${arg}" from runtime.args`);
+          canProbeRpc = false;
+        }
+      });
+    }
+  }
+
+  if (manifest.capabilities !== undefined && !isPlainObject(manifest.capabilities)) {
+    addError(errors, manifestDisplay, "capabilities", "capabilities must be a JSON object of boolean flags", 'Define "capabilities" as an object with boolean properties');
+  }
+
+  return { manifest, canProbeRpc };
+}
+
+async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-audit-home-"));
+  let child = null;
+  let rl = null;
+  const pending = new Map();
+
+  const rejectAllPending = (err) => {
+    for (const [, entry] of pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    pending.clear();
+  };
+
+  try {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.ZCODE_DB;
+    delete cleanEnv.GROK_HOME;
+    delete cleanEnv.GEMINI_CLI_HOME;
+    const safeManifestEnv = isPlainObject(manifest.runtime?.env) ? manifest.runtime.env : {};
+    child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: {
+        ...cleanEnv,
+        ...safeManifestEnv,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        XDG_CONFIG_HOME: path.join(tmpHome, ".config"),
+        XDG_DATA_HOME: path.join(tmpHome, ".local", "share"),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stderrBuf = "";
+    child.stderr.on("data", (chunk) => {
+      if (stderrBuf.length < 2048) stderrBuf += String(chunk);
+    });
+    child.on("error", (err) => rejectAllPending(new Error(`Adapter spawn failed: ${err.message}`)));
+    child.on("exit", (code, signal) => {
+      const detail = stderrBuf.trim() ? `: ${stderrBuf.trim().slice(0, 200)}` : "";
+      rejectAllPending(new Error(`Adapter exited unexpectedly (code=${code}, signal=${signal})${detail}`));
+    });
+
+    rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
+      }
+    });
+
+    let nextId = 1;
+    const callRpc = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`RPC "${method}" timed out after ${RPC_TIMEOUT_MS}ms`));
+        }, RPC_TIMEOUT_MS);
+        pending.set(id, { resolve, reject, timer });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    let initResp;
+    try {
+      initResp = await callRpc("initialize", { protocolVersion: "1.0" });
+    } catch (err) {
+      addError(errors, manifestDisplay, "runtime.rpc.initialize", err.message, "Ensure the adapter handles JSON-RPC 2.0 'initialize' over stdio within the timeout");
+      return;
+    }
+
+    const manifestCaps = isPlainObject(manifest.capabilities) ? manifest.capabilities : {};
+    if (initResp.error) {
+      addError(errors, manifestDisplay, "runtime.rpc.initialize", `initialize returned JSON-RPC error ${initResp.error.code}: ${initResp.error.message}`, "Return a valid initialize result containing protocolVersion and capabilities");
+    } else {
+      const result = initResp.result;
+      if (!isPlainObject(result) || typeof result.protocolVersion !== "string" || !result.protocolVersion.trim()) {
+        addError(errors, manifestDisplay, "runtime.rpc.initialize.protocolVersion", "initialize result is missing a non-empty protocolVersion string", 'Return { protocolVersion: "1.0", capabilities: { ... } } from initialize');
+      }
+      if (!isPlainObject(result?.capabilities)) {
+        addError(errors, manifestDisplay, "capabilities", "initialize result is missing a capabilities object", "Return a capabilities object from initialize matching plugin.json");
+      } else {
+        for (const key of new Set([...CAPABILITY_KEYS, ...Object.keys(manifestCaps)])) {
+          if (typeof manifestCaps[key] !== "boolean") continue;
+          if (result.capabilities[key] !== manifestCaps[key]) {
+            addError(errors, manifestDisplay, `capabilities.${key}`, `Mismatch between plugin.json (${manifestCaps[key]}) and initialize RPC response (${JSON.stringify(result.capabilities[key])})`, `Align initialize capabilities.${key} with plugin.json`);
+          }
+        }
+      }
+    }
+
+    try {
+      const probeResp = await callRpc("agenthub/probe", {});
+      if (probeResp.error?.code === -32601) {
+        addError(errors, manifestDisplay, "runtime.rpc.agenthub/probe", 'Live RPC "agenthub/probe" returned JSON-RPC -32601 (Method not found)', `Implement the "agenthub/probe" handler in ${manifest.runtime.args[0]}`);
+      }
+    } catch (err) {
+      addError(errors, manifestDisplay, "runtime.rpc.agenthub/probe", err.message, `Ensure "agenthub/probe" responds cleanly without hanging or crashing in ${manifest.runtime.args[0]}`);
+      return;
+    }
+
+    const probePrefix = getEffectivePrefixes(manifest)[0]?.value || `${manifest.id || "plugin"}_`;
+    for (const [capKey, method, buildParams] of CAPABILITY_RPC_MAP) {
+      if (manifestCaps[capKey] !== true) continue;
+      try {
+        const resp = await callRpc(method, buildParams(probePrefix));
+        if (resp.error?.code === -32601) {
+          addError(errors, manifestDisplay, `capabilities.${capKey}`, `Live RPC "${method}" returned JSON-RPC -32601 (Method not found) while capabilities.${capKey} is true`, `Implement "${method}" in ${manifest.runtime.args[0]} or set capabilities.${capKey} to false`);
+        }
+      } catch (err) {
+        addError(errors, manifestDisplay, `capabilities.${capKey}`, `Live RPC "${method}" failed: ${err.message}`, `Ensure "${method}" responds cleanly with an isolated HOME in ${manifest.runtime.args[0]}`);
+        return;
+      }
+    }
+  } finally {
+    if (rl) rl.close();
+    if (child && !child.killed) {
+      try {
+        child.kill();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+}
+
+function checkCrossPluginCollisions(auditedPlugins, errors) {
+  const seenIds = new Map();
+  const seenIdOrAlias = new Map();
+  const allPrefixes = [];
+
+  for (const { manifest, manifestDisplay } of auditedPlugins) {
+    if (!manifest) continue;
+    if (typeof manifest.id === "string" && manifest.id.trim()) {
+      const idLower = manifest.id.trim().toLowerCase();
+      if (seenIds.has(idLower)) {
+        addError(errors, manifestDisplay, "id", `Duplicate plugin id "${manifest.id}" (case-insensitive collision with ${seenIds.get(idLower)})`, "Assign a unique plugin id across all plugins");
+      } else {
+        seenIds.set(idLower, manifestDisplay);
+      }
+      const prev = seenIdOrAlias.get(idLower);
+      if (prev && prev.manifestDisplay !== manifestDisplay) {
+        addError(errors, manifestDisplay, "id", `Plugin id "${manifest.id}" collides case-insensitively with ${prev.kind} "${prev.raw}" in ${prev.manifestDisplay}`, "Choose a unique plugin id that does not collide with another plugin's id or alias");
+      } else if (!prev) {
+        seenIdOrAlias.set(idLower, { manifestDisplay, kind: "id", raw: manifest.id });
+      }
+    }
+
+    if (Array.isArray(manifest.aliases)) {
+      manifest.aliases.forEach((alias, idx) => {
+        if (typeof alias !== "string" || !alias.trim()) return;
+        const lower = alias.trim().toLowerCase();
+        const prev = seenIdOrAlias.get(lower);
+        if (prev && prev.manifestDisplay !== manifestDisplay) {
+          addError(errors, manifestDisplay, `aliases[${idx}]`, `Alias "${alias}" collides case-insensitively with ${prev.kind} "${prev.raw}" in ${prev.manifestDisplay}`, "Remove or rename the colliding alias");
+        } else if (!prev) {
+          seenIdOrAlias.set(lower, { manifestDisplay, kind: "alias", raw: alias });
+        }
+      });
+    }
+
+    for (const p of getEffectivePrefixes(manifest)) allPrefixes.push({ ...p, manifestDisplay });
+  }
+
+  for (let i = 0; i < allPrefixes.length; i += 1) {
+    for (let j = i + 1; j < allPrefixes.length; j += 1) {
+      const a = allPrefixes[i];
+      const b = allPrefixes[j];
+      if (a.manifestDisplay === b.manifestDisplay) continue;
+      if (a.key === b.key) {
+        addError(errors, b.manifestDisplay, b.field, `Exact session prefix collision "${b.value}" with ${a.manifestDisplay}:${a.field} ("${a.value}")`, "Choose distinct session prefixes across all plugins");
+      } else if (a.key.startsWith(b.key) || b.key.startsWith(a.key)) {
+        addError(errors, b.manifestDisplay, b.field, `Overlapping session prefix "${b.value}" with ${a.manifestDisplay}:${a.field} ("${a.value}")`, "Ensure no plugin session prefix is a prefix of another plugin's session prefix");
+      }
+    }
+  }
+}
+
+function auditRegistry(rootDir, auditedPlugins, errors) {
+  const registryPath = path.join(rootDir, "registry.json");
+  const regDisplay = "registry.json";
+
+  if (!fs.existsSync(registryPath)) {
+    addError(errors, regDisplay, "<file>", "Missing registry.json", 'Run "node scripts/build-registry.mjs" to generate registry.json');
+    return;
+  }
+
+  let registry;
+  try {
+    registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+  } catch (err) {
+    addError(errors, regDisplay, "<json>", `Invalid JSON in registry.json (${err.message})`, 'Run "node scripts/build-registry.mjs" to regenerate registry.json');
+    return;
+  }
+
+  if (!isPlainObject(registry) || registry.schema_version !== 1 || !Array.isArray(registry.plugins)) {
+    addError(errors, regDisplay, "schema_version", "registry.json must have schema_version: 1 and a plugins array", 'Run "node scripts/build-registry.mjs" to regenerate registry.json');
+    return;
+  }
+
+  const seenRegIds = new Map();
+  const pluginByIdLower = new Map();
+  for (const item of auditedPlugins) {
+    if (typeof item.manifest?.id === "string" && item.manifest.id.trim()) {
+      const lower = item.manifest.id.trim().toLowerCase();
+      if (!pluginByIdLower.has(lower)) pluginByIdLower.set(lower, item);
+    }
+  }
+
+  registry.plugins.forEach((entry, pIdx) => {
+    const entryPrefix = `plugins[${pIdx}]`;
+    if (!isPlainObject(entry) || typeof entry.id !== "string" || !entry.id.trim()) {
+      addError(errors, regDisplay, `${entryPrefix}.id`, "Missing or invalid plugin id in registry.json", 'Run "node scripts/build-registry.mjs" to regenerate registry.json');
+      return;
+    }
+
+    const idLower = entry.id.trim().toLowerCase();
+    if (seenRegIds.has(idLower)) {
+      addError(errors, regDisplay, `${entryPrefix}.id`, `Duplicate plugin id "${entry.id}" in registry.json (case-insensitive collision with plugins[${seenRegIds.get(idLower)}])`, "Remove duplicate plugin directories and regenerate registry.json");
+    } else {
+      seenRegIds.set(idLower, pIdx);
+    }
+
+    const matchedPlugin = pluginByIdLower.get(idLower);
+    if (!matchedPlugin) {
+      addError(errors, regDisplay, `${entryPrefix}.id`, `Registry entry "${entry.id}" has no matching plugin directory under plugins/`, 'Run "node scripts/build-registry.mjs" to sync registry.json with plugins/');
+    }
+    if (!Array.isArray(entry.files) || entry.files.length === 0) {
+      addError(errors, regDisplay, `${entryPrefix}.files`, `Registry entry "${entry.id}" has no files listed`, 'Run "node scripts/build-registry.mjs" to regenerate registry.json');
+      return;
+    }
+
+    const regFilePaths = new Set();
+    entry.files.forEach((file, fIdx) => {
+      const fField = `${entryPrefix}.files[${fIdx}]`;
+      const pathErr = validateRelativePath(file?.path);
+      if (pathErr) {
+        addError(errors, regDisplay, `${fField}.path`, pathErr, "Use POSIX '/' relative paths in registry.json file entries");
+      } else {
+        regFilePaths.add(file.path);
+      }
+
+      const urlErr = validateRelativePath(file?.url);
+      if (urlErr) {
+        addError(errors, regDisplay, `${fField}.url`, urlErr, "Use POSIX '/' relative paths in registry.json file URLs");
+        return;
+      }
+
+      const abs = path.join(rootDir, ...file.url.split("/"));
+      if (!fs.existsSync(abs)) {
+        addError(errors, regDisplay, `${fField}.url`, `Referenced file "${file.url}" does not exist on disk`, 'Restore the missing file or run "node scripts/build-registry.mjs"');
+        return;
+      }
+
+      if (matchedPlugin?.realPluginDir) {
+        let realTarget;
+        try {
+          realTarget = fs.realpathSync(abs);
+        } catch {
+          addError(errors, regDisplay, `${fField}.url`, `Referenced file "${file.url}" is a broken symlink`, "Replace the broken symlink with a regular file inside the plugin directory");
+          return;
+        }
+        if (!isInsideDir(matchedPlugin.realPluginDir, realTarget)) {
+          addError(errors, regDisplay, `${fField}.url`, `Referenced file "${file.url}" resolves outside the plugin directory`, "Ensure all packaged plugin files live inside the plugin directory");
+          return;
+        }
+      }
+
+      const bytes = fs.readFileSync(abs);
+      const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+      if (sha !== file.sha256) {
+        addError(errors, regDisplay, `${fField}.sha256`, `SHA-256 mismatch for "${file.url}" (expected ${file.sha256}, actual ${sha})`, 'Run "node scripts/build-registry.mjs" to update SHA-256 digests');
+      }
+      if (bytes.length !== file.size) {
+        addError(errors, regDisplay, `${fField}.size`, `Byte length mismatch for "${file.url}" (expected ${file.size}, actual ${bytes.length})`, 'Run "node scripts/build-registry.mjs" to update file sizes');
+      }
+    });
+
+    if (matchedPlugin) {
+      for (const relFile of matchedPlugin.regularFiles) {
+        if (!regFilePaths.has(relFile)) {
+          addError(errors, regDisplay, `${entryPrefix}.files`, `File "${relFile}" in ${matchedPlugin.displayDir} is missing from registry.json`, 'Run "node scripts/build-registry.mjs" to include all plugin files');
+        }
+      }
+    }
+  });
+
+  for (const item of auditedPlugins) {
+    const id = item.manifest?.id;
+    if (typeof id === "string" && id.trim() && !seenRegIds.has(id.trim().toLowerCase())) {
+      addError(errors, regDisplay, "plugins", `Plugin "${id}" (${item.manifestDisplay}) is missing from registry.json`, 'Run "node scripts/build-registry.mjs" to add the plugin to registry.json');
+    }
+  }
+}
+
+async function auditSinglePluginDir(pluginDir, rootDir = path.dirname(pluginDir)) {
+  const errors = [];
+  const absDir = path.resolve(pluginDir);
+  const displayDir = toPosixDisplay(rootDir, absDir);
+  const manifestDisplay = `${displayDir}/plugin.json`;
+
+  const { realPluginDir, regularFiles } = scanPluginDirFiles(absDir, displayDir, errors);
+  const { manifest, canProbeRpc } = validateManifestStatic(absDir, manifestDisplay, realPluginDir, errors);
+  if (manifest && canProbeRpc) await probePluginRpc(absDir, manifest, manifestDisplay, errors);
+
+  return { errors, plugin: { dir: absDir, displayDir, manifestDisplay, realPluginDir, regularFiles, manifest } };
+}
+
+async function auditRepo(rootDir) {
+  const errors = [];
+  const pluginsRoot = path.join(rootDir, "plugins");
+  if (!fs.existsSync(pluginsRoot)) {
+    addError(errors, "plugins", "<dir>", "Missing plugins/ directory", "Run this script from the repository root or pass --dir <pluginDir>");
+    return { errors, auditedPlugins: [] };
+  }
+
+  const dirs = fs.readdirSync(pluginsRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name));
+  const auditedPlugins = [];
+  for (const dirEntry of dirs) {
+    const pluginDir = path.join(pluginsRoot, dirEntry.name);
+    const displayDir = `plugins/${dirEntry.name}`;
+    const manifestDisplay = `${displayDir}/plugin.json`;
+    const { realPluginDir, regularFiles } = scanPluginDirFiles(pluginDir, displayDir, errors);
+    const { manifest, canProbeRpc } = validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, errors);
+    auditedPlugins.push({ dir: pluginDir, displayDir, manifestDisplay, realPluginDir, regularFiles, manifest, canProbeRpc });
+  }
+
+  checkCrossPluginCollisions(auditedPlugins, errors);
+  auditRegistry(rootDir, auditedPlugins, errors);
+
+  for (const item of auditedPlugins) {
+    if (item.manifest && item.canProbeRpc) {
+      await probePluginRpc(item.dir, item.manifest, item.manifestDisplay, errors);
+    }
+  }
+
+  return { errors, auditedPlugins };
+}
+
+function makeMinimalAdapter(overrides = {}) {
+  const caps = overrides.capabilities || {
+    discover: true, launch: true, resume: true, models: true, history: true, approvals: false,
+  };
+  return [
+    'import readline from "node:readline";',
+    "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+    "const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');",
+    'rl.on("line", (line) => {',
+    "  const t = line.trim(); if (!t) return;",
+    "  const { id, method } = JSON.parse(t);",
+    `  if (method === "initialize") send({ jsonrpc: "2.0", id, result: { protocolVersion: "1.0", capabilities: ${JSON.stringify(caps)} } });`,
+    '  else if (method === "agenthub/probe") send({ jsonrpc: "2.0", id, result: { available: false, binary_path: null, version: null, error: null } });',
+    '  else if (method === "agenthub/discover") send({ jsonrpc: "2.0", id, result: { sessions: [] } });',
+    '  else if (method === "agenthub/models") send({ jsonrpc: "2.0", id, result: { models: [] } });',
+    `  else if (method === "agenthub/history" && ${!overrides.omitHistory}) send({ jsonrpc: "2.0", id, result: { items: [] } });`,
+    '  else send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });',
+    "});",
+    "",
+  ].join("\n");
+}
+
+function writeFixturePlugin(pluginDir, manifest, adapterCode = makeMinimalAdapter(), includeIcon = true) {
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, "plugin.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  if (adapterCode !== null) fs.writeFileSync(path.join(pluginDir, "adapter.mjs"), adapterCode, "utf8");
+  if (includeIcon) fs.writeFileSync(path.join(pluginDir, "icon.svg"), "<svg></svg>\n", "utf8");
+}
+
+function buildFixtureRegistry(repoDir, pluginEntries) {
+  const plugins = pluginEntries.map(({ dirName, manifest, fileOverrides = {} }) => {
+    const pluginDir = path.join(repoDir, "plugins", dirName);
+    const files = fs.readdirSync(pluginDir).sort().map((name) => {
+      const bytes = fs.readFileSync(path.join(pluginDir, name));
+      return {
+        path: name,
+        url: `plugins/${dirName}/${name}`,
+        sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+        size: bytes.length,
+        ...(fileOverrides[name] || {}),
+      };
+    });
+    return { id: manifest.id, files };
+  });
+  fs.writeFileSync(path.join(repoDir, "registry.json"), JSON.stringify({ schema_version: 1, name: "Fixture", plugins }, null, 2) + "\n", "utf8");
+}
+
+const baseManifest = (overrides = {}) => ({
+  schema_version: 1,
+  id: "alpha_agent",
+  name: "Alpha Agent",
+  version: "1.0.0",
+  session_prefix: "alpha_",
+  icon: "icon.svg",
+  aliases: ["alpha_cli"],
+  runtime: { protocol: "acp", command: "node", args: ["adapter.mjs"], env: {} },
+  capabilities: { discover: true, launch: true, resume: true, models: true, history: true, approvals: false },
+  ...overrides,
+});
+
+async function runSelfTest() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-manifest-selftest-"));
+  const failures = [];
+  const expect = (label, condition, detail = "") => {
+    if (!condition) failures.push(`${label}${detail ? `: ${detail}` : ""}`);
+  };
+  const hasDiag = (errors, needle) => errors.some((e) => e.includes(needle) && e.includes(" - ") && e.includes("Fix:"));
+
+  try {
+    // 0. Valid baseline fixture
+    const validRepo = path.join(tmpRoot, "valid-repo");
+    const mValid = baseManifest();
+    writeFixturePlugin(path.join(validRepo, "plugins", "alpha"), mValid);
+    buildFixtureRegistry(validRepo, [{ dirName: "alpha", manifest: mValid }]);
+    const validRes = await auditRepo(validRepo);
+    expect("valid-baseline", validRes.errors.length === 0, validRes.errors.join("; "));
+
+    // 1. Defect Class 1: Duplicate plugin id (case-insensitive across dirs & registry.json)
+    const dupRepo = path.join(tmpRoot, "dup-id-repo");
+    const m1 = baseManifest({ id: "alpha_agent", session_prefix: "alpha_", aliases: ["alpha_one"] });
+    const m2 = baseManifest({ id: "ALPHA_AGENT", session_prefix: "beta_", aliases: ["beta_one"] });
+    writeFixturePlugin(path.join(dupRepo, "plugins", "alpha1"), m1);
+    writeFixturePlugin(path.join(dupRepo, "plugins", "alpha2"), m2);
+    buildFixtureRegistry(dupRepo, [{ dirName: "alpha1", manifest: m1 }, { dirName: "alpha2", manifest: m2 }]);
+    const dupRes = await auditRepo(dupRepo);
+    expect("defect-1-dup-plugin-id", hasDiag(dupRes.errors, "plugins/alpha2/plugin.json:id"), dupRes.errors.join("; "));
+    expect("defect-1-dup-registry-id", hasDiag(dupRes.errors, "registry.json:plugins[1].id"), dupRes.errors.join("; "));
+
+    // 2. Defect Class 2: Cross-plugin alias & overlapping prefix collisions
+    const colRepo = path.join(tmpRoot, "collision-repo");
+    const c1 = baseManifest({ id: "delta_one", session_prefix: "delta_", aliases: ["shared_alias"] });
+    const c2 = baseManifest({ id: "gamma_two", session_prefix: "delta_sub_", aliases: ["SHARED_ALIAS"] });
+    writeFixturePlugin(path.join(colRepo, "plugins", "delta"), c1);
+    writeFixturePlugin(path.join(colRepo, "plugins", "gamma"), c2);
+    buildFixtureRegistry(colRepo, [{ dirName: "delta", manifest: c1 }, { dirName: "gamma", manifest: c2 }]);
+    const colRes = await auditRepo(colRepo);
+    expect("defect-2-alias-collision", hasDiag(colRes.errors, "plugins/gamma/plugin.json:aliases[0]"), colRes.errors.join("; "));
+    expect("defect-2-prefix-overlap", hasDiag(colRes.errors, "plugins/gamma/plugin.json:session_prefix"), colRes.errors.join("; "));
+
+    // 3. Defect Class 3: Runner identifier bounds, reserved ID, unsafe path, symlink escape, hash/size mismatch
+    const parityRepo = path.join(tmpRoot, "parity-repo");
+    const mParity = baseManifest({ id: "codex", session_prefix: "ab_", aliases: ["xy"], icon: "sub\\icon.svg" });
+    const parityPluginDir = path.join(parityRepo, "plugins", "bad-parity");
+    writeFixturePlugin(parityPluginDir, mParity);
+    const outsideFile = path.join(tmpRoot, "outside-secret.txt");
+    fs.writeFileSync(outsideFile, "secret\n", "utf8");
+    let symlinkTested = false;
+    try {
+      fs.symlinkSync(outsideFile, path.join(parityPluginDir, "escape.txt"));
+      symlinkTested = true;
+    } catch {
+      // Symlinks may be restricted on some Windows setups
+    }
+    buildFixtureRegistry(parityRepo, [{
+      dirName: "bad-parity",
+      manifest: mParity,
+      fileOverrides: { "adapter.mjs": { sha256: "0".repeat(64), size: 999999 } },
+    }]);
+    const parityRes = await auditRepo(parityRepo);
+    expect("defect-3-reserved-id", hasDiag(parityRes.errors, "plugins/bad-parity/plugin.json:id"), parityRes.errors.join("; "));
+    expect("defect-3-short-prefix", hasDiag(parityRes.errors, "plugins/bad-parity/plugin.json:session_prefix"), parityRes.errors.join("; "));
+    expect("defect-3-short-alias", hasDiag(parityRes.errors, "plugins/bad-parity/plugin.json:aliases[0]"), parityRes.errors.join("; "));
+    expect("defect-3-windows-path", hasDiag(parityRes.errors, "plugins/bad-parity/plugin.json:icon"), parityRes.errors.join("; "));
+    if (symlinkTested) {
+      expect("defect-3-symlink-escape", hasDiag(parityRes.errors, "plugins/bad-parity/escape.txt:<symlink>"), parityRes.errors.join("; "));
+    }
+    expect("defect-3-sha256-mismatch", hasDiag(parityRes.errors, ".sha256"), parityRes.errors.join("; "));
+    expect("defect-3-size-mismatch", hasDiag(parityRes.errors, ".size"), parityRes.errors.join("; "));
+
+    // 4. Defect Class 4: Runtime security parity & missing assets
+    const secDir = path.join(tmpRoot, "sec-plugin");
+    const mSec = baseManifest({
+      id: "sec_bad",
+      session_prefix: "secbad_",
+      icon: "missing-icon.svg",
+      runtime: {
+        protocol: "acp",
+        command: "node",
+        args: ["missing-adapter.mjs", "--eval=1", "--require", "evil"],
+        env: { NODE_OPTIONS: "--inspect", PATH: "/tmp/evil", LD_PRELOAD: "/tmp/x.so" },
+      },
+    });
+    writeFixturePlugin(secDir, mSec, null, false);
+    const secRes = await auditSinglePluginDir(secDir, tmpRoot);
+    expect("defect-4-env-node-options", hasDiag(secRes.errors, "plugin.json:runtime.env.NODE_OPTIONS"), secRes.errors.join("; "));
+    expect("defect-4-env-path", hasDiag(secRes.errors, "plugin.json:runtime.env.PATH"), secRes.errors.join("; "));
+    expect("defect-4-env-ld-preload", hasDiag(secRes.errors, "plugin.json:runtime.env.LD_PRELOAD"), secRes.errors.join("; "));
+    expect("defect-4-forbidden-eval", hasDiag(secRes.errors, "plugin.json:runtime.args[1]"), secRes.errors.join("; "));
+    expect("defect-4-forbidden-require", hasDiag(secRes.errors, "plugin.json:runtime.args[2]"), secRes.errors.join("; "));
+    expect("defect-4-missing-entrypoint", hasDiag(secRes.errors, "plugin.json:runtime.args[0]"), secRes.errors.join("; "));
+    expect("defect-4-missing-icon", hasDiag(secRes.errors, "plugin.json:icon"), secRes.errors.join("; "));
+
+    // 5. Defect Class 5: Live stdio capability-to-RPC mismatch & -32601
+    const rpcDir = path.join(tmpRoot, "rpc-bad-plugin");
+    const mRpc = baseManifest({ id: "rpc_bad", session_prefix: "rpcbad_" });
+    const badAdapter = makeMinimalAdapter({
+      capabilities: { discover: true, launch: true, resume: true, models: false, history: true, approvals: false },
+      omitHistory: true,
+    });
+    writeFixturePlugin(rpcDir, mRpc, badAdapter, true);
+    const rpcRes = await auditSinglePluginDir(rpcDir, tmpRoot);
+    expect("defect-5-cap-mismatch", hasDiag(rpcRes.errors, "plugin.json:capabilities.models"), rpcRes.errors.join("; "));
+    expect("defect-5-rpc-32601", hasDiag(rpcRes.errors, "plugin.json:capabilities.history"), rpcRes.errors.join("; "));
+
+    // 6. Defect Class 6: Single-pass collection confirmed across multiple simultaneous faults
+    expect("defect-6-single-pass-count", secRes.errors.length >= 7, `expected >=7 errors, got ${secRes.errors.length}`);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  if (failures.length > 0) {
+    console.error("check-plugin-manifests: --self-test FAILED:");
+    for (const f of failures) console.error(`  - ${f}`);
+    process.exit(1);
+  }
+  console.log("PASS: check-plugin-manifests --self-test (all 6 defect classes + valid baseline verified)");
+}
+
+function parseArgs(argv) {
+  let dir = null;
+  let root = null;
+  let selfTest = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--dir") {
+      const next = argv[i + 1];
+      if (!next) throw new Error("--dir requires a plugin directory path");
+      dir = path.resolve(next);
+      i += 1;
+    } else if (arg === "--root") {
+      const next = argv[i + 1];
+      if (!next) throw new Error("--root requires a repository root path");
+      root = path.resolve(next);
+      i += 1;
+    } else if (arg === "--self-test") {
+      selfTest = true;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  if (selfTest && (dir || root)) {
+    throw new Error("--self-test cannot be combined with --dir or --root");
+  }
+  return { dir, root, selfTest };
+}
+
+async function main() {
+  let opts;
+  try {
+    opts = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`check-plugin-manifests: ${err.message}`);
+    console.error("Usage: node scripts/check-plugin-manifests.mjs [--dir <pluginDir> | --root <repoDir> | --self-test]");
+    process.exit(1);
+  }
+
+  if (opts.selfTest) {
+    await runSelfTest();
+    return;
+  }
+
+  if (opts.dir) {
+    const { errors, plugin } = await auditSinglePluginDir(opts.dir, process.cwd());
+    if (errors.length > 0) {
+      for (const err of errors) console.error(err);
+      console.error(`FAIL: check-plugin-manifests found ${errors.length} error(s) in ${plugin.displayDir}`);
+      process.exit(1);
+    }
+    console.log(`PASS: check-plugin-manifests audited plugin "${plugin.manifest?.id}" (${plugin.displayDir})`);
+    return;
+  }
+
+  const rootDir = opts.root ?? DEFAULT_ROOT;
+  const { errors, auditedPlugins } = await auditRepo(rootDir);
+  if (errors.length > 0) {
+    for (const err of errors) console.error(err);
+    console.error(`FAIL: check-plugin-manifests found ${errors.length} error(s) across ${auditedPlugins.length} plugin(s)`);
+    process.exit(1);
+  }
+  const ids = auditedPlugins.map((p) => p.manifest?.id).filter(Boolean).join(", ");
+  console.log(`PASS: check-plugin-manifests audited ${auditedPlugins.length} plugin(s) (${ids}) and registry.json`);
+}
+
+main();
