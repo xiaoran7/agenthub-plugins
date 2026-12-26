@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "jetbrains_junie",
+  "name": "Junie",
+  "display_name": "JetBrains Junie",
+  "version": "1.0.0",
+  "category": "agent",
+  "description": "Standalone JetBrains Junie CLI ACP adapter supporting stdio ACP sessions, model listing, and bidirectional permission approvals without requiring a running JetBrains IDE",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/jetbrains-junie",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "junie_",
+  "icon": "icon.svg",
+  "aliases": [
+    "junie"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "junie"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": false,
+    "launch": true,
+    "resume": false,
+    "models": true,
+    "history": false,
+    "approvals": true
+  }
+}
