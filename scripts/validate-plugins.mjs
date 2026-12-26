@@ -434,6 +434,7 @@ import readline from "node:readline";
 const args = process.argv.slice(2);
 const authMode = process.env.FAKE_CURSOR_AUTH_MODE || "authenticated";
 const authLog = process.env.FAKE_CURSOR_AUTH_LOG || "";
+const exitMode = process.env.FAKE_CURSOR_EXIT_MODE || "";
 
 if (args.includes("--version")) {
   process.stdout.write("2026.12.23-045d656\\n");
@@ -511,6 +512,23 @@ rl.on("line", (line) => {
   }
 
   if (method === "session/new") {
+    if (exitMode === "crash_with_pii") {
+      process.stderr.write("Diagnostics for synthetic-user@example.invalid: PRIVATE_NOTE_CANARY_98765\\n");
+      process.exit(1);
+    }
+    if (exitMode === "auth_crash_with_pii") {
+      process.stderr.write("Not logged in for synthetic-user@example.invalid (PRIVATE_NOTE_CANARY_98765)\\n");
+      process.exit(1);
+    }
+    if (exitMode === "clean_exit_with_pii") {
+      process.stderr.write("Closing session for synthetic-user@example.invalid PRIVATE_NOTE_CANARY_98765\\n");
+      process.exit(0);
+    }
+    if (exitMode === "signal_with_pii") {
+      process.stderr.write("Terminating synthetic-user@example.invalid PRIVATE_NOTE_CANARY_98765\\n");
+      process.kill(process.pid, "SIGTERM");
+      return;
+    }
     if (authMode === "unauthenticated") {
       send({
         jsonrpc: "2.0",
@@ -877,7 +895,88 @@ rl.on("line", (line) => {
   assert.equal(cursorFallback.options.windowsHide, true);
   assert.equal(cursorFallback.options.shell, undefined);
   assert.throws(() => resolveCursorSpawn(cursorPlainCmd, ["acp&calc"], "win32"));
-  console.log("PASS: cursor_cli ACP plugin fixture, auth, discovery & Windows shim tests");
+
+  // 5e. Child exit stderr sanitization regression: distinguish exit causes without leaking raw stderr
+  const piiEmailMarker = "synthetic-user@example.invalid";
+  const piiNoteMarker = "PRIVATE_NOTE_CANARY_98765";
+
+  const [curCrashResp] = await callAdapterRaw(
+    path.join(rootDir, "plugins/cursor-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CURSOR_AGENT_BINARY: fakeCursorBin,
+      FAKE_CURSOR_EXIT_MODE: "crash_with_pii",
+    },
+    [["session/new", { cwd: tmpHome, mcpServers: [] }]],
+  );
+  assert.equal(curCrashResp.error?.code, -32000);
+  assert.equal(curCrashResp.error?.data?.category, "process_error");
+  assert.equal(curCrashResp.error?.data?.exitCode, 1);
+  assert.equal(curCrashResp.error?.data?.signal, null);
+  assert.match(curCrashResp.error?.message || "", /category=process_error/);
+  assert.match(curCrashResp.error?.message || "", /code=1/);
+  assert.match(curCrashResp.error?.message || "", /cursor-agent status/i);
+  const curCrashSerialized = JSON.stringify(curCrashResp);
+  assert.ok(!curCrashSerialized.includes(piiEmailMarker), "stderr email marker leaked in JSON-RPC response");
+  assert.ok(!curCrashSerialized.includes(piiNoteMarker), "stderr private note marker leaked in JSON-RPC response");
+
+  const [curAuthCrashResp] = await callAdapterRaw(
+    path.join(rootDir, "plugins/cursor-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CURSOR_AGENT_BINARY: fakeCursorBin,
+      FAKE_CURSOR_EXIT_MODE: "auth_crash_with_pii",
+    },
+    [["session/new", { cwd: tmpHome, mcpServers: [] }]],
+  );
+  assert.equal(curAuthCrashResp.error?.code, -32000);
+  assert.equal(curAuthCrashResp.error?.data?.category, "auth_required");
+  assert.equal(curAuthCrashResp.error?.data?.exitCode, 1);
+  assert.match(curAuthCrashResp.error?.message || "", /cursor-agent login/i);
+  assert.match(curAuthCrashResp.error?.message || "", /CURSOR_API_KEY/);
+  const curAuthCrashSerialized = JSON.stringify(curAuthCrashResp);
+  assert.ok(!curAuthCrashSerialized.includes(piiEmailMarker), "stderr email marker leaked in auth exit response");
+  assert.ok(!curAuthCrashSerialized.includes(piiNoteMarker), "stderr private note marker leaked in auth exit response");
+
+  const [curCleanExitResp] = await callAdapterRaw(
+    path.join(rootDir, "plugins/cursor-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CURSOR_AGENT_BINARY: fakeCursorBin,
+      FAKE_CURSOR_EXIT_MODE: "clean_exit_with_pii",
+    },
+    [["session/new", { cwd: tmpHome, mcpServers: [] }]],
+  );
+  assert.equal(curCleanExitResp.error?.code, -32000);
+  assert.equal(curCleanExitResp.error?.data?.category, "unexpected_exit");
+  assert.equal(curCleanExitResp.error?.data?.exitCode, 0);
+  const curCleanExitSerialized = JSON.stringify(curCleanExitResp);
+  assert.ok(!curCleanExitSerialized.includes(piiEmailMarker), "stderr email marker leaked in clean exit response");
+  assert.ok(!curCleanExitSerialized.includes(piiNoteMarker), "stderr private note marker leaked in clean exit response");
+
+  if (process.platform !== "win32") {
+    const [curSignalResp] = await callAdapterRaw(
+      path.join(rootDir, "plugins/cursor-cli"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CURSOR_AGENT_BINARY: fakeCursorBin,
+        FAKE_CURSOR_EXIT_MODE: "signal_with_pii",
+      },
+      [["session/new", { cwd: tmpHome, mcpServers: [] }]],
+    );
+    assert.equal(curSignalResp.error?.code, -32000);
+    assert.equal(curSignalResp.error?.data?.category, "terminated_by_signal");
+    assert.equal(curSignalResp.error?.data?.signal, "SIGTERM");
+    const curSignalSerialized = JSON.stringify(curSignalResp);
+    assert.ok(!curSignalSerialized.includes(piiEmailMarker), "stderr email marker leaked in signal exit response");
+    assert.ok(!curSignalSerialized.includes(piiNoteMarker), "stderr private note marker leaked in signal exit response");
+  }
+
+  console.log("PASS: cursor_cli ACP plugin fixture, auth, discovery, exit sanitization & Windows shim tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }

@@ -44,8 +44,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/cursor-cli/adapter.mjs",
-          "sha256": "304735e5a738e5f7c879b6deb455cc020dd56f7918e2c106b76aaec9d8ba6c9e",
-          "size": 17070
+          "sha256": "9bebce6aec2fff87983ae232853fd31b811868d4d5990ef4f5a4c7300c4cf8c0",
+          "size": 18587
         },
         {
           "path": "icon.svg",

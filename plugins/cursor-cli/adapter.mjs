@@ -316,9 +316,49 @@ let childNextId = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
 
-function resetChildState(reason) {
+export function classifyChildExit(code, signal, stderrText = "") {
+  const text = String(stderrText || "");
+  const exitCode = typeof code === "number" ? code : null;
+  const exitSignal = signal ? String(signal) : null;
+
+  let category = "process_error";
+  let hint = 'Run "cursor-agent status" locally to inspect CLI diagnostics and retry.';
+
+  if (
+    /not\s+logged\s+in|unauthenticated|authentication\s+required|login\s+required|invalid\s+api[_ ]?key|missing\s+api[_ ]?key|unauthorized/i.test(
+      text,
+    )
+  ) {
+    category = "auth_required";
+    hint = AUTH_ACTION_HINT;
+  } else if (exitCode === 127 || /command\s+not\s+found|\benoent\b/i.test(text)) {
+    category = "cli_not_found";
+    hint = MISSING_CLI_HINT;
+  } else if (exitSignal) {
+    category = "terminated_by_signal";
+    hint = 'Retry the request or run "cursor-agent status" locally to check CLI diagnostics.';
+  } else if (exitCode === 0) {
+    category = "unexpected_exit";
+    hint = 'Retry the request or verify "cursor-agent acp" support locally.';
+  }
+
+  const message = `cursor-agent acp exited (category=${category}, code=${exitCode ?? "null"}, signal=${exitSignal ?? "null"}). ${hint}`;
+  return {
+    category,
+    exitCode,
+    signal: exitSignal,
+    message,
+    data: {
+      category,
+      exitCode,
+      signal: exitSignal,
+    },
+  };
+}
+
+function resetChildState(reason, data) {
   for (const [, pending] of childPending.entries()) {
-    pending.reject(new ChildRpcError(-32000, reason));
+    pending.reject(new ChildRpcError(-32000, reason, data));
   }
   childPending.clear();
   hostPermissions.clear();
@@ -401,15 +441,21 @@ function ensureCursorChild() {
 
   proc.on("error", (err) => {
     if (childProc === proc) {
-      resetChildState(`cursor-agent acp spawn failed: ${err.message}`);
+      const errCode =
+        err && typeof err === "object" && "code" in err && err.code
+          ? String(err.code)
+          : "SPAWN_ERROR";
+      resetChildState(
+        `cursor-agent acp spawn failed (category=spawn_error, code=${errCode}). ${MISSING_CLI_HINT}`,
+        { category: "spawn_error", code: errCode },
+      );
     }
   });
 
-  proc.on("exit", (code, signal) => {
+  proc.on("close", (code, signal) => {
     if (childProc === proc) {
-      const detail = stderrTail.trim();
-      const suffix = detail ? `: ${detail.slice(-300)}` : "";
-      resetChildState(`cursor-agent acp exited (code=${code ?? "null"}, signal=${signal ?? "null"})${suffix}`);
+      const exitInfo = classifyChildExit(code, signal, stderrTail);
+      resetChildState(exitInfo.message, exitInfo.data);
     }
   });
 
