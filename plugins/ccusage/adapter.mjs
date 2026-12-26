@@ -170,22 +170,20 @@ function sanitizeText(input) {
   );
   const sortedHomes = Array.from(homeCandidates).sort((a, b) => b.length - a.length);
   for (const dir of sortedHomes) {
-    text = text.replace(new RegExp(escapeRegExp(dir), "g"), "<redacted-home>");
-    const slashVariant = dir.replace(/\\/g, "/");
-    if (slashVariant !== dir) {
-      text = text.replace(new RegExp(escapeRegExp(slashVariant), "g"), "<redacted-home>");
-    }
-    const backslashVariant = dir.replace(/\//g, "\\");
-    if (backslashVariant !== dir) {
-      text = text.replace(new RegExp(escapeRegExp(backslashVariant), "g"), "<redacted-home>");
+    const variants = new Set([dir, dir.replace(/\\/g, "/"), dir.replace(/\//g, "\\")]);
+    for (const variant of variants) {
+      text = text.replace(
+        new RegExp(`${escapeRegExp(variant)}(?:[\\\\/][^\\s"'` + "`" + `<>|,;)\\]]*)*`, "g"),
+        "<redacted-home>",
+      );
     }
   }
-  // Redact absolute Unix paths and Windows drive paths
+  // Redact absolute Unix paths (including custom roots like /data/...) and Windows drive paths (\ or /)
   text = text.replace(
-    /(?:\/(?:Users|home|private|var|tmp|opt|etc|root|Volumes|mnt|srv))(?:\/[^\s"'`<>|,;)\]]+)+/g,
-    "<redacted-path>",
+    /(^|[\s"'`(=:,;\[])\/(?:[^\s"'`<>|,;)\]]+\/)+[^\s"'`<>|,;)\]]*/g,
+    "$1<redacted-path>",
   );
-  text = text.replace(/[A-Za-z]:\\(?:[^\s"'`<>|,;)\]]+\\?)+/g, "<redacted-path>");
+  text = text.replace(/[A-Za-z]:[\\/](?:[^\s"'`<>|,;)\]]+[\\/]?)+/g, "<redacted-path>");
   // Redact common raw session identifiers (UUIDs and prefixed session tokens)
   text = text.replace(
     /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g,
@@ -193,6 +191,40 @@ function sanitizeText(input) {
   );
   text = text.replace(/\b(?:sess|session)_[A-Za-z0-9_-]{6,}\b/g, "<redacted-id>");
   return text;
+}
+
+function classifySpawnFailure(spawnErrorCode) {
+  switch (spawnErrorCode) {
+    case "ENOENT":
+      return "executable not found";
+    case "EACCES":
+    case "EPERM":
+      return "permission denied";
+    case "UNSAFE_ARGS":
+      return "rejected unsafe command arguments";
+    default:
+      return "process launch failed";
+  }
+}
+
+function classifyExitFailure(res) {
+  const stderr = String(res.stderr || "");
+  if (/unknown option|unknown argument|unrecognized option|invalid option|unknown command/i.test(stderr)) {
+    return "unsupported CLI option or subcommand";
+  }
+  if (/permission denied|eacces|eperm/i.test(stderr)) {
+    return "permission denied while reading local usage data";
+  }
+  if (/enoent|no such file|cannot find|not found/i.test(stderr)) {
+    return "local usage data or executable not found";
+  }
+  if (/syntaxerror|invalid json|unexpected token|corrupt|parse/i.test(stderr)) {
+    return "failed to parse local usage data";
+  }
+  if (res.signal) {
+    return "terminated by signal";
+  }
+  return "command execution failed";
 }
 
 function killProcessCleanly(child) {
@@ -237,16 +269,16 @@ function runCcusageCommand(bin, args, { sessionId = null, timeoutMs = HISTORY_TI
     let spec;
     try {
       spec = resolveSpawnSpec(bin, args);
-    } catch (err) {
+    } catch {
       resolve({
         code: null,
         signal: null,
         stdout: "",
-        stderr: err instanceof Error ? err.message : String(err),
+        stderr: "",
         truncated: false,
         timedOut: false,
         cancelled: false,
-        spawnError: err instanceof Error ? err.message : String(err),
+        spawnError: "UNSAFE_ARGS",
       });
       return;
     }
@@ -334,7 +366,8 @@ function runCcusageCommand(bin, args, { sessionId = null, timeoutMs = HISTORY_TI
     });
 
     child.on("error", (err) => {
-      finish(null, null, err instanceof Error ? err.message : String(err));
+      const code = err && typeof err === "object" && typeof err.code === "string" ? err.code : "SPAWN_ERROR";
+      finish(null, null, code);
     });
 
     child.on("close", (code, signal) => {
@@ -606,7 +639,7 @@ async function handleProbe() {
       available: false,
       binary_path: null,
       version: null,
-      error: sanitizeText(out.spawnError),
+      error: `Failed to launch ccusage (${classifySpawnFailure(out.spawnError)})`,
     };
   }
   const firstLine = out.stdout
@@ -665,17 +698,19 @@ async function loadHistory(sessionId) {
   }
 
   if (res.spawnError) {
+    const category = classifySpawnFailure(res.spawnError);
     return makeAgentMessage(
       `${view.id}_error`,
-      `## ${view.title}\n\nFailed to launch \`ccusage\`: ${res.spawnError}`,
+      `## ${view.title}\n\nFailed to launch \`ccusage\` (${category}).`,
     );
   }
 
   if (res.code !== 0) {
-    const detail = res.stderr.trim().slice(0, 400);
+    const statusLabel = res.code !== null && res.code !== undefined ? String(res.code) : "unknown";
+    const category = classifyExitFailure(res);
     return makeAgentMessage(
       `${view.id}_exit`,
-      `## ${view.title}\n\n\`ccusage\` exited with status ${res.code ?? "unknown"}.${detail ? `\n\n\`\`\`\n${detail}\n\`\`\`` : ""}`,
+      `## ${view.title}\n\n\`ccusage\` exited with status ${statusLabel} (${category}).`,
     );
   }
 

@@ -410,6 +410,21 @@ if (mode === "empty") {
   process.stdout.end("{ not valid json [[[");
 } else if (mode === "drift") {
   process.stdout.end(JSON.stringify({ unexpectedSchema: { foo: "bar" } }));
+} else if (mode === "exit_error") {
+  process.stderr.write(
+    [
+      "failed reading " + process.env.HOME + "/secret-home-dir/usage-ledger.jsonl",
+      "also checked /data/secret-data-dir/session-dump.json",
+      "and C:/secret-win-dir/nested/report.log",
+      "for raw_secret_session_err_12345 550e8400-e29b-41d4-a716-446655440000 sess_secretToken999",
+    ].join("\\n") + "\\n",
+  );
+  process.exit(1);
+} else if (mode === "exit_error_unknown_opt") {
+  process.stderr.write(
+    "error: unknown option '--bad' while loading " + process.env.HOME + "/opt-secret/config.json\\n",
+  );
+  process.exit(1);
 } else if (mode === "slow") {
   if (process.env.FAKE_CCUSAGE_PID) {
     fs.writeFileSync(process.env.FAKE_CCUSAGE_PID, String(process.pid));
@@ -657,6 +672,53 @@ if (mode === "empty") {
     [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
   );
   assert.match(ccDrift.items[0].text, /schema drift|Unexpected/i);
+
+  // 4c2. Non-zero exit failure branch must only return exit status + controlled category (never raw stderr/paths/IDs)
+  const [ccExitErr] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "exit_error" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const exitErrText = ccExitErr.items[0].text;
+  assert.match(exitErrText, /exited with status 1 \(command execution failed\)/);
+  for (const forbidden of [
+    tmpHome,
+    "secret-home-dir",
+    "usage-ledger.jsonl",
+    "/data",
+    "secret-data-dir",
+    "session-dump.json",
+    "C:/",
+    "secret-win-dir",
+    "report.log",
+    "raw_secret_session_err_12345",
+    "550e8400-e29b-41d4-a716-446655440000",
+    "sess_secretToken999",
+  ]) {
+    assert.ok(
+      !exitErrText.includes(forbidden),
+      `Non-zero exit message must not leak "${forbidden}": ${exitErrText}`,
+    );
+  }
+
+  const [ccExitOptErr] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CCUSAGE_BINARY: ccFakeBin,
+      FAKE_CCUSAGE_MODE: "exit_error_unknown_opt",
+    },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const exitOptText = ccExitOptErr.items[0].text;
+  assert.match(exitOptText, /exited with status 1 \(unsupported CLI option or subcommand\)/);
+  for (const forbidden of [tmpHome, "opt-secret", "config.json", "--bad"]) {
+    assert.ok(
+      !exitOptText.includes(forbidden),
+      `Classified exit message must not leak "${forbidden}": ${exitOptText}`,
+    );
+  }
 
   // 4d. Missing binary & read-only method rejection
   const ccMissingResps = await callAdapterRaw(
