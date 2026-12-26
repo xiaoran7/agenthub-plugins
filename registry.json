@@ -117,6 +117,64 @@
       ]
     },
     {
+      "id": "hermes_agent",
+      "name": "Hermes Agent",
+      "display_name": "Nous Hermes Agent",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Nous Research Hermes Agent ACP 适配插件，支持 profile 隔离、多会话并发流式对话、会话恢复与只读状态发现",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/hermes-agent",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "hermes_",
+      "icon": "icon.svg",
+      "aliases": [
+        "hermes",
+        "hermes-agent"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "hermes",
+          "hermes-acp"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/hermes-agent/adapter.mjs",
+          "sha256": "89159ac92d25ff9e65d3b03204c218ac4c9045a2ecbc46fa02b7f18e35b990c6",
+          "size": 35515
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/hermes-agent/icon.svg",
+          "sha256": "45c57b59087a3165494ab27f6cb0c44e00520b486ec617c9b28530972cca832f",
+          "size": 744
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/hermes-agent/plugin.json",
+          "sha256": "36cf68e2b722e408d6fdab8a574faf1cabd368e6c3fd5675b5f433e80712b337",
+          "size": 923
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",
