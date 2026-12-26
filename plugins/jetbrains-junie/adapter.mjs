@@ -281,20 +281,25 @@ function sendError(id, code, message) {
 }
 
 let childProc = null;
-let childInitialized = false;
 let childNextId = 1;
 let permSeq = 0;
 const childPending = new Map();
 const hostPermissions = new Map();
+const childInitPromises = new WeakMap();
 
-function resetChildState(errMessage) {
+function resetChildState(proc, errMessage) {
+  if (proc) {
+    childInitPromises.delete(proc);
+  }
+  if (proc && childProc !== proc) {
+    return;
+  }
   for (const [, p] of childPending.entries()) {
     p.reject(new Error(errMessage));
   }
   childPending.clear();
   hostPermissions.clear();
   childProc = null;
-  childInitialized = false;
 }
 
 function ensureJunieChild() {
@@ -308,13 +313,13 @@ function ensureJunieChild() {
     );
   }
   const spec = resolveSpawnSpec(bin, ["--acp", "true"]);
-  childProc = spawn(spec.command, spec.args, {
+  const proc = spawn(spec.command, spec.args, {
     stdio: ["pipe", "pipe", "ignore"],
     ...spec.options,
   });
-  childInitialized = false;
+  childProc = proc;
 
-  const rl = readline.createInterface({ input: childProc.stdout, crlfDelay: Infinity });
+  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
@@ -351,35 +356,56 @@ function ensureJunieChild() {
     }
   });
 
-  childProc.on("error", (err) => {
-    resetChildState(err instanceof Error ? err.message : "junie_acp_spawn_error");
+  proc.on("error", (err) => {
+    resetChildState(proc, err instanceof Error ? err.message : "junie_acp_spawn_error");
   });
 
-  childProc.on("exit", () => {
-    resetChildState("junie_acp_exited");
+  proc.on("exit", () => {
+    resetChildState(proc, "junie_acp_exited");
   });
 
-  return childProc;
+  return proc;
 }
 
-function childRequest(method, params) {
-  const proc = ensureJunieChild();
+function childRequest(method, params, targetProc = null) {
+  const proc = targetProc || ensureJunieChild();
+  if (!proc || proc.killed || proc.exitCode !== null) {
+    return Promise.reject(new Error("junie_acp_exited"));
+  }
   const id = childNextId++;
   return new Promise((resolve, reject) => {
     childPending.set(String(id), { resolve, reject });
-    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    try {
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    } catch (err) {
+      childPending.delete(String(id));
+      reject(err);
+    }
   });
 }
 
-async function ensureChildInit() {
-  ensureJunieChild();
-  if (childInitialized) return;
-  await childRequest("initialize", {
-    protocolVersion: "1.0",
-    clientInfo: { name: "AgentHub", version: "2.8.0" },
-    clientCapabilities: {},
+function ensureChildInit() {
+  const proc = ensureJunieChild();
+  const existing = childInitPromises.get(proc);
+  if (existing) {
+    return existing.then(() => proc);
+  }
+  const initPromise = childRequest(
+    "initialize",
+    {
+      protocolVersion: "1.0",
+      clientInfo: { name: "AgentHub", version: "2.8.0" },
+      clientCapabilities: {},
+    },
+    proc,
+  ).catch((err) => {
+    if (childInitPromises.get(proc) === initPromise) {
+      childInitPromises.delete(proc);
+    }
+    throw err;
   });
-  childInitialized = true;
+  childInitPromises.set(proc, initPromise);
+  return initPromise.then(() => proc);
 }
 
 async function handleRequest(msg) {
@@ -428,26 +454,30 @@ async function handleRequest(msg) {
         break;
       }
       case "session/new": {
-        await ensureChildInit();
+        const proc = await ensureChildInit();
         const cwd =
           typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : process.cwd();
         const mcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
-        const res = await childRequest("session/new", {
-          ...params,
-          cwd,
-          mcpServers,
-        });
+        const res = await childRequest(
+          "session/new",
+          {
+            ...params,
+            cwd,
+            mcpServers,
+          },
+          proc,
+        );
         const sid = res?.sessionId ? toPrefixedId(String(res.sessionId)) : "";
         sendResult(id, { ...res, sessionId: sid });
         break;
       }
       case "session/prompt": {
-        await ensureChildInit();
+        const proc = await ensureChildInit();
         const nextParams = {
           ...params,
           sessionId: toNativeId(String(params.sessionId || "")),
         };
-        const res = await childRequest("session/prompt", nextParams);
+        const res = await childRequest("session/prompt", nextParams, proc);
         sendResult(id, res);
         break;
       }

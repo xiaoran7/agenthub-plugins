@@ -813,6 +813,182 @@ if (args[0] === "--acp" && args[1] === "true") {
   assert.throws(() => resolveJunieSpawn(junieBat, ["--version|whoami"], "win32"));
   assert.throws(() => resolveJunieSpawn(junieBat, ["--version\ncalc"], "win32"));
 
+  // 5e. Concurrent cold-start session/new shares a single initialize handshake and cleans up on failure/exit
+  const slowInitFixtureScript = path.join(junieHome, "fake-junie-slow-init.mjs");
+  fs.writeFileSync(
+    slowInitFixtureScript,
+    `#!${process.execPath}
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args[0] !== "--acp" || args[1] !== "true") {
+  process.exit(1);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let initAttempts = 0;
+let initInFlight = false;
+let initialized = false;
+let sessionSeq = 0;
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return;
+  const msg = JSON.parse(trimmed);
+
+  if (msg.method === "initialize") {
+    if (initInFlight || initialized) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "duplicate initialize" } });
+      return;
+    }
+    initAttempts += 1;
+    initInFlight = true;
+    const failOnce = process.env.FAKE_JUNIE_FAIL_INIT_ONCE === "1" && initAttempts === 1;
+    const delayMs = failOnce ? 50 : 150;
+    setTimeout(() => {
+      initInFlight = false;
+      if (failOnce) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient_init_failure" } });
+        return;
+      }
+      initialized = true;
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: "1.0", agentInfo: { name: "fake-junie-slow", version: "4327.12" } },
+      });
+    }, delayMs);
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    if (!initialized) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "not initialized" } });
+      return;
+    }
+    if (msg.params?.cwd === "__trigger_exit__") {
+      process.exit(1);
+    }
+    sessionSeq += 1;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "concurrent_" + sessionSeq,
+        initAttempts,
+        pid: process.pid,
+      },
+    });
+  }
+});
+`,
+    "utf8",
+  );
+  fs.chmodSync(slowInitFixtureScript, 0o755);
+
+  let slowInitFixtureBin = slowInitFixtureScript;
+  if (process.platform === "win32") {
+    slowInitFixtureBin = path.join(junieHome, "fake-junie-slow-init.cmd");
+    fs.writeFileSync(
+      slowInitFixtureBin,
+      `@ECHO off\r\n"${process.execPath}" "${slowInitFixtureScript}" %*\r\n`,
+    );
+  }
+
+  const spawnSlowJunieAdapter = (extraEnv = {}) => {
+    const proc = spawn(process.execPath, junieManifest.runtime.args, {
+      cwd: path.join(rootDir, "plugins/jetbrains-junie"),
+      env: {
+        ...process.env,
+        HOME: junieHome,
+        USERPROFILE: junieHome,
+        PATH: "",
+        JUNIE_BINARY: slowInitFixtureBin,
+        ...extraEnv,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    let nextId = 1;
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(msg.error.message));
+        else p.resolve(msg.result);
+      }
+    });
+    const rpc = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve, reject });
+        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+    return { proc, rpc };
+  };
+
+  // 5e-1: Two concurrent session/new on cold start -> single initialize, distinct sessionIds
+  const concurrentAdapter = spawnSlowJunieAdapter();
+  try {
+    const [r1, r2] = await Promise.all([
+      concurrentAdapter.rpc("session/new", { cwd: junieHome, mcpServers: [] }),
+      concurrentAdapter.rpc("session/new", { cwd: junieHome, mcpServers: [] }),
+    ]);
+    assert.equal(r1.initAttempts, 1);
+    assert.equal(r2.initAttempts, 1);
+    assert.equal(r1.pid, r2.pid);
+    assert.ok(r1.sessionId.startsWith("junie_"));
+    assert.ok(r2.sessionId.startsWith("junie_"));
+    assert.notEqual(r1.sessionId, r2.sessionId);
+
+    // Trigger child exit, then verify fresh child spawns and re-initializes cleanly
+    await assert.rejects(
+      () => concurrentAdapter.rpc("session/new", { cwd: "__trigger_exit__", mcpServers: [] }),
+      /junie_acp_exited/,
+    );
+    const [r3, r4] = await Promise.all([
+      concurrentAdapter.rpc("session/new", { cwd: junieHome, mcpServers: [] }),
+      concurrentAdapter.rpc("session/new", { cwd: junieHome, mcpServers: [] }),
+    ]);
+    assert.equal(r3.initAttempts, 1);
+    assert.equal(r4.initAttempts, 1);
+    assert.notEqual(r3.pid, r1.pid);
+    assert.equal(r3.pid, r4.pid);
+    assert.notEqual(r3.sessionId, r4.sessionId);
+  } finally {
+    concurrentAdapter.proc.kill();
+  }
+
+  // 5e-2: Failed initialize cleans up shared promise so subsequent concurrent retries succeed
+  const retryAdapter = spawnSlowJunieAdapter({ FAKE_JUNIE_FAIL_INIT_ONCE: "1" });
+  try {
+    const firstAttempt = await Promise.allSettled([
+      retryAdapter.rpc("session/new", { cwd: junieHome, mcpServers: [] }),
+      retryAdapter.rpc("session/new", { cwd: junieHome, mcpServers: [] }),
+    ]);
+    assert.equal(firstAttempt[0].status, "rejected");
+    assert.equal(firstAttempt[1].status, "rejected");
+    assert.match(firstAttempt[0].reason.message, /transient_init_failure/);
+    assert.match(firstAttempt[1].reason.message, /transient_init_failure/);
+
+    const [retry1, retry2] = await Promise.all([
+      retryAdapter.rpc("session/new", { cwd: junieHome, mcpServers: [] }),
+      retryAdapter.rpc("session/new", { cwd: junieHome, mcpServers: [] }),
+    ]);
+    assert.equal(retry1.initAttempts, 2);
+    assert.equal(retry2.initAttempts, 2);
+    assert.ok(retry1.sessionId.startsWith("junie_"));
+    assert.ok(retry2.sessionId.startsWith("junie_"));
+    assert.notEqual(retry1.sessionId, retry2.sessionId);
+  } finally {
+    retryAdapter.proc.kill();
+  }
+
   console.log("PASS: jetbrains_junie ACP plugin fixture & Windows shim tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

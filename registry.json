@@ -155,8 +155,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/jetbrains-junie/adapter.mjs",
-          "sha256": "aff03787532f3240e41245b1698652d5b7dd41e60324567fc52140b1d654e8ad",
-          "size": 15296
+          "sha256": "d4ce09759c88f8e8d1eda160db19e1dfd414b1199b2c808af4dcff296f967a9d",
+          "size": 16030
         },
         {
           "path": "icon.svg",
