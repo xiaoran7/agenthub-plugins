@@ -4,6 +4,64 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "cursor_cli",
+      "name": "Cursor CLI",
+      "display_name": "Cursor CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Cursor CLI 原生 ACP 适配插件，通过官方 cursor-agent acp stdio 服务支持工作区会话创建、恢复、流式工具状态与双向审批",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/cursor-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "cursor_",
+      "icon": "icon.svg",
+      "aliases": [
+        "cursor",
+        "cursor-agent",
+        "cursor_agent"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "cursor-agent"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/cursor-cli/adapter.mjs",
+          "sha256": "304735e5a738e5f7c879b6deb455cc020dd56f7918e2c106b76aaec9d8ba6c9e",
+          "size": 17070
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/cursor-cli/icon.svg",
+          "sha256": "fbe81b451ed07a192cd4330c194f9f222bd769729fd9ca798fca1f95592b106b",
+          "size": 432
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/cursor-cli/plugin.json",
+          "sha256": "1dc298f5bad84610e9e395d55e7406562e830069004e9f8608e97a95c2f86a3e",
+          "size": 937
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
