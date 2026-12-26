@@ -344,6 +344,7 @@ const childPending = new Map();
 const pendingPermissions = new Map();
 const activePrompts = new Map();
 const historyCollectors = new Map();
+const historyQueues = new Map();
 
 function writeToChild(msg) {
   if (!childProc || childProc.killed || childProc.exitCode !== null || !childProc.stdin.writable) {
@@ -582,7 +583,9 @@ function handleSessionCancel(params = {}, requestId = undefined) {
           if (pending?.timer) clearTimeout(pending.timer);
           childPending.delete(promptState.childReqKey);
         }
-        activePrompts.delete(nativeId);
+        if (activePrompts.get(nativeId) === promptState) {
+          activePrompts.delete(nativeId);
+        }
         cancelPendingPermissionsForSession(nativeId);
         sendResult(promptState.hostReqId, { stopReason: "cancelled" });
       }, getCancelConvergeMs());
@@ -635,26 +638,44 @@ async function loadHistory(params = {}) {
   if (!isValidNativeSessionId(nativeId) || !discoverGooseBinary()) {
     return [];
   }
-  const updates = [];
-  historyCollectors.set(nativeId, updates);
-  try {
-    await ensureChildInit(META_RPC_TIMEOUT_MS);
-    const res = await childRequest(
-      "session/load",
-      {
-        sessionId: nativeId,
-        cwd: String(params.cwd || process.cwd()),
-        mcpServers: [],
-      },
-      META_RPC_TIMEOUT_MS,
-    );
-    mergeCachedModels(extractModelsFromSessionResult(res));
-    return updatesToHistoryItems(updates);
-  } catch {
-    return [];
-  } finally {
-    historyCollectors.delete(nativeId);
+  const cwd = String(params.cwd || process.cwd());
+  const existing = historyQueues.get(nativeId);
+  if (existing && existing.cwd === cwd) {
+    return existing.promise;
   }
+
+  const prev = existing ? existing.promise : Promise.resolve();
+  const runPromise = (async () => {
+    await prev.catch(() => {});
+    const updates = [];
+    historyCollectors.set(nativeId, updates);
+    try {
+      await ensureChildInit(META_RPC_TIMEOUT_MS);
+      const res = await childRequest(
+        "session/load",
+        {
+          sessionId: nativeId,
+          cwd,
+          mcpServers: [],
+        },
+        META_RPC_TIMEOUT_MS,
+      );
+      mergeCachedModels(extractModelsFromSessionResult(res));
+      return updatesToHistoryItems(updates);
+    } catch {
+      return [];
+    } finally {
+      if (historyCollectors.get(nativeId) === updates) {
+        historyCollectors.delete(nativeId);
+      }
+      if (historyQueues.get(nativeId)?.promise === runPromise) {
+        historyQueues.delete(nativeId);
+      }
+    }
+  })();
+
+  historyQueues.set(nativeId, { cwd, promise: runPromise });
+  return runPromise;
 }
 
 async function listModels(params = {}) {
@@ -813,7 +834,6 @@ async function handleRequest(msg) {
           sendError(id, -32000, "Session already has an active prompt");
           return;
         }
-        await ensureChildInit();
         const promptState = {
           hostReqId: id,
           childReqKey: null,
@@ -823,29 +843,45 @@ async function handleRequest(msg) {
         };
         activePrompts.set(nativeId, promptState);
 
-        const nextParams = { ...params, sessionId: nativeId };
-        const reqId = childNextId++;
-        const reqKey = String(reqId);
-        promptState.childReqKey = reqKey;
-
-        const childPromise = new Promise((resolve, reject) => {
-          childPending.set(reqKey, { resolve, reject, timer: null });
-          const ok = writeToChild({
-            jsonrpc: "2.0",
-            id: reqId,
-            method: "session/prompt",
-            params: nextParams,
-          });
-          if (!ok) {
-            childPending.delete(reqKey);
-            reject(new Error("goose acp stdin is not writable"));
-          }
-        });
-
         try {
+          await ensureChildInit();
+          if (promptState.settled) {
+            return;
+          }
+          if (promptState.cancelling) {
+            if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);
+            if (activePrompts.get(nativeId) === promptState) {
+              activePrompts.delete(nativeId);
+            }
+            promptState.settled = true;
+            sendResult(id, { stopReason: "cancelled" });
+            return;
+          }
+
+          const nextParams = { ...params, sessionId: nativeId };
+          const reqId = childNextId++;
+          const reqKey = String(reqId);
+          promptState.childReqKey = reqKey;
+
+          const childPromise = new Promise((resolve, reject) => {
+            childPending.set(reqKey, { resolve, reject, timer: null });
+            const ok = writeToChild({
+              jsonrpc: "2.0",
+              id: reqId,
+              method: "session/prompt",
+              params: nextParams,
+            });
+            if (!ok) {
+              childPending.delete(reqKey);
+              reject(new Error("goose acp stdin is not writable"));
+            }
+          });
+
           const res = await childPromise;
           if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);
-          activePrompts.delete(nativeId);
+          if (activePrompts.get(nativeId) === promptState) {
+            activePrompts.delete(nativeId);
+          }
           cancelPendingPermissionsForSession(nativeId);
           if (!promptState.settled) {
             promptState.settled = true;
@@ -853,7 +889,9 @@ async function handleRequest(msg) {
           }
         } catch (err) {
           if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);
-          activePrompts.delete(nativeId);
+          if (activePrompts.get(nativeId) === promptState) {
+            activePrompts.delete(nativeId);
+          }
           cancelPendingPermissionsForSession(nativeId);
           if (!promptState.settled) {
             promptState.settled = true;

@@ -434,7 +434,8 @@ try {
   const fakeGooseScript = path.join(tmpHome, "fake-goose.mjs");
   fs.writeFileSync(
     fakeGooseScript,
-    `import readline from "node:readline";
+    `import fs from "node:fs";
+import readline from "node:readline";
 
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
@@ -445,6 +446,11 @@ if (args[0] !== "acp") {
   process.stderr.write("Expected acp subcommand\\n");
   process.exit(2);
 }
+
+const initDelayMs = Number(process.env.FAKE_GOOSE_INIT_DELAY_MS || 0);
+const loadDelayMs = Number(process.env.FAKE_GOOSE_LOAD_DELAY_MS || 0);
+const loadLogFile = process.env.FAKE_GOOSE_LOAD_LOG || "";
+const promptLogFile = process.env.FAKE_GOOSE_PROMPT_LOG || "";
 
 const out = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
 let nextSession = 1;
@@ -488,15 +494,22 @@ rl.on("line", (line) => {
       out({ jsonrpc: "2.0", id, error: { code: -32602, message: "Expected integer protocolVersion 1" } });
       return;
     }
-    out({
-      jsonrpc: "2.0",
-      id,
-      result: {
-        protocolVersion: 1,
-        agentInfo: { name: "goose", version: "1.64.0-fake" },
-        agentCapabilities: { loadSession: true },
-      },
-    });
+    const sendInit = () => {
+      out({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: "goose", version: "1.64.0-fake" },
+          agentCapabilities: { loadSession: true },
+        },
+      });
+    };
+    if (initDelayMs > 0) {
+      setTimeout(sendInit, initDelayMs);
+    } else {
+      sendInit();
+    }
     return;
   }
 
@@ -562,41 +575,51 @@ rl.on("line", (line) => {
       out({ jsonrpc: "2.0", id, error: { code: -32602, message: "Expected empty mcpServers on session/load" } });
       return;
     }
-    out({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "history user prompt" } },
-      },
-    });
-    out({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } },
-      },
-    });
-    out({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "history reply" } },
-      },
-    });
-    out({
-      jsonrpc: "2.0",
-      id,
-      result: {
-        sessionId: sid,
-        configOptions: [
-          { id: "model", category: "model", currentValue: "claude-sonnet-4", options: [{ value: "claude-sonnet-4", name: "Claude Sonnet 4" }] },
-        ],
-        _meta: { receivedMcpServers: params.mcpServers },
-      },
-    });
+    if (loadLogFile) {
+      fs.appendFileSync(loadLogFile, sid + "|" + String(params.cwd || "") + "\\n");
+    }
+    const emitLoad = () => {
+      out({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "history user prompt" } },
+        },
+      });
+      out({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } },
+        },
+      });
+      out({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "history reply" } },
+        },
+      });
+      out({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          sessionId: sid,
+          configOptions: [
+            { id: "model", category: "model", currentValue: "claude-sonnet-4", options: [{ value: "claude-sonnet-4", name: "Claude Sonnet 4" }] },
+          ],
+          _meta: { receivedMcpServers: params.mcpServers },
+        },
+      });
+    };
+    if (loadDelayMs > 0) {
+      setTimeout(emitLoad, loadDelayMs);
+    } else {
+      emitLoad();
+    }
     return;
   }
 
@@ -613,6 +636,9 @@ rl.on("line", (line) => {
   if (method === "session/prompt") {
     const sid = String(params.sessionId || "");
     const text = String(params.prompt?.[0]?.text || "");
+    if (promptLogFile) {
+      fs.appendFileSync(promptLogFile, sid + "|" + text + "\\n");
+    }
 
     if (text === "crash") {
       process.exit(1);
@@ -1034,6 +1060,105 @@ rl.on("line", (line) => {
     ],
   );
   assert.deepEqual(optInNew._meta?.receivedEnabledExtensions, ["developer", "memory"]);
+
+  // 5d. Concurrent agenthub/history on same session (delayed session/load replay must not lose items or leak session/update)
+  const loadLogFile = path.join(tmpHome, "goose-load.log");
+  const histConcurrencySession = startInteractiveAdapter(gooseDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    GOOSE_BINARY: fakeGooseBin,
+    FAKE_GOOSE_LOAD_DELAY_MS: "60",
+    FAKE_GOOSE_LOAD_LOG: loadLogFile,
+  });
+  try {
+    await histConcurrencySession.rpc("initialize", { protocolVersion: 1 });
+    histConcurrencySession.notifications.length = 0;
+
+    const [h1, h2] = await Promise.all([
+      histConcurrencySession.rpc("agenthub/history", { sessionId: "goose_hist_conc", cwd: tmpHome }),
+      histConcurrencySession.rpc("agenthub/history", { sessionId: "goose_hist_conc", cwd: tmpHome }),
+    ]);
+    assert.equal(h1.items.length, 3, "First concurrent history call must receive all items");
+    assert.equal(h2.items.length, 3, "Second concurrent history call must receive all items");
+    assert.equal(
+      histConcurrencySession.notifications.length,
+      0,
+      "Concurrent agenthub/history with same params must not leak session/update",
+    );
+    const sameParamLoads = fs.readFileSync(loadLogFile, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(sameParamLoads.length, 1, "Identical concurrent agenthub/history calls should coalesce");
+
+    const altCwd = path.join(tmpHome, "alt-cwd");
+    const [h3, h4] = await Promise.all([
+      histConcurrencySession.rpc("agenthub/history", { sessionId: "goose_hist_conc", cwd: tmpHome }),
+      histConcurrencySession.rpc("agenthub/history", { sessionId: "goose_hist_conc", cwd: altCwd }),
+    ]);
+    assert.equal(h3.items.length, 3, "Serialized history call 1 must receive all items");
+    assert.equal(h4.items.length, 3, "Serialized history call 2 must receive all items");
+    assert.equal(
+      histConcurrencySession.notifications.length,
+      0,
+      "Serialized agenthub/history with different cwd must not leak session/update",
+    );
+    const allLoads = fs.readFileSync(loadLogFile, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(allLoads.length, 3, "Different-cwd concurrent history calls should serialize into separate loads");
+  } finally {
+    histConcurrencySession.close();
+  }
+
+  // 5e. Cold-start concurrent session/prompt on same session (delayed initialize must still enforce mutex & preserve cancel target)
+  const promptLogFile = path.join(tmpHome, "goose-prompt.log");
+  const coldPromptSession = startInteractiveAdapter(gooseDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    GOOSE_BINARY: fakeGooseBin,
+    FAKE_GOOSE_INIT_DELAY_MS: "100",
+    FAKE_GOOSE_PROMPT_LOG: promptLogFile,
+  });
+  try {
+    await coldPromptSession.rpc("initialize", { protocolVersion: 1 });
+    const coldSid = "goose_cold_s1";
+    const coldPartialPromise = coldPromptSession.waitNotification(
+      (n) => n.method === "session/update" && n.params?.update?.content?.text === "partial stream...",
+    );
+    const firstColdPrompt = coldPromptSession.rpc("session/prompt", {
+      sessionId: coldSid,
+      prompt: [{ type: "text", text: "stream_cancel" }],
+    });
+    const secondColdPrompt = coldPromptSession.rpcRaw("session/prompt", {
+      sessionId: coldSid,
+      prompt: [{ type: "text", text: "concurrent-second" }],
+    });
+
+    const secondResp = await secondColdPrompt;
+    assert.equal(secondResp.error?.code, -32000, "Second concurrent prompt during cold start must fail as busy");
+    assert.match(secondResp.error?.message || "", /active prompt/i);
+
+    await coldPartialPromise;
+    const promptEntriesBeforeCancel = fs
+      .readFileSync(promptLogFile, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.deepEqual(
+      promptEntriesBeforeCancel,
+      ["cold_s1|stream_cancel"],
+      "Child must execute session/prompt only once during cold-start concurrency",
+    );
+
+    coldPromptSession.notify("session/cancel", { sessionId: coldSid });
+    const firstColdRes = await firstColdPrompt;
+    assert.equal(firstColdRes.stopReason, "cancelled", "Cancel must still target the active running prompt");
+
+    const coldRecoveryRes = await coldPromptSession.rpc("session/prompt", {
+      sessionId: coldSid,
+      prompt: [{ type: "text", text: "after-cold-cancel" }],
+    });
+    assert.equal(coldRecoveryRes.stopReason, "end_turn");
+  } finally {
+    coldPromptSession.close();
+  }
+
   console.log("PASS: goose native ACP fake-CLI end-to-end test");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
