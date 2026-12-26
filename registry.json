@@ -157,8 +157,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/mcp-inspector/adapter.mjs",
-          "sha256": "a19d9eee8495d9dada4225de3ddf4a2dcad5ab87dd94bb93ec5d95fb03b35c2e",
-          "size": 27165
+          "sha256": "842e76db46a7a8429cbd6a6c1db40d1541197087ef9abdad62030374c91ac7c5",
+          "size": 33536
         },
         {
           "path": "icon.svg",

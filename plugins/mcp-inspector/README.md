@@ -9,12 +9,12 @@ Zero-dependency, read-only AgentHub utility tool plugin (`category: "tool"`) bac
 ### Supported RPC Methods
 
 - `initialize`: advertises read-only tool capabilities (`discover: true`, `history: true`, all launch/resume/approval flags `false`).
-- `agenthub/probe`: resolves `MCP_INSPECTOR_BIN`, `mcp-inspector`, or `inspector` (including Windows `.cmd`/`.bat` npm shims via `resolveSpawnSpec`), runs `--version`, and returns `{ available, binary_path, version, error }` with an install hint when unavailable.
-- `agenthub/discover`: parses isolated local MCP server configuration (`MCP_INSPECTOR_CONFIG`, `MCP_STORAGE_DIR/{servers.json,mcp.json,config.json}`, or `~/.config/mcp-inspector/{servers.json,mcp.json}`) and returns read-only (`resumable: false`) local `stdio` entries without auto-spawning servers. Remote HTTP/SSE entries are excluded. Returns `{ sessions: [] }` when the CLI is missing.
+- `agenthub/probe`: resolves `MCP_INSPECTOR_BIN`, `mcp-inspector`, or `inspector` (including Windows `.cmd`/`.bat` npm shims via `resolveSpawnSpec`), runs `--version`, and returns `{ available, binary_path, version, error }`. Launch errors, timeouts, and non-zero exit codes mark `available: false` with a sanitized reason; a missing binary includes an install hint.
+- `agenthub/discover`: parses isolated local MCP server configuration (`MCP_INSPECTOR_CONFIG`, `MCP_STORAGE_DIR/{servers.json,mcp.json,config.json}`, or `~/.config/mcp-inspector/{servers.json,mcp.json}`) and returns read-only (`resumable: false`) local `stdio` entries with non-sensitive metadata only (startup commands and arguments stay in the local catalog and are looked up by ID during `agenthub/history`). Remote HTTP/SSE entries are excluded. Returns `{ sessions: [] }` when the CLI is missing.
 - `agenthub/history`: inspects an explicit local `stdio` server by invoking:
   - `mcp-inspector --cli --format json --stored-auth-only --connect-timeout <ms> --method initialize -- <command> [args...]`
   - `mcp-inspector --cli --format json --stored-auth-only --connect-timeout <ms> --method tools/list --strict -- <command> [args...]`
-  - Captures `tools`, `inputSchema` summaries, and `--strict` `schemaFindings` (handling upstream strict exit code `6` cleanly).
+  - Validates launch status, exit codes, and JSON payloads at each stage: stops immediately on `initialize` failure, reports sanitized errors on `tools/list` failure (distinct from a legitimate empty tool list), and preserves `--strict` `schemaFindings` diagnostics for exit code `6` only when a valid JSON `tools` payload is returned.
   - Enforces a hard subprocess timeout `<= 3500ms` (well below AgentHub Runner's 6s `PLUGIN_RPC_TIMEOUT`) and reaps spawned child process trees (`detached` process-group `SIGTERM` -> `SIGKILL` on POSIX, `taskkill /T /F` fallback on Windows) on timeout, abort, or adapter exit.
 
 ### Explicitly Rejected Operations

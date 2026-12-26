@@ -259,6 +259,7 @@ function runSubprocess(bin, args, { timeoutMs, cwd, env } = {}) {
         stderr: err instanceof Error ? err.message : String(err),
         timedOut: false,
         error: err instanceof Error ? err.message : String(err),
+        errorCode: err && typeof err === "object" && "code" in err ? String(err.code) : null,
       });
       return;
     }
@@ -282,6 +283,7 @@ function runSubprocess(bin, args, { timeoutMs, cwd, env } = {}) {
         stderr: err instanceof Error ? err.message : String(err),
         timedOut: false,
         error: err instanceof Error ? err.message : String(err),
+        errorCode: err && typeof err === "object" && "code" in err ? String(err.code) : null,
       });
       return;
     }
@@ -333,6 +335,7 @@ function runSubprocess(bin, args, { timeoutMs, cwd, env } = {}) {
           stderr,
           timedOut: true,
           error: `Subprocess timed out after ${sigtermAt}ms`,
+          errorCode: null,
         });
       }, SIGKILL_GRACE_MS + 150);
     }, sigtermAt);
@@ -346,6 +349,7 @@ function runSubprocess(bin, args, { timeoutMs, cwd, env } = {}) {
         stderr,
         timedOut,
         error: err instanceof Error ? err.message : String(err),
+        errorCode: err && typeof err === "object" && "code" in err ? String(err.code) : null,
       });
     });
 
@@ -360,6 +364,7 @@ function runSubprocess(bin, args, { timeoutMs, cwd, env } = {}) {
         stderr,
         timedOut,
         error: timedOut ? `Subprocess timed out after ${sigtermAt}ms` : null,
+        errorCode: null,
       });
     });
   });
@@ -501,8 +506,6 @@ function discoverSessions() {
         category: "tool",
         transport: "stdio",
         server_name: entry.name,
-        command: entry.command,
-        args: entry.args,
         read_only: true,
       },
     }))
@@ -682,6 +685,98 @@ function validateHistoryParams(params) {
   return { target: entry };
 }
 
+function extractInitializeResult(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const candidate =
+    parsed.result && typeof parsed.result === "object" && !Array.isArray(parsed.result)
+      ? parsed.result
+      : parsed;
+  if (candidate.error && !candidate.protocolVersion && !candidate.serverInfo) {
+    return null;
+  }
+  const hasProto =
+    typeof candidate.protocolVersion === "string" && candidate.protocolVersion.trim().length > 0;
+  const hasServerInfo =
+    candidate.serverInfo !== null &&
+    typeof candidate.serverInfo === "object" &&
+    !Array.isArray(candidate.serverInfo);
+  const hasCapabilities =
+    candidate.capabilities !== null &&
+    typeof candidate.capabilities === "object" &&
+    !Array.isArray(candidate.capabilities);
+  if (!hasProto && !hasServerInfo && !hasCapabilities) {
+    return null;
+  }
+  return candidate;
+}
+
+function extractToolsListResult(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const candidate =
+    parsed.result && typeof parsed.result === "object" && !Array.isArray(parsed.result)
+      ? parsed.result
+      : parsed;
+  if (candidate.error && !Array.isArray(candidate.tools)) {
+    return null;
+  }
+  if (!Array.isArray(candidate.tools)) {
+    return null;
+  }
+  const schemaFindings = Array.isArray(candidate.schemaFindings)
+    ? candidate.schemaFindings
+    : Array.isArray(candidate.schema_findings)
+      ? candidate.schema_findings
+      : [];
+  return {
+    tools: candidate.tools,
+    schemaFindings,
+  };
+}
+
+function buildSanitizedSubprocessFailure(stage, serverName, res) {
+  if (res.errorCode) {
+    return `MCP Inspector ${stage} failed to launch for local stdio server "${serverName}" (${res.errorCode}).`;
+  }
+  if (res.error) {
+    return `MCP Inspector ${stage} failed to launch for local stdio server "${serverName}".`;
+  }
+  if (res.signal) {
+    return `MCP Inspector ${stage} terminated by signal ${res.signal} for local stdio server "${serverName}".`;
+  }
+  if (typeof res.exitCode === "number") {
+    return `MCP Inspector ${stage} failed for local stdio server "${serverName}" (exit code ${res.exitCode}).`;
+  }
+  return `MCP Inspector ${stage} failed for local stdio server "${serverName}".`;
+}
+
+function buildInspectionErrorResult(target, startedAt, { stage, exitCode, signal, error, initialize }) {
+  return {
+    items: [
+      {
+        id: `${SESSION_PREFIX}error_${target.name}`,
+        type: "agentMessage",
+        text: error,
+      },
+    ],
+    inspection: {
+      server: target.name,
+      transport: "stdio",
+      read_only: true,
+      ok: false,
+      stage,
+      timed_out: false,
+      reaped: false,
+      elapsed_ms: Date.now() - startedAt,
+      exit_code: exitCode ?? null,
+      signal: signal ?? null,
+      error,
+      ...(initialize !== undefined ? { initialize } : {}),
+      tools: [],
+      schema_findings: [],
+    },
+  };
+}
+
 async function inspectLocalServer(target, timeoutOverrideMs) {
   const bin = discoverInspectorBinary();
   if (!bin) {
@@ -698,6 +793,7 @@ async function inspectLocalServer(target, timeoutOverrideMs) {
         server: target.name,
         transport: "stdio",
         read_only: true,
+        ok: false,
         available: false,
         timed_out: false,
         error: errorMsg,
@@ -747,6 +843,8 @@ async function inspectLocalServer(target, timeoutOverrideMs) {
         server: target.name,
         transport: "stdio",
         read_only: true,
+        ok: false,
+        stage: "initialize",
         timed_out: true,
         reaped: true,
         timeout_ms: totalBudgetMs,
@@ -773,6 +871,8 @@ async function inspectLocalServer(target, timeoutOverrideMs) {
         server: target.name,
         transport: "stdio",
         read_only: true,
+        ok: false,
+        stage: "initialize",
         timed_out: false,
         exit_code: 3,
         error: authErr,
@@ -782,7 +882,25 @@ async function inspectLocalServer(target, timeoutOverrideMs) {
     };
   }
 
-  const initParsed = parseJsonFromStdout(initRes.stdout);
+  if (initRes.error || initRes.exitCode === null || initRes.exitCode !== 0) {
+    return buildInspectionErrorResult(target, startedAt, {
+      stage: "initialize",
+      exitCode: initRes.exitCode,
+      signal: initRes.signal,
+      error: buildSanitizedSubprocessFailure("initialize", target.name, initRes),
+    });
+  }
+
+  const initParsed = extractInitializeResult(parseJsonFromStdout(initRes.stdout));
+  if (!initParsed) {
+    return buildInspectionErrorResult(target, startedAt, {
+      stage: "initialize",
+      exitCode: initRes.exitCode,
+      signal: initRes.signal,
+      error: `MCP Inspector initialize returned invalid JSON structure for local stdio server "${target.name}".`,
+    });
+  }
+
   const elapsedAfterInit = Date.now() - startedAt;
   const remainingBudgetMs = Math.max(MIN_TIMEOUT_MS, totalBudgetMs - elapsedAfterInit);
 
@@ -806,6 +924,8 @@ async function inspectLocalServer(target, timeoutOverrideMs) {
         server: target.name,
         transport: "stdio",
         read_only: true,
+        ok: false,
+        stage: "tools/list",
         timed_out: true,
         reaped: true,
         timeout_ms: totalBudgetMs,
@@ -819,14 +939,58 @@ async function inspectLocalServer(target, timeoutOverrideMs) {
     };
   }
 
-  const toolsParsed = parseJsonFromStdout(toolsRes.stdout) || {};
-  const tools = Array.isArray(toolsParsed.tools) ? toolsParsed.tools : [];
-  const schemaFindings = Array.isArray(toolsParsed.schemaFindings)
-    ? toolsParsed.schemaFindings
-    : Array.isArray(toolsParsed.schema_findings)
-      ? toolsParsed.schema_findings
-      : [];
+  if (toolsRes.exitCode === 3) {
+    const authErr = `Stored authentication required (--stored-auth-only exited with code 3) for "${target.name}".`;
+    return {
+      items: [
+        {
+          id: `${SESSION_PREFIX}auth_${target.name}`,
+          type: "agentMessage",
+          text: authErr,
+        },
+      ],
+      inspection: {
+        server: target.name,
+        transport: "stdio",
+        read_only: true,
+        ok: false,
+        stage: "tools/list",
+        timed_out: false,
+        exit_code: 3,
+        error: authErr,
+        initialize: initParsed,
+        tools: [],
+        schema_findings: [],
+      },
+    };
+  }
 
+  if (
+    toolsRes.error ||
+    toolsRes.exitCode === null ||
+    (toolsRes.exitCode !== 0 && toolsRes.exitCode !== 6)
+  ) {
+    return buildInspectionErrorResult(target, startedAt, {
+      stage: "tools/list",
+      exitCode: toolsRes.exitCode,
+      signal: toolsRes.signal,
+      error: buildSanitizedSubprocessFailure("tools/list", target.name, toolsRes),
+      initialize: initParsed,
+    });
+  }
+
+  const toolsResult = extractToolsListResult(parseJsonFromStdout(toolsRes.stdout));
+  if (!toolsResult) {
+    return buildInspectionErrorResult(target, startedAt, {
+      stage: "tools/list",
+      exitCode: toolsRes.exitCode,
+      signal: toolsRes.signal,
+      error: `MCP Inspector tools/list returned invalid JSON structure for local stdio server "${target.name}".`,
+      initialize: initParsed,
+    });
+  }
+
+  const { tools, schemaFindings } = toolsResult;
   const items = formatInspectionItems(
     target.name,
     initParsed,
@@ -841,6 +1005,8 @@ async function inspectLocalServer(target, timeoutOverrideMs) {
       server: target.name,
       transport: "stdio",
       read_only: true,
+      ok: true,
+      error: null,
       timed_out: false,
       reaped: false,
       elapsed_ms: Date.now() - startedAt,
@@ -899,22 +1065,56 @@ async function handleRequest(msg) {
       }
       case "agenthub/probe": {
         const bin = discoverInspectorBinary();
-        let version = null;
-        if (bin) {
-          const probeRes = await runSubprocess(bin, ["--version"], {
-            timeoutMs: Math.min(resolveTimeoutMs(), 2500),
+        if (!bin) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error: `mcp-inspector CLI not found. Install ${UPSTREAM_PACKAGE}@${UPSTREAM_VERSION} (npm i -g ${UPSTREAM_PACKAGE}) or set MCP_INSPECTOR_BIN.`,
           });
-          if (probeRes.exitCode === 0 && !probeRes.timedOut) {
-            version = probeRes.stdout.trim().slice(0, 80) || null;
-          }
+          break;
         }
+        const probeRes = await runSubprocess(bin, ["--version"], {
+          timeoutMs: Math.min(resolveTimeoutMs(), 2500),
+        });
+        if (probeRes.timedOut) {
+          sendResult(id, {
+            available: false,
+            binary_path: bin,
+            version: null,
+            error: "mcp-inspector CLI probe timed out while checking --version.",
+          });
+          break;
+        }
+        if (probeRes.error || probeRes.exitCode === null) {
+          const reason = probeRes.errorCode
+            ? `mcp-inspector CLI failed to launch (${probeRes.errorCode}).`
+            : probeRes.signal
+              ? `mcp-inspector CLI terminated by signal ${probeRes.signal} during --version check.`
+              : "mcp-inspector CLI failed to launch during --version check.";
+          sendResult(id, {
+            available: false,
+            binary_path: bin,
+            version: null,
+            error: reason,
+          });
+          break;
+        }
+        if (probeRes.exitCode !== 0) {
+          sendResult(id, {
+            available: false,
+            binary_path: bin,
+            version: null,
+            error: `mcp-inspector CLI --version exited with code ${probeRes.exitCode}.`,
+          });
+          break;
+        }
+        const version = probeRes.stdout.trim().slice(0, 80) || null;
         sendResult(id, {
-          available: Boolean(bin),
+          available: true,
           binary_path: bin,
           version,
-          error: bin
-            ? null
-            : `mcp-inspector CLI not found. Install ${UPSTREAM_PACKAGE}@${UPSTREAM_VERSION} (npm i -g ${UPSTREAM_PACKAGE}) or set MCP_INSPECTOR_BIN.`,
+          error: null,
         });
         break;
       }

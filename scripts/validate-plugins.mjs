@@ -435,6 +435,7 @@ try {
       'import fs from "node:fs";',
       'import readline from "node:readline";',
       'const hangMode = process.argv.includes("--hang");',
+      'const emptyToolsMode = process.argv.includes("--empty-tools");',
       'if (hangMode) {',
       '  process.on("SIGTERM", () => {});',
       '  if (process.env.FAKE_MCP_SERVER_PID_FILE) {',
@@ -458,11 +459,9 @@ try {
       "        },",
       '      }) + "\\n");',
       '    } else if (msg.method === "tools/list") {',
-      "      process.stdout.write(JSON.stringify({",
-      '        jsonrpc: "2.0",',
-      "        id: msg.id,",
-      "        result: {",
-      "          tools: [",
+      "      const tools = emptyToolsMode",
+      "        ? []",
+      "        : [",
       "            {",
       '              name: "read_status",',
       '              description: "Read local service health",',
@@ -481,8 +480,11 @@ try {
       '                oneOf: [{ required: ["query"] }],',
       "              },",
       "            },",
-      "          ],",
-      "        },",
+      "          ];",
+      "      process.stdout.write(JSON.stringify({",
+      '        jsonrpc: "2.0",',
+      "        id: msg.id,",
+      "        result: { tools },",
       '      }) + "\\n");',
       '    } else if (msg.method === "tools/call") {',
       `      fs.writeFileSync(${JSON.stringify(toolCallCanary)}, "CALLED", "utf8");`,
@@ -500,9 +502,20 @@ try {
     fakeCliScript,
     [
       'import { spawn } from "node:child_process";',
+      'import fs from "node:fs";',
       'import readline from "node:readline";',
       "const argv = process.argv.slice(2);",
+      'const mode = process.env.FAKE_CLI_MODE || "";',
       'if (argv.includes("--version")) {',
+      '  if (mode === "version_exit_2") {',
+      '    process.stderr.write("stderr secret_probe_marker\\n");',
+      "    process.exit(2);",
+      "  }",
+      '  if (mode === "version_hang") {',
+      '    process.on("SIGTERM", () => {});',
+      "    setInterval(() => {}, 1000);",
+      "    await new Promise(() => {});",
+      "  }",
       '  process.stdout.write("2.21.0\\n");',
       "  process.exit(0);",
       "}",
@@ -522,10 +535,28 @@ try {
       "}",
       'const methodIdx = argv.indexOf("--method");',
       'const method = methodIdx >= 0 ? argv[methodIdx + 1] : "";',
+      "if (process.env.FAKE_CLI_LOG_FILE) {",
+      '  fs.appendFileSync(process.env.FAKE_CLI_LOG_FILE, `${method}\\n`, "utf8");',
+      "}",
       'const strict = argv.includes("--strict");',
       'if (method === "tools/call") {',
       '  process.stderr.write("tools/call is forbidden\\n");',
       "  process.exit(2);",
+      "}",
+      'if (method === "initialize" && mode === "init_exit_2") {',
+      '  process.stderr.write("stderr secret_init_marker\\n");',
+      "  process.exit(2);",
+      "}",
+      'if (method === "initialize" && mode === "init_bad_json") {',
+      '  process.stdout.write("{}\\n");',
+      "  process.exit(0);",
+      "}",
+      'if (method === "tools/list" && mode === "tools_exit_2") {',
+      '  process.stderr.write("stderr secret_tools_marker\\n");',
+      "  process.exit(2);",
+      "}",
+      'if (method === "tools/list" && mode === "tools_strict_bad_json") {',
+      "  process.exit(6);",
       "}",
       'const sepIdx = argv.indexOf("--");',
       "if (sepIdx === -1 || !argv[sepIdx + 1]) {",
@@ -553,7 +584,7 @@ try {
       "  pending.set(id, resolve);",
       '  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: m, params: p }) + "\\n");',
       "});",
-      "const initRes = await rpc(\"initialize\", { protocolVersion: \"2025-03-26\" });",
+      'const initRes = await rpc("initialize", { protocolVersion: "2025-03-26" });',
       'if (method === "initialize") {',
       '  process.stdout.write(JSON.stringify(initRes) + "\\n");',
       "  child.kill();",
@@ -615,11 +646,29 @@ try {
             cwd: mcpSandbox,
             title: "Local Demo MCP",
           },
+          "local-empty": {
+            command: process.execPath,
+            args: [fakeServerScript, "--empty-tools"],
+            cwd: mcpSandbox,
+            title: "Local Empty Tools MCP",
+          },
           "local-hang": {
             command: process.execPath,
             args: [fakeServerScript, "--hang"],
             cwd: mcpSandbox,
             title: "Local Hung MCP",
+          },
+          "local-token-sep": {
+            command: process.execPath,
+            args: [fakeServerScript, "--token", "synthetic_marker_sep"],
+            cwd: mcpSandbox,
+            title: "Local Token Sep MCP",
+          },
+          "local-token-eq": {
+            command: process.execPath,
+            args: [fakeServerScript, "--token=synthetic_marker_eq"],
+            cwd: mcpSandbox,
+            title: "Local Token Eq MCP",
           },
           "remote-blocked": {
             url: "https://example.invalid/mcp",
@@ -643,7 +692,8 @@ try {
     MCP_INSPECTOR_TIMEOUT_MS: "2500",
   };
 
-  // 5a. Probe, discover, two consecutive history rounds, and rejection checks
+  // 5a. Probe, discover (with credential redaction check), two consecutive history rounds,
+  //     legitimate empty tool list, token-arg lookup by ID, and rejection checks
   const mcpResponses = await callAdapterRaw(
     path.join(rootDir, "plugins/mcp-inspector"),
     mcpIsolatedEnv,
@@ -653,6 +703,9 @@ try {
       ["agenthub/discover", {}],
       ["agenthub/history", { sessionId: "mcpinsp_local-demo" }],
       ["agenthub/history", { sessionId: "mcpinsp_local-demo" }],
+      ["agenthub/history", { sessionId: "mcpinsp_local-empty" }],
+      ["agenthub/history", { sessionId: "mcpinsp_local-token-sep" }],
+      ["agenthub/history", { sessionId: "mcpinsp_local-token-eq" }],
       ["thread/start", { cwd: mcpSandbox }],
       ["thread/resume", { threadId: "mcpinsp_local-demo" }],
       ["session/new", { cwd: mcpSandbox }],
@@ -671,6 +724,9 @@ try {
     mcpDiscResp,
     mcpHistRound1Resp,
     mcpHistRound2Resp,
+    mcpHistEmptyResp,
+    mcpHistTokenSepResp,
+    mcpHistTokenEqResp,
     mcpThreadStartResp,
     mcpThreadResumeResp,
     mcpSessNewResp,
@@ -689,24 +745,52 @@ try {
   assert.equal(mcpProbeResp.result?.available, true);
   assert.equal(mcpProbeResp.result?.binary_path, fakeCliBin);
   assert.equal(mcpProbeResp.result?.version, "2.21.0");
+  assert.equal(mcpProbeResp.result?.error, null);
 
-  // Discover only local stdio servers (remote-blocked filtered out), all resumable: false
+  // Discover only local stdio servers (remote-blocked filtered out), all resumable: false,
+  // and MUST NOT leak startup args/tokens (neither separate nor --token= forms)
+  const mcpDiscSerialized = JSON.stringify(mcpDiscResp);
+  assert.equal(
+    mcpDiscSerialized.includes("synthetic_marker_sep"),
+    false,
+    "agenthub/discover must not expose separate --token argument values",
+  );
+  assert.equal(
+    mcpDiscSerialized.includes("synthetic_marker_eq"),
+    false,
+    "agenthub/discover must not expose --token=... argument values",
+  );
   const mcpSessions = mcpDiscResp.result?.sessions || [];
-  assert.equal(mcpSessions.length, 2);
+  assert.equal(mcpSessions.length, 5);
   assert.deepEqual(
     mcpSessions.map((s) => s.id),
-    ["mcpinsp_local-demo", "mcpinsp_local-hang"],
+    [
+      "mcpinsp_local-demo",
+      "mcpinsp_local-empty",
+      "mcpinsp_local-hang",
+      "mcpinsp_local-token-eq",
+      "mcpinsp_local-token-sep",
+    ],
   );
   for (const s of mcpSessions) {
     assert.equal(s.resumable, false);
     assert.equal(s.metadata?.transport, "stdio");
     assert.equal(s.metadata?.read_only, true);
+    assert.equal(s.metadata?.args, undefined);
+    assert.equal(s.metadata?.command, undefined);
   }
 
-  // Two consecutive history rounds both succeed with tool list, inputSchema, and --strict exit code 6 schemaFindings
-  for (const roundResp of [mcpHistRound1Resp, mcpHistRound2Resp]) {
+  // Two consecutive history rounds + ID lookup for servers with token args all succeed
+  for (const roundResp of [
+    mcpHistRound1Resp,
+    mcpHistRound2Resp,
+    mcpHistTokenSepResp,
+    mcpHistTokenEqResp,
+  ]) {
     assert.equal(roundResp.error, undefined);
     const res = roundResp.result;
+    assert.equal(res.inspection?.ok, true);
+    assert.equal(res.inspection?.error, null);
     assert.equal(res.inspection?.timed_out, false);
     assert.equal(res.inspection?.strict_exit_code, 6);
     assert.equal(res.inspection?.tools?.length, 2);
@@ -721,6 +805,18 @@ try {
     assert.match(joinedText, /non-portable-oneOf/);
     assert.match(joinedText, /exit code 6/i);
   }
+
+  // Legitimate empty tool list succeeds cleanly (distinct from initialize / tools/list failures)
+  assert.equal(mcpHistEmptyResp.error, undefined);
+  assert.equal(mcpHistEmptyResp.result?.inspection?.ok, true);
+  assert.equal(mcpHistEmptyResp.result?.inspection?.error, null);
+  assert.equal(mcpHistEmptyResp.result?.inspection?.strict_exit_code, 0);
+  assert.deepEqual(mcpHistEmptyResp.result?.inspection?.tools, []);
+  assert.deepEqual(mcpHistEmptyResp.result?.inspection?.schema_findings, []);
+  assert.match(
+    (mcpHistEmptyResp.result?.items || []).map((it) => it.text).join("\n"),
+    /No tools reported by tools\/list\./,
+  );
 
   // Unsupported agent methods, tools/call, and remote HTTP/SSE targets are explicitly rejected
   for (const rejected of [
@@ -757,8 +853,128 @@ try {
   );
   assert.equal(mcpMissingProbe.available, false);
   assert.equal(mcpMissingProbe.binary_path, null);
+  assert.equal(mcpMissingProbe.version, null);
   assert.match(String(mcpMissingProbe.error || ""), /@modelcontextprotocol\/inspector/i);
   assert.deepEqual(mcpMissingDisc.sessions, []);
+
+  // 5b-2. Probe when CLI path exists but --version exits non-zero, times out, or cannot launch
+  const [mcpProbeExit2] = await callAdapter(
+    path.join(rootDir, "plugins/mcp-inspector"),
+    {
+      ...mcpIsolatedEnv,
+      FAKE_CLI_MODE: "version_exit_2",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(mcpProbeExit2.available, false);
+  assert.equal(mcpProbeExit2.binary_path, fakeCliBin);
+  assert.equal(mcpProbeExit2.version, null);
+  assert.match(String(mcpProbeExit2.error || ""), /exited with code 2/i);
+  assert.equal(String(mcpProbeExit2.error || "").includes("secret_probe_marker"), false);
+
+  const [mcpProbeTimeout] = await callAdapter(
+    path.join(rootDir, "plugins/mcp-inspector"),
+    {
+      ...mcpIsolatedEnv,
+      FAKE_CLI_MODE: "version_hang",
+      MCP_INSPECTOR_TIMEOUT_MS: "300",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(mcpProbeTimeout.available, false);
+  assert.equal(mcpProbeTimeout.binary_path, fakeCliBin);
+  assert.equal(mcpProbeTimeout.version, null);
+  assert.match(String(mcpProbeTimeout.error || ""), /timed out/i);
+
+  if (process.platform !== "win32") {
+    const nonExecBin = path.join(mcpSandbox, "non-executable-inspector");
+    fs.writeFileSync(nonExecBin, "#!/bin/sh\necho 2.21.0\n", "utf8");
+    fs.chmodSync(nonExecBin, 0o644);
+    const [mcpProbeNonExec] = await callAdapter(
+      path.join(rootDir, "plugins/mcp-inspector"),
+      {
+        ...mcpIsolatedEnv,
+        MCP_INSPECTOR_BIN: nonExecBin,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(mcpProbeNonExec.available, false);
+    assert.equal(mcpProbeNonExec.binary_path, nonExecBin);
+    assert.equal(mcpProbeNonExec.version, null);
+    assert.match(String(mcpProbeNonExec.error || ""), /failed to launch/i);
+    assert.equal(String(mcpProbeNonExec.error || "").includes(nonExecBin), false);
+  }
+
+  // 5b-3. History failure paths: initialize exit 2 (must stop before tools/list),
+  //       initialize invalid JSON, tools/list exit 2, and strict exit 6 without valid JSON
+  const initFailLog = path.join(mcpSandbox, "init-fail-methods.log");
+  const [mcpInitExit2Res] = await callAdapter(
+    path.join(rootDir, "plugins/mcp-inspector"),
+    {
+      ...mcpIsolatedEnv,
+      FAKE_CLI_MODE: "init_exit_2",
+      FAKE_CLI_LOG_FILE: initFailLog,
+    },
+    [["agenthub/history", { sessionId: "mcpinsp_local-demo" }]],
+  );
+  assert.equal(mcpInitExit2Res.inspection?.ok, false);
+  assert.equal(mcpInitExit2Res.inspection?.stage, "initialize");
+  assert.equal(mcpInitExit2Res.inspection?.exit_code, 2);
+  assert.match(String(mcpInitExit2Res.inspection?.error || ""), /initialize failed.*exit code 2/i);
+  const initFailText = JSON.stringify(mcpInitExit2Res);
+  assert.equal(initFailText.includes("secret_init_marker"), false);
+  assert.equal(initFailText.includes("No tools"), false);
+  assert.equal(initFailText.includes("protocol unknown"), false);
+  const initFailMethods = fs.readFileSync(initFailLog, "utf8").trim().split(/\r?\n/);
+  assert.deepEqual(initFailMethods, ["initialize"], "initialize failure must stop before tools/list");
+
+  const initBadJsonLog = path.join(mcpSandbox, "init-bad-json-methods.log");
+  const [mcpInitBadJsonRes] = await callAdapter(
+    path.join(rootDir, "plugins/mcp-inspector"),
+    {
+      ...mcpIsolatedEnv,
+      FAKE_CLI_MODE: "init_bad_json",
+      FAKE_CLI_LOG_FILE: initBadJsonLog,
+    },
+    [["agenthub/history", { sessionId: "mcpinsp_local-demo" }]],
+  );
+  assert.equal(mcpInitBadJsonRes.inspection?.ok, false);
+  assert.equal(mcpInitBadJsonRes.inspection?.stage, "initialize");
+  assert.match(String(mcpInitBadJsonRes.inspection?.error || ""), /invalid JSON structure/i);
+  assert.deepEqual(
+    fs.readFileSync(initBadJsonLog, "utf8").trim().split(/\r?\n/),
+    ["initialize"],
+    "invalid initialize JSON must stop before tools/list",
+  );
+
+  const [mcpToolsExit2Res] = await callAdapter(
+    path.join(rootDir, "plugins/mcp-inspector"),
+    {
+      ...mcpIsolatedEnv,
+      FAKE_CLI_MODE: "tools_exit_2",
+    },
+    [["agenthub/history", { sessionId: "mcpinsp_local-demo" }]],
+  );
+  assert.equal(mcpToolsExit2Res.inspection?.ok, false);
+  assert.equal(mcpToolsExit2Res.inspection?.stage, "tools/list");
+  assert.equal(mcpToolsExit2Res.inspection?.exit_code, 2);
+  assert.match(String(mcpToolsExit2Res.inspection?.error || ""), /tools\/list failed.*exit code 2/i);
+  const toolsFailText = JSON.stringify(mcpToolsExit2Res);
+  assert.equal(toolsFailText.includes("secret_tools_marker"), false);
+  assert.equal(toolsFailText.includes("No tools"), false);
+
+  const [mcpStrictBadJsonRes] = await callAdapter(
+    path.join(rootDir, "plugins/mcp-inspector"),
+    {
+      ...mcpIsolatedEnv,
+      FAKE_CLI_MODE: "tools_strict_bad_json",
+    },
+    [["agenthub/history", { sessionId: "mcpinsp_local-demo" }]],
+  );
+  assert.equal(mcpStrictBadJsonRes.inspection?.ok, false);
+  assert.equal(mcpStrictBadJsonRes.inspection?.stage, "tools/list");
+  assert.equal(mcpStrictBadJsonRes.inspection?.exit_code, 6);
+  assert.match(String(mcpStrictBadJsonRes.inspection?.error || ""), /invalid JSON structure/i);
 
   // 5c. Timeout & child process-tree reaping test (verify hung fake server PID exits <= 3500ms)
   const timeoutStart = Date.now();
