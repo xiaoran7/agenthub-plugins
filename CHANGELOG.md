@@ -4,7 +4,7 @@
 
 ### Added
 
-- **独立零依赖插件清单与 RPC 契约审计脚本**：新增 `scripts/check-plugin-manifests.mjs`，支持仓库全量审计、单插件目录审计（`--dir <pluginDir>`）与隔离临时目录自测（`--self-test`）；单遍收集全部错误并按 `<file>:<field> - <reason>. Fix: <hint>` 格式输出，覆盖重复插件 ID、跨插件别名/会话前缀碰撞、AgentHub Runner 标识符/路径/符号链接与 `registry.json` 哈希字节数一致性、运行时 `runtime.env`/Node 参数与入口/图标文件安全校验，以及隔离 `HOME` 下的实时 stdio `initialize` 与 `agenthub/*` 能力契约探测；并接入 `.github/workflows/ci.yml`、`.githooks/pre-commit` 与 `AGENTS.md`。
+- **独立零依赖插件清单与 RPC 契约审计脚本**：新增 `scripts/check-plugin-manifests.mjs`，支持仓库全量审计、单插件目录审计（`--dir <pluginDir>`）与隔离临时目录自测（`--self-test`）；单遍收集全部错误并按 `<file>:<field> - <reason>. Fix: <hint>` 格式输出，覆盖重复插件 ID、跨插件别名/会话前缀碰撞、AgentHub Runner 标识符/路径/符号链接与 `registry.json` 哈希字节数一致性、运行时 `runtime.env`（键名/字符串值及禁用键）/Node 参数与入口/图标文件安全校验，以及最小隔离运行环境与临时目录下的实时 stdio `initialize` 与 `agenthub/*` 能力契约探测（不继承宿主无关环境变量、屏蔽子进程原始 `stderr`，并包含合成标记不下传自测断言）；并接入 `.github/workflows/ci.yml`、`.githooks/pre-commit` 与 `AGENTS.md`。
 
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 

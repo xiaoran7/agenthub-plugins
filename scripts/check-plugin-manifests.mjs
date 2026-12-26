@@ -20,6 +20,11 @@ const FORBIDDEN_ENV_KEYS = new Set([
   "PATH", "PATHEXT", "COMSPEC", "SHELL", "IFS", "BASH_ENV", "ENV",
   "PYTHONSTARTUP", "PYTHONPATH", "RUBYOPT", "PERL5OPT",
 ]);
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ISOLATED_ENV_KEYS = new Set([
+  "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+  "TMPDIR", "TMP", "TEMP", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
+]);
 
 const FORBIDDEN_NODE_FLAGS = new Set([
   "-e", "--eval", "-p", "--print", "-r", "--require",
@@ -310,9 +315,16 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
         addError(errors, manifestDisplay, "runtime.env", "runtime.env must be a JSON object of string key-value pairs", 'Set "runtime.env": {}');
         canProbeRpc = false;
       } else {
-        for (const key of Object.keys(rt.env)) {
-          if (FORBIDDEN_ENV_KEYS.has(key.trim().toUpperCase())) {
+        for (const [key, value] of Object.entries(rt.env)) {
+          if (!ENV_KEY_RE.test(key)) {
+            addError(errors, manifestDisplay, `runtime.env.${key}`, `Invalid runtime.env key "${key}" (must match /^[A-Za-z_][A-Za-z0-9_]*$/)`, `Rename or remove "${key}" in runtime.env`);
+            canProbeRpc = false;
+          } else if (FORBIDDEN_ENV_KEYS.has(key.toUpperCase())) {
             addError(errors, manifestDisplay, `runtime.env.${key}`, `Forbidden runtime.env key "${key}" rejected by AgentHub Runner`, `Remove "${key}" from runtime.env`);
+            canProbeRpc = false;
+          }
+          if (typeof value !== "string" || value.includes("\0")) {
+            addError(errors, manifestDisplay, `runtime.env.${key}`, `Invalid runtime.env value for "${key}" (must be a NUL-free string)`, `Set runtime.env.${key} to a plain string value`);
             canProbeRpc = false;
           }
         }
@@ -350,6 +362,45 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
   return { manifest, canProbeRpc };
 }
 
+function buildIsolatedAuditEnv(tmpHome, manifestEnv) {
+  const tmpDir = path.join(tmpHome, "tmp");
+  fs.mkdirSync(tmpDir, { recursive: true });
+
+  const env = {};
+  if (process.platform === "win32") {
+    for (const key of ["SystemRoot", "WINDIR"]) {
+      const hostVal = process.env[key] ?? process.env[key.toUpperCase()];
+      if (typeof hostVal === "string" && hostVal.length > 0 && !hostVal.includes("\0")) {
+        env[key] = hostVal;
+      }
+    }
+  }
+
+  if (isPlainObject(manifestEnv)) {
+    for (const [key, value] of Object.entries(manifestEnv)) {
+      if (!ENV_KEY_RE.test(key)) continue;
+      const upper = key.toUpperCase();
+      if (FORBIDDEN_ENV_KEYS.has(upper) || ISOLATED_ENV_KEYS.has(upper)) continue;
+      if (typeof value !== "string" || value.includes("\0")) continue;
+      env[key] = value;
+    }
+  }
+
+  env.HOME = tmpHome;
+  env.USERPROFILE = tmpHome;
+  env.XDG_CONFIG_HOME = path.join(tmpHome, ".config");
+  env.XDG_DATA_HOME = path.join(tmpHome, ".local", "share");
+  env.XDG_CACHE_HOME = path.join(tmpHome, ".cache");
+  env.TMPDIR = tmpDir;
+  env.TMP = tmpDir;
+  env.TEMP = tmpDir;
+  if (process.platform === "win32") {
+    env.APPDATA = path.join(tmpHome, "AppData", "Roaming");
+    env.LOCALAPPDATA = path.join(tmpHome, "AppData", "Local");
+  }
+  return env;
+}
+
 async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-audit-home-"));
   let child = null;
@@ -365,32 +416,21 @@ async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
   };
 
   try {
-    const cleanEnv = { ...process.env };
-    delete cleanEnv.ZCODE_DB;
-    delete cleanEnv.GROK_HOME;
-    delete cleanEnv.GEMINI_CLI_HOME;
-    const safeManifestEnv = isPlainObject(manifest.runtime?.env) ? manifest.runtime.env : {};
+    const isolatedEnv = buildIsolatedAuditEnv(tmpHome, manifest.runtime?.env);
     child = spawn(process.execPath, manifest.runtime.args, {
       cwd: pluginDir,
-      env: {
-        ...cleanEnv,
-        ...safeManifestEnv,
-        HOME: tmpHome,
-        USERPROFILE: tmpHome,
-        XDG_CONFIG_HOME: path.join(tmpHome, ".config"),
-        XDG_DATA_HOME: path.join(tmpHome, ".local", "share"),
-      },
+      env: isolatedEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    let stderrBuf = "";
+    let stderrBytes = 0;
     child.stderr.on("data", (chunk) => {
-      if (stderrBuf.length < 2048) stderrBuf += String(chunk);
+      stderrBytes += chunk.length;
     });
     child.on("error", (err) => rejectAllPending(new Error(`Adapter spawn failed: ${err.message}`)));
     child.on("exit", (code, signal) => {
-      const detail = stderrBuf.trim() ? `: ${stderrBuf.trim().slice(0, 200)}` : "";
-      rejectAllPending(new Error(`Adapter exited unexpectedly (code=${code}, signal=${signal})${detail}`));
+      const stderrNote = stderrBytes > 0 ? `, stderr=${stderrBytes} bytes suppressed` : "";
+      rejectAllPending(new Error(`Adapter exited unexpectedly (code=${code}, signal=${signal}${stderrNote})`));
     });
 
     rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -839,7 +879,7 @@ async function runSelfTest() {
         protocol: "acp",
         command: "node",
         args: ["missing-adapter.mjs", "--eval=1", "--require", "evil"],
-        env: { NODE_OPTIONS: "--inspect", PATH: "/tmp/evil", LD_PRELOAD: "/tmp/x.so" },
+        env: { NODE_OPTIONS: "--inspect", PATH: "/tmp/evil", LD_PRELOAD: "/tmp/x.so", "BAD KEY": "x", NON_STRING: 123 },
       },
     });
     writeFixturePlugin(secDir, mSec, null, false);
@@ -847,6 +887,8 @@ async function runSelfTest() {
     expect("defect-4-env-node-options", hasDiag(secRes.errors, "plugin.json:runtime.env.NODE_OPTIONS"), secRes.errors.join("; "));
     expect("defect-4-env-path", hasDiag(secRes.errors, "plugin.json:runtime.env.PATH"), secRes.errors.join("; "));
     expect("defect-4-env-ld-preload", hasDiag(secRes.errors, "plugin.json:runtime.env.LD_PRELOAD"), secRes.errors.join("; "));
+    expect("defect-4-env-invalid-key", hasDiag(secRes.errors, "plugin.json:runtime.env.BAD KEY"), secRes.errors.join("; "));
+    expect("defect-4-env-non-string", hasDiag(secRes.errors, "plugin.json:runtime.env.NON_STRING"), secRes.errors.join("; "));
     expect("defect-4-forbidden-eval", hasDiag(secRes.errors, "plugin.json:runtime.args[1]"), secRes.errors.join("; "));
     expect("defect-4-forbidden-require", hasDiag(secRes.errors, "plugin.json:runtime.args[2]"), secRes.errors.join("; "));
     expect("defect-4-missing-entrypoint", hasDiag(secRes.errors, "plugin.json:runtime.args[0]"), secRes.errors.join("; "));
@@ -864,8 +906,61 @@ async function runSelfTest() {
     expect("defect-5-cap-mismatch", hasDiag(rpcRes.errors, "plugin.json:capabilities.models"), rpcRes.errors.join("; "));
     expect("defect-5-rpc-32601", hasDiag(rpcRes.errors, "plugin.json:capabilities.history"), rpcRes.errors.join("; "));
 
+    // 5b. Host env isolation (synthetic marker must NOT leak) + allowed manifest env pass-through
+    const hadMarker = Object.prototype.hasOwnProperty.call(process.env, "REVIEW_FIXTURE_MARKER");
+    const prevMarker = process.env.REVIEW_FIXTURE_MARKER;
+    process.env.REVIEW_FIXTURE_MARKER = "synthetic-host-env-marker-do-not-inherit";
+    try {
+      const isoDir = path.join(tmpRoot, "env-iso-plugin");
+      const mIso = baseManifest({
+        id: "env_iso",
+        session_prefix: "enviso_",
+        runtime: { protocol: "acp", command: "node", args: ["adapter.mjs"], env: { ALLOWED_AUDIT_FLAG: "present" } },
+      });
+      const isoAdapter = [
+        'import readline from "node:readline";',
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        "const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');",
+        'rl.on("line", (line) => {',
+        "  const t = line.trim(); if (!t) return;",
+        "  const { id, method } = JSON.parse(t);",
+        '  if (method === "initialize") {',
+        '    const leaked = Object.prototype.hasOwnProperty.call(process.env, "REVIEW_FIXTURE_MARKER");',
+        '    const allowedOk = process.env.ALLOWED_AUDIT_FLAG === "present";',
+        "    const tmpOk = typeof process.env.HOME === 'string' && typeof process.env.TMPDIR === 'string' && process.env.TMPDIR.startsWith(process.env.HOME);",
+        "    if (leaked || !allowedOk || !tmpOk) {",
+        '      send({ jsonrpc: "2.0", id, error: { code: -32000, message: `isolation_failed:leaked=${leaked},allowedOk=${allowedOk},tmpOk=${tmpOk}` } });',
+        "    } else {",
+        `      send({ jsonrpc: "2.0", id, result: { protocolVersion: "1.0", capabilities: ${JSON.stringify(mIso.capabilities)} } });`,
+        "    }",
+        '  } else if (method === "agenthub/probe") send({ jsonrpc: "2.0", id, result: { available: false, binary_path: null, version: null, error: null } });',
+        '  else if (method === "agenthub/discover") send({ jsonrpc: "2.0", id, result: { sessions: [] } });',
+        '  else if (method === "agenthub/models") send({ jsonrpc: "2.0", id, result: { models: [] } });',
+        '  else if (method === "agenthub/history") send({ jsonrpc: "2.0", id, result: { items: [] } });',
+        '  else send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });',
+        "});",
+        "",
+      ].join("\n");
+      writeFixturePlugin(isoDir, mIso, isoAdapter, true);
+      const isoRes = await auditSinglePluginDir(isoDir, tmpRoot);
+      expect("env-isolation-no-marker-leak", isoRes.errors.length === 0, isoRes.errors.join("; "));
+    } finally {
+      if (hadMarker) process.env.REVIEW_FIXTURE_MARKER = prevMarker;
+      else delete process.env.REVIEW_FIXTURE_MARKER;
+    }
+
+    // 5c. Raw child stderr must NOT leak into audit error output
+    const stderrDir = path.join(tmpRoot, "stderr-crash-plugin");
+    const mStderr = baseManifest({ id: "stderr_bad", session_prefix: "stderrbad_" });
+    const crashAdapter = 'process.stderr.write("RAW_STDERR_SENTINEL_DO_NOT_LOG\\n"); process.exit(1);\n';
+    writeFixturePlugin(stderrDir, mStderr, crashAdapter, true);
+    const stderrRes = await auditSinglePluginDir(stderrDir, tmpRoot);
+    expect("stderr-crash-detected", hasDiag(stderrRes.errors, "plugin.json:runtime.rpc.initialize"), stderrRes.errors.join("; "));
+    expect("stderr-raw-suppressed", !stderrRes.errors.some((e) => e.includes("RAW_STDERR_SENTINEL_DO_NOT_LOG")), stderrRes.errors.join("; "));
+    expect("stderr-suppressed-note", stderrRes.errors.some((e) => e.includes("suppressed")), stderrRes.errors.join("; "));
+
     // 6. Defect Class 6: Single-pass collection confirmed across multiple simultaneous faults
-    expect("defect-6-single-pass-count", secRes.errors.length >= 7, `expected >=7 errors, got ${secRes.errors.length}`);
+    expect("defect-6-single-pass-count", secRes.errors.length >= 9, `expected >=9 errors, got ${secRes.errors.length}`);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
