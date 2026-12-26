@@ -361,7 +361,529 @@ try {
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
 
-  // 4. Version bump and Windows npm .cmd shim resolution checks
+  // 4. Kimi CLI isolated fake-CLI ACP proxy fixture
+  const kimiEntry = registry.plugins.find((p) => p.id === "kimi_cli");
+  assert.ok(kimiEntry, "Missing kimi_cli entry in registry.json");
+  assert.equal(kimiEntry.session_prefix, "kimi_");
+  assert.deepEqual(kimiEntry.aliases, ["kimi", "kimi_code"]);
+  assert.deepEqual(kimiEntry.capabilities, {
+    discover: false,
+    launch: true,
+    resume: true,
+    models: false,
+    history: false,
+    approvals: true,
+  });
+
+  const fakeKimiStatePath = path.join(tmpHome, "fake-kimi-state.json");
+  const fakeKimiScriptPath = path.join(tmpHome, "fake-kimi-acp.mjs");
+  fs.writeFileSync(
+    fakeKimiScriptPath,
+    `import fs from "node:fs";
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("kimi-code 2.11.0-fake\\n");
+  process.exit(0);
+}
+if (args[0] !== "acp") {
+  process.stderr.write("Expected 'acp' subcommand\\n");
+  process.exit(2);
+}
+
+const statePath = process.env.FAKE_KIMI_STATE;
+const mode = process.env.FAKE_KIMI_MODE || "resume";
+
+function readState() {
+  if (!statePath || !fs.existsSync(statePath)) return { sessions: {}, cancelled: [] };
+  return JSON.parse(fs.readFileSync(statePath, "utf8"));
+}
+
+function writeState(state) {
+  if (statePath) fs.writeFileSync(statePath, JSON.stringify(state), "utf8");
+}
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+
+let initialized = false;
+let nextServerReqId = 1;
+const pendingClientReplies = new Map();
+const pendingCancels = new Map();
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return;
+  const msg = JSON.parse(trimmed);
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    const waiter = pendingClientReplies.get(String(msg.id));
+    if (waiter) {
+      pendingClientReplies.delete(String(msg.id));
+      waiter.resolve(msg);
+    }
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    const sid = String(msg.params?.sessionId || "");
+    const st = readState();
+    st.cancelled.push(sid);
+    writeState(st);
+    const active = pendingCancels.get(sid);
+    if (active) {
+      pendingCancels.delete(sid);
+      active.resolve({ stopReason: "cancelled" });
+    }
+    return;
+  }
+
+  const { id, method, params = {} } = msg;
+  if (method === "initialize") {
+    if (typeof params.protocolVersion !== "number" || params.protocolVersion !== 1) {
+      send({ jsonrpc: "2.0", id, error: { code: -32602, message: "protocolVersion must be numeric 1" } });
+      return;
+    }
+    initialized = true;
+    send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+
+  if (!initialized) {
+    send({ jsonrpc: "2.0", id, error: { code: -32002, message: "Not initialized" } });
+    return;
+  }
+
+  if (method === "session/new") {
+    const st = readState();
+    const nativeId = "native-kimi-001";
+    st.sessions[nativeId] = { turns: [] };
+    writeState(st);
+    send({ jsonrpc: "2.0", id, result: { sessionId: nativeId } });
+    return;
+  }
+
+  if (method === "session/resume") {
+    if (mode === "load_fallback") {
+      send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found: session/resume" } });
+      return;
+    }
+    const sid = String(params.sessionId || "");
+    const st = readState();
+    if (!st.sessions[sid]) {
+      send({ jsonrpc: "2.0", id, error: { code: -32004, message: "Unknown session" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id, result: { sessionId: sid } });
+    return;
+  }
+
+  if (method === "session/load") {
+    const sid = String(params.sessionId || "");
+    const st = readState();
+    if (!st.sessions[sid]) {
+      send({ jsonrpc: "2.0", id, error: { code: -32004, message: "Unknown session" } });
+      return;
+    }
+    for (const turn of st.sessions[sid].turns) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: turn.thought },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: turn.answer },
+          },
+        },
+      });
+    }
+    send({ jsonrpc: "2.0", id, result: { sessionId: sid } });
+    return;
+  }
+
+  if (method === "session/prompt") {
+    const sid = String(params.sessionId || "");
+    const st = readState();
+    if (!st.sessions[sid]) {
+      send({ jsonrpc: "2.0", id, error: { code: -32004, message: "Unknown session" } });
+      return;
+    }
+    const text = (Array.isArray(params.prompt) ? params.prompt : [])
+      .map((p) => (typeof p?.text === "string" ? p.text : ""))
+      .join("\\n");
+
+    if (text === "trigger-cancel") {
+      new Promise((resolve) => {
+        pendingCancels.set(sid, { resolve });
+      }).then((result) => {
+        send({ jsonrpc: "2.0", id, result });
+      });
+      return;
+    }
+
+    if (text === "trigger-permission") {
+      const reqId = "srvperm_" + nextServerReqId++;
+      new Promise((resolve) => {
+        pendingClientReplies.set(reqId, { resolve });
+        send({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "tc_1", title: "Run shell command" },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+              { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+            ],
+          },
+        });
+      }).then((reply) => {
+        const outcome = reply?.result?.outcome?.optionId || "unknown";
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "permission:" + outcome },
+            },
+          },
+        });
+        send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      });
+      return;
+    }
+
+    const turnNum = st.sessions[sid].turns.length + 1;
+    const thought = "thought-" + turnNum + ":" + text;
+    const answer = "answer-" + turnNum + ":" + text;
+    st.sessions[sid].turns.push({ thought, answer });
+    writeState(st);
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: thought },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: answer },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+    return;
+  }
+
+  send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method: " + method } });
+});
+`,
+    "utf8",
+  );
+
+  const fakeKimiBin =
+    process.platform === "win32"
+      ? path.join(tmpHome, "fake-kimi.cmd")
+      : path.join(tmpHome, "fake-kimi");
+  if (process.platform === "win32") {
+    fs.writeFileSync(
+      fakeKimiBin,
+      `@echo off\r\n"${process.execPath}" "${fakeKimiScriptPath}" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    fs.writeFileSync(
+      fakeKimiBin,
+      `#!/bin/sh\nexec "${process.execPath}" "${fakeKimiScriptPath}" "$@"\n`,
+      "utf8",
+    );
+    fs.chmodSync(fakeKimiBin, 0o755);
+  }
+
+  function startInteractiveAdapter(pluginDir, envOverrides) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: { ...process.env, ...envOverrides },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const updates = [];
+    const permissionRequests = [];
+    let permissionHandler = null;
+    let nextId = 1;
+
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+        return;
+      }
+      if (msg.method === "session/update") {
+        updates.push(msg.params);
+        return;
+      }
+      if (msg.method === "session/request_permission" && msg.id !== undefined) {
+        permissionRequests.push(msg);
+        if (permissionHandler) {
+          const result = permissionHandler(msg);
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+        }
+      }
+    });
+
+    return {
+      updates,
+      permissionRequests,
+      clearUpdates() {
+        updates.length = 0;
+      },
+      setPermissionHandler(fn) {
+        permissionHandler = fn;
+      },
+      rpc(method, params = {}) {
+        return new Promise((resolve) => {
+          const id = nextId++;
+          pending.set(id, { resolve });
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+      },
+      notify(method, params = {}) {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+      },
+      close() {
+        child.kill();
+      },
+    };
+  }
+
+  // 4a. Missing CLI probe check
+  const missingKimiHome = path.join(tmpHome, "empty-kimi-home");
+  fs.mkdirSync(missingKimiHome, { recursive: true });
+  const [kMissingProbe] = await callAdapter(
+    path.join(rootDir, "plugins/kimi-cli"),
+    {
+      HOME: missingKimiHome,
+      USERPROFILE: missingKimiHome,
+      PATH: "",
+      KIMI_BINARY: path.join(missingKimiHome, "does-not-exist-kimi"),
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kMissingProbe.available, false);
+  assert.equal(kMissingProbe.binary_path, null);
+  assert.equal(kMissingProbe.version, null);
+  assert.match(kMissingProbe.error, /@moonshot-ai\/kimi-code|KIMI_BINARY/i);
+
+  // 4b. Full session lifecycle on first adapter process
+  const kimiPluginDir = path.join(rootDir, "plugins/kimi-cli");
+  const kimiBaseEnv = {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    KIMI_BINARY: fakeKimiBin,
+    FAKE_KIMI_STATE: fakeKimiStatePath,
+  };
+  const kimiClient1 = startInteractiveAdapter(kimiPluginDir, {
+    ...kimiBaseEnv,
+    FAKE_KIMI_MODE: "resume",
+  });
+  try {
+    const kInit = await kimiClient1.rpc("initialize", { protocolVersion: "1.0" });
+    assert.equal(kInit.result.protocolVersion, "1.0");
+    assert.deepEqual(kInit.result.capabilities, {
+      discover: false,
+      launch: true,
+      resume: true,
+      models: false,
+      history: false,
+      approvals: true,
+    });
+
+    const kProbe = await kimiClient1.rpc("agenthub/probe", {});
+    assert.equal(kProbe.result.available, true);
+    assert.equal(kProbe.result.binary_path, fakeKimiBin);
+    assert.equal(kProbe.result.version, "kimi-code 2.11.0-fake");
+    assert.equal(kProbe.result.error, null);
+
+    // Invalid session IDs rejected with -32602
+    for (const badId of [
+      "kimi_../escape",
+      "../escape",
+      "kimi_a/b",
+      "a\\b",
+      "kimi_abc\ndef",
+      "abc\u0000def",
+      "kimi_-flag",
+      "-flag",
+      "kimi_",
+      "",
+    ]) {
+      const badLoad = await kimiClient1.rpc("session/load", { sessionId: badId });
+      assert.equal(badLoad.error?.code, -32602, `Expected -32602 on session/load for ${JSON.stringify(badId)}`);
+      const badPrompt = await kimiClient1.rpc("session/prompt", {
+        sessionId: badId,
+        prompt: [{ text: "hello" }],
+      });
+      assert.equal(badPrompt.error?.code, -32602, `Expected -32602 on session/prompt for ${JSON.stringify(badId)}`);
+    }
+
+    // Real session/new ID preserved as kimi_<native_id>
+    const kNew = await kimiClient1.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+    assert.equal(kNew.result.sessionId, "kimi_native-kimi-001");
+
+    // Turn 1 (prefixed ID) — separated thought & answer chunks without duplication
+    kimiClient1.clearUpdates();
+    const kTurn1 = await kimiClient1.rpc("session/prompt", {
+      sessionId: "kimi_native-kimi-001",
+      prompt: [{ text: "first turn" }],
+    });
+    assert.equal(kTurn1.result.stopReason, "end_turn");
+    assert.equal(kimiClient1.updates.length, 2);
+    assert.equal(kimiClient1.updates[0].sessionId, "kimi_native-kimi-001");
+    assert.equal(kimiClient1.updates[0].update.sessionUpdate, "agent_thought_chunk");
+    assert.equal(kimiClient1.updates[0].update.content.text, "thought-1:first turn");
+    assert.equal(kimiClient1.updates[1].sessionId, "kimi_native-kimi-001");
+    assert.equal(kimiClient1.updates[1].update.sessionUpdate, "agent_message_chunk");
+    assert.equal(kimiClient1.updates[1].update.content.text, "answer-1:first turn");
+
+    // Turn 2 (unprefixed ID accepted)
+    kimiClient1.clearUpdates();
+    const kTurn2 = await kimiClient1.rpc("session/prompt", {
+      sessionId: "native-kimi-001",
+      prompt: [{ text: "second turn" }],
+    });
+    assert.equal(kTurn2.result.stopReason, "end_turn");
+    assert.equal(kimiClient1.updates.length, 2);
+    assert.equal(kimiClient1.updates[0].sessionId, "kimi_native-kimi-001");
+    assert.equal(kimiClient1.updates[0].update.sessionUpdate, "agent_thought_chunk");
+    assert.equal(kimiClient1.updates[0].update.content.text, "thought-2:second turn");
+    assert.equal(kimiClient1.updates[1].sessionId, "kimi_native-kimi-001");
+    assert.equal(kimiClient1.updates[1].update.sessionUpdate, "agent_message_chunk");
+    assert.equal(kimiClient1.updates[1].update.content.text, "answer-2:second turn");
+
+    // Bidirectional session/request_permission
+    kimiClient1.clearUpdates();
+    kimiClient1.setPermissionHandler((req) => {
+      assert.equal(req.params.sessionId, "kimi_native-kimi-001");
+      return { outcome: { outcome: "selected", optionId: "allow_once" } };
+    });
+    const kPermTurn = await kimiClient1.rpc("session/prompt", {
+      sessionId: "kimi_native-kimi-001",
+      prompt: [{ text: "trigger-permission" }],
+    });
+    assert.equal(kPermTurn.result.stopReason, "end_turn");
+    assert.equal(kimiClient1.permissionRequests.length, 1);
+    assert.equal(kimiClient1.updates.length, 1);
+    assert.equal(kimiClient1.updates[0].update.content.text, "permission:allow_once");
+
+    // session/cancel forwarding with native session ID
+    const cancelPromptPromise = kimiClient1.rpc("session/prompt", {
+      sessionId: "kimi_native-kimi-001",
+      prompt: [{ text: "trigger-cancel" }],
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    kimiClient1.notify("session/cancel", { sessionId: "kimi_native-kimi-001" });
+    const kCancelRes = await cancelPromptPromise;
+    assert.equal(kCancelRes.result.stopReason, "cancelled");
+    const stateAfterCancel = JSON.parse(fs.readFileSync(fakeKimiStatePath, "utf8"));
+    assert.deepEqual(stateAfterCancel.cancelled, ["native-kimi-001"]);
+  } finally {
+    kimiClient1.close();
+  }
+
+  // 4c. Restart recovery across a new adapter process via session/resume (no replay)
+  const kimiClient2 = startInteractiveAdapter(kimiPluginDir, {
+    ...kimiBaseEnv,
+    FAKE_KIMI_MODE: "resume",
+  });
+  try {
+    kimiClient2.clearUpdates();
+    const kLoadResume = await kimiClient2.rpc("session/load", {
+      sessionId: "native-kimi-001",
+      cwd: tmpHome,
+      mcpServers: [],
+    });
+    assert.equal(kLoadResume.result.sessionId, "kimi_native-kimi-001");
+    assert.equal(kimiClient2.updates.length, 0);
+
+    const kTurn3 = await kimiClient2.rpc("session/prompt", {
+      sessionId: "kimi_native-kimi-001",
+      prompt: [{ text: "post-restart resume" }],
+    });
+    assert.equal(kTurn3.result.stopReason, "end_turn");
+    assert.equal(kimiClient2.updates.length, 2);
+    assert.equal(kimiClient2.updates[0].update.content.text, "thought-3:post-restart resume");
+    assert.equal(kimiClient2.updates[1].update.content.text, "answer-3:post-restart resume");
+  } finally {
+    kimiClient2.close();
+  }
+
+  // 4d. Restart recovery fallback to session/load with replay suppression
+  const kimiClient3 = startInteractiveAdapter(kimiPluginDir, {
+    ...kimiBaseEnv,
+    FAKE_KIMI_MODE: "load_fallback",
+  });
+  try {
+    kimiClient3.clearUpdates();
+    const kLoadFallback = await kimiClient3.rpc("session/load", {
+      sessionId: "kimi_native-kimi-001",
+      cwd: tmpHome,
+      mcpServers: [],
+    });
+    assert.equal(kLoadFallback.result.sessionId, "kimi_native-kimi-001");
+    assert.equal(
+      kimiClient3.updates.length,
+      0,
+      "Replayed session/update notifications must be suppressed during session/load fallback",
+    );
+
+    const kTurn4 = await kimiClient3.rpc("session/prompt", {
+      sessionId: "kimi_native-kimi-001",
+      prompt: [{ text: "post-restart load fallback" }],
+    });
+    assert.equal(kTurn4.result.stopReason, "end_turn");
+    assert.equal(kimiClient3.updates.length, 2);
+    assert.equal(kimiClient3.updates[0].update.content.text, "thought-4:post-restart load fallback");
+    assert.equal(kimiClient3.updates[1].update.content.text, "answer-4:post-restart load fallback");
+  } finally {
+    kimiClient3.close();
+  }
+  console.log("PASS: kimi_cli ACP plugin fixture test");
+
+  // 5. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
   assert.equal(gemEntry?.version, "1.0.1");
@@ -383,7 +905,10 @@ try {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+  const { resolveSpawnSpec: resolveKimiSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/kimi-cli/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveKimiSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);

@@ -117,6 +117,63 @@
       ]
     },
     {
+      "id": "kimi_cli",
+      "name": "Kimi CLI",
+      "display_name": "Moonshot Kimi CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Zero-dependency ACP proxy plugin for Moonshot Kimi CLI (kimi acp) with replay-free restart recovery, separated thought/answer streaming, cancellation, and interactive tool approvals.",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/kimi-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "kimi_",
+      "icon": "icon.svg",
+      "aliases": [
+        "kimi",
+        "kimi_code"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "kimi"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/kimi-cli/adapter.mjs",
+          "sha256": "fbaadfc8aa433f875e4e573ba6a536fe539909b2c73e7c3df05512e16f510d5c",
+          "size": 13228
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/kimi-cli/icon.svg",
+          "sha256": "50402840f43c16b15d02491cc5e689eb98adb621e1339d127cb549ae61422498",
+          "size": 373
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/kimi-cli/plugin.json",
+          "sha256": "aeaf1eefdf6339b641d5d9a7efa4e91d159a40801bbef3d41ae97a0c0369a1a8",
+          "size": 934
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",
