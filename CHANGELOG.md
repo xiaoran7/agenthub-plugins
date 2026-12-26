@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Improved `gemini_cli` (`plugins/gemini-cli/adapter.mjs`) with bounded-concurrency async transcript scanning, a metadata-keyed (`mtimeMs`/`size`) transcript summary cache with deleted-file pruning, and a `sessionId -> path` index for `agenthub/discover` and `agenthub/history`; isolated corrupt or non-object transcript messages, avoided caching `null` summaries on read or parse failures so subsequent calls retry automatically, and kept `loadHistory` index updates scoped to the target session with consistent latest-activity duplicate selection.
+- Improved `gemini_cli` (`plugins/gemini-cli/adapter.mjs`) with bounded-concurrency async transcript scanning, a metadata-keyed (`mtimeMs`/`size`) transcript summary cache with deleted-file pruning, and a `sessionId -> path` index for `agenthub/discover` and `agenthub/history`; isolated corrupt or non-object transcript messages, avoided caching `null` summaries on read or parse failures so subsequent calls retry automatically, kept `loadHistory` index updates scoped to the target session with consistent latest-activity duplicate selection, and retained candidate paths for duplicate session IDs so `loadHistory` re-checks metadata and recovers after transient read failures without an intervening `discover` while keeping the O(1) fast path for unique IDs.
 
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 

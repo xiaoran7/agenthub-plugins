@@ -742,6 +742,83 @@ try {
     const coldRetryHist = await gemLoadHistory("gemini_retry_hist");
     assert.deepEqual(coldRetryHist, [{ id: "gem_hist_1", type: "userMessage", text: "recovered history" }]);
     assert.equal(readCounts.get(retryHistoryFile), 2);
+
+    // 5) Duplicate sessionId hot-cache update without intervening discover, plus single transient EIO recovery
+    const dupRetryChatsDir = path.join(retryHome, ".gemini", "tmp", "proj_dup_retry", "chats");
+    fs.mkdirSync(dupRetryChatsDir, { recursive: true });
+    const dupA = path.join(dupRetryChatsDir, "session-001-a.json");
+    const dupB = path.join(dupRetryChatsDir, "session-002-b.json");
+    const uniqueFile = path.join(dupRetryChatsDir, "session-003-unique.json");
+    fs.writeFileSync(
+      dupA,
+      JSON.stringify({
+        sessionId: "dup_hot",
+        messages: [{ type: "user", content: "dup body A v1" }],
+      }),
+    );
+    fs.writeFileSync(
+      dupB,
+      JSON.stringify({
+        sessionId: "dup_hot",
+        messages: [{ type: "user", content: "dup body B" }],
+      }),
+    );
+    fs.writeFileSync(
+      uniqueFile,
+      JSON.stringify({
+        sessionId: "unique_fast",
+        messages: [{ type: "user", content: "unique fast body" }],
+      }),
+    );
+    fs.utimesSync(dupA, new Date(30_000), new Date(30_000));
+    fs.utimesSync(dupB, new Date(50_000), new Date(50_000));
+    fs.utimesSync(uniqueFile, new Date(40_000), new Date(40_000));
+
+    process.env.GEMINI_CLI_HOME = emptyHome;
+    assert.deepEqual(await gemDiscoverSessions(), []);
+    process.env.GEMINI_CLI_HOME = retryHome;
+    readCounts.clear();
+    failOnce.clear();
+
+    const dupHotDisc = await gemDiscoverSessions();
+    const dupHotEntry = dupHotDisc.find((s) => s.id === "gemini_dup_hot");
+    assert.equal(dupHotEntry?.title, "dup body B");
+    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+      { id: "gem_hist_1", type: "userMessage", text: "dup body B" },
+    ]);
+
+    // Update only A (mtime 30s -> 60s) without calling discover; history must immediately switch to A
+    fs.writeFileSync(
+      dupA,
+      JSON.stringify({
+        sessionId: "dup_hot",
+        messages: [{ type: "user", content: "dup body A v2" }],
+      }),
+    );
+    fs.utimesSync(dupA, new Date(60_000), new Date(60_000));
+    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+      { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+    ]);
+
+    // Inject a single transient EIO on A: must fall back to B once, then recover to A on the next two history calls without discover
+    failOnce.add(dupA);
+    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+      { id: "gem_hist_1", type: "userMessage", text: "dup body B" },
+    ]);
+    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+      { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+    ]);
+    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+      { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+    ]);
+
+    // Unique sessionId retains O(1) fast path: reads only its own file without re-reading other transcripts
+    readCounts.clear();
+    assert.deepEqual(await gemLoadHistory("gemini_unique_fast"), [
+      { id: "gem_hist_1", type: "userMessage", text: "unique fast body" },
+    ]);
+    assert.equal(readCounts.get(uniqueFile), 1);
+    assert.equal(readCounts.size, 1);
   } finally {
     fs.promises.readFile = origReadFile;
     if (prevGeminiHome === undefined) delete process.env.GEMINI_CLI_HOME;

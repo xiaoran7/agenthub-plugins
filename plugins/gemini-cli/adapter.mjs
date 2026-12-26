@@ -12,7 +12,8 @@ const TRANSCRIPT_IO_CONCURRENCY = 16;
 
 // Lightweight summary cache keyed by file path -> { mtimeMs, size, summary } (no messages retained).
 const transcriptSummaryCache = new Map();
-// Index from native sessionId -> transcript file path for O(1) history lookups.
+// Index from native sessionId -> candidate transcript file paths (in scan order) for O(1) unique-ID lookups
+// and metadata-checked duplicate-ID resolution.
 const sessionPathIndex = new Map();
 
 function homeDir() {
@@ -348,10 +349,24 @@ export async function discoverSessions() {
   });
 
   const seen = new Map();
-  const winningPaths = new Map();
+  const discoveredCandidates = new Map();
+  const pathToSessionId = new Map();
+  const pathOrder = new Map();
+  for (let i = 0; i < fileTasks.length; i += 1) {
+    pathOrder.set(fileTasks[i].fullPath, i);
+  }
   for (const entry of scanned) {
     if (!entry) continue;
     const { fullPath, cwd, summary } = entry;
+    pathToSessionId.set(fullPath, summary.sessionId);
+    let candidates = discoveredCandidates.get(summary.sessionId);
+    if (!candidates) {
+      candidates = [];
+      discoveredCandidates.set(summary.sessionId, candidates);
+    }
+    if (!candidates.includes(fullPath)) {
+      candidates.push(fullPath);
+    }
     const prefixed = toPrefixedId(summary.sessionId);
     const existing = seen.get(prefixed);
     if (!existing || summary.last_activity_at_ms >= (existing.last_activity_at_ms || 0)) {
@@ -371,7 +386,6 @@ export async function discoverSessions() {
         resumable,
         status: { type: "idle" },
       });
-      winningPaths.set(summary.sessionId, fullPath);
     }
   }
 
@@ -380,13 +394,26 @@ export async function discoverSessions() {
       transcriptSummaryCache.delete(cachedPath);
     }
   }
-  for (const [sid, indexedPath] of sessionPathIndex.entries()) {
-    if (!seenPaths.has(indexedPath)) {
+  for (const [sid, existingPaths] of sessionPathIndex.entries()) {
+    const discovered = discoveredCandidates.get(sid) || [];
+    const merged = [...discovered];
+    for (const p of existingPaths) {
+      if (!seenPaths.has(p)) continue;
+      const currentSid = pathToSessionId.get(p);
+      if (currentSid && currentSid !== sid) continue;
+      if (!merged.includes(p)) merged.push(p);
+    }
+    if (merged.length === 0) {
       sessionPathIndex.delete(sid);
+    } else {
+      merged.sort((a, b) => (pathOrder.get(a) ?? 0) - (pathOrder.get(b) ?? 0));
+      sessionPathIndex.set(sid, merged);
     }
   }
-  for (const [sid, winningPath] of winningPaths.entries()) {
-    sessionPathIndex.set(sid, winningPath);
+  for (const [sid, candidates] of discoveredCandidates.entries()) {
+    if (!sessionPathIndex.has(sid)) {
+      sessionPathIndex.set(sid, candidates);
+    }
   }
 
   return Array.from(seen.values()).sort((a, b) => (b.last_activity_at_ms || 0) - (a.last_activity_at_ms || 0));
@@ -397,8 +424,14 @@ export async function loadHistory(sessionId) {
   if (!nativeId) return [];
 
   let target = null;
-  const indexedPath = sessionPathIndex.get(nativeId);
-  if (indexedPath) {
+  const attemptedPaths = new Set();
+  const retainedTransientPaths = [];
+  const indexedPaths = sessionPathIndex.get(nativeId);
+
+  if (indexedPaths && indexedPaths.length === 1) {
+    // O(1) fast path for unique sessionId
+    const indexedPath = indexedPaths[0];
+    attemptedPaths.add(indexedPath);
     let stat = null;
     try {
       stat = await fsp.stat(indexedPath);
@@ -425,10 +458,149 @@ export async function loadHistory(sessionId) {
       }
       if (parsed && parsed.sessionId === nativeId) {
         target = parsed;
+      } else if (!parsed) {
+        retainedTransientPaths.push(indexedPath);
       }
     }
-    if (!target && sessionPathIndex.get(nativeId) === indexedPath) {
+    if (!target && sessionPathIndex.get(nativeId) === indexedPaths) {
+      if (retainedTransientPaths.length > 0) {
+        sessionPathIndex.set(nativeId, [...retainedTransientPaths]);
+      } else {
+        sessionPathIndex.delete(nativeId);
+      }
+    }
+  } else if (indexedPaths && indexedPaths.length > 1) {
+    // Known duplicate sessionId: re-verify latest metadata across all known candidate paths
+    const evaluations = await runWithConcurrency(indexedPaths, TRANSCRIPT_IO_CONCURRENCY, async (fullPath, order) => {
+      attemptedPaths.add(fullPath);
+      let stat;
+      try {
+        stat = await fsp.stat(fullPath);
+      } catch {
+        transcriptSummaryCache.delete(fullPath);
+        return { fullPath, order, exists: false, matchesId: false };
+      }
+      const cached = transcriptSummaryCache.get(fullPath);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        if (cached.summary?.sessionId === nativeId) {
+          return {
+            fullPath,
+            order,
+            exists: true,
+            matchesId: true,
+            mtimeMs: stat.mtimeMs,
+            size: stat.size,
+            summary: cached.summary,
+            parsed: null,
+          };
+        }
+        return { fullPath, order, exists: true, matchesId: false };
+      }
+      let parsed = null;
+      let summary = null;
+      try {
+        parsed = await parseChatFile(fullPath);
+      } catch {
+        parsed = null;
+      }
+      try {
+        summary = summarizeChat(parsed, stat.mtimeMs);
+      } catch {
+        summary = null;
+      }
+      if (summary) {
+        transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+      } else {
+        transcriptSummaryCache.delete(fullPath);
+      }
+      if (parsed && summary && summary.sessionId === nativeId) {
+        return {
+          fullPath,
+          order,
+          exists: true,
+          matchesId: true,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          summary,
+          parsed,
+        };
+      }
+      if (parsed && parsed.sessionId !== nativeId) {
+        return { fullPath, order, exists: true, matchesId: false };
+      }
+      // File exists on disk but had a transient read/parse failure: keep as candidate for retry
+      return { fullPath, order, exists: true, matchesId: null };
+    });
+
+    const retainedPaths = [];
+    const matchingCandidates = [];
+    for (const ev of evaluations) {
+      if (!ev || !ev.exists) continue;
+      if (ev.matchesId === false) continue;
+      retainedPaths.push(ev.fullPath);
+      if (ev.matchesId === true) {
+        matchingCandidates.push(ev);
+      } else {
+        retainedTransientPaths.push(ev.fullPath);
+      }
+    }
+
+    if (retainedPaths.length > 0) {
+      sessionPathIndex.set(nativeId, retainedPaths);
+    } else {
       sessionPathIndex.delete(nativeId);
+    }
+
+    matchingCandidates.sort((a, b) => {
+      const diff = (b.summary.last_activity_at_ms || 0) - (a.summary.last_activity_at_ms || 0);
+      return diff !== 0 ? diff : b.order - a.order;
+    });
+
+    for (const candidate of matchingCandidates) {
+      let parsed = candidate.parsed;
+      if (!parsed) {
+        try {
+          parsed = await parseChatFile(candidate.fullPath);
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) {
+          // Transient read failure on cached winner: drop summary cache so next call retries,
+          // but keep candidate.fullPath in sessionPathIndex so fallback does not solidify an older copy.
+          transcriptSummaryCache.delete(candidate.fullPath);
+          if (!retainedTransientPaths.includes(candidate.fullPath)) {
+            retainedTransientPaths.push(candidate.fullPath);
+          }
+          continue;
+        }
+      }
+      if (parsed.sessionId === nativeId) {
+        target = parsed;
+        break;
+      }
+      // File changed to a different sessionId under us: prune from retainedPaths and refresh cache
+      const idx = retainedPaths.indexOf(candidate.fullPath);
+      if (idx !== -1) retainedPaths.splice(idx, 1);
+      if (retainedPaths.length > 0) {
+        sessionPathIndex.set(nativeId, retainedPaths);
+      } else {
+        sessionPathIndex.delete(nativeId);
+      }
+      let freshSummary = null;
+      try {
+        freshSummary = summarizeChat(parsed, candidate.mtimeMs);
+      } catch {
+        freshSummary = null;
+      }
+      if (freshSummary) {
+        transcriptSummaryCache.set(candidate.fullPath, {
+          mtimeMs: candidate.mtimeMs,
+          size: candidate.size,
+          summary: freshSummary,
+        });
+      } else {
+        transcriptSummaryCache.delete(candidate.fullPath);
+      }
     }
   }
 
@@ -456,7 +628,7 @@ export async function loadHistory(sessionId) {
 
     const candidatePaths = perProjectFiles.flat();
     const matches = await runWithConcurrency(candidatePaths, TRANSCRIPT_IO_CONCURRENCY, async (fullPath) => {
-      if (fullPath === indexedPath) return null;
+      if (attemptedPaths.has(fullPath)) return null;
       let stat;
       try {
         stat = await fsp.stat(fullPath);
@@ -494,13 +666,20 @@ export async function loadHistory(sessionId) {
       return null;
     });
 
-    const rankedMatches = matches
+    const matchedEntries = matches
       .map((entry, order) => (entry ? { ...entry, order } : null))
-      .filter(Boolean)
-      .sort((a, b) => {
-        const diff = (b.summary.last_activity_at_ms || 0) - (a.summary.last_activity_at_ms || 0);
-        return diff !== 0 ? diff : b.order - a.order;
-      });
+      .filter(Boolean);
+    const matchedPaths = [...retainedTransientPaths];
+    for (const entry of matchedEntries) {
+      if (!matchedPaths.includes(entry.fullPath)) {
+        matchedPaths.push(entry.fullPath);
+      }
+    }
+
+    const rankedMatches = [...matchedEntries].sort((a, b) => {
+      const diff = (b.summary.last_activity_at_ms || 0) - (a.summary.last_activity_at_ms || 0);
+      return diff !== 0 ? diff : b.order - a.order;
+    });
 
     for (const candidate of rankedMatches) {
       let parsed = candidate.parsed;
@@ -517,9 +696,14 @@ export async function loadHistory(sessionId) {
       }
       if (parsed.sessionId === nativeId) {
         target = parsed;
-        sessionPathIndex.set(nativeId, candidate.fullPath);
         break;
       }
+      const idx = matchedPaths.indexOf(candidate.fullPath);
+      if (idx !== -1) matchedPaths.splice(idx, 1);
+    }
+
+    if (matchedPaths.length > 0) {
+      sessionPathIndex.set(nativeId, matchedPaths);
     }
   }
   if (!target) return [];
