@@ -155,8 +155,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/repomix/adapter.mjs",
-          "sha256": "ddbf8f461ca5e3f4bc234091d1ac19c8123664158d70ad995842d035a7334b3e",
-          "size": 25493
+          "sha256": "a417c6072e44986954f4f60a29b5d82087e68659900c2b598ed7bd99b6d76191",
+          "size": 26845
         },
         {
           "path": "icon.svg",

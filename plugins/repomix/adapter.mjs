@@ -492,20 +492,43 @@ export function buildRepomixArgs({ ignorePatterns, tokenBudget, topFilesLen = DE
   return args;
 }
 
+const SUMMARY_LINE_PREFIX_RE =
+  /^[ \t]*(?:Total[ \t]+Tokens|Total[ \t]+token[ \t]+count|Token[ \t]+count)[ \t]*:[ \t]*(.*)$/i;
+const SUMMARY_VALUE_RE =
+  /^(0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:[ \t]+tokens?)?[ \t]*$/i;
+
 function parseTotalTokens(stdoutText) {
-  const patterns = [
-    /Total\s+Tokens\s*:\s*([\d,]+)/i,
-    /Total\s+token\s+count\s*:\s*([\d,]+)/i,
-    /Token\s+count\s*:\s*([\d,]+)/i,
-  ];
-  for (const re of patterns) {
-    const match = re.exec(stdoutText);
-    if (match) {
-      const n = Number.parseInt(match[1].replace(/,/g, ""), 10);
-      if (Number.isFinite(n)) return n;
+  const lines = String(stdoutText || "").split(/\r?\n/);
+  const matchedValues = [];
+  let hasMalformedSummary = false;
+
+  for (const line of lines) {
+    const lineMatch = SUMMARY_LINE_PREFIX_RE.exec(line);
+    if (!lineMatch) continue;
+    const valueMatch = SUMMARY_VALUE_RE.exec(lineMatch[1]);
+    if (!valueMatch) {
+      hasMalformedSummary = true;
+      continue;
     }
+    const n = Number(valueMatch[1].replace(/,/g, ""));
+    if (!Number.isSafeInteger(n) || n < 0) {
+      hasMalformedSummary = true;
+      continue;
+    }
+    matchedValues.push(n);
   }
-  return null;
+
+  if (hasMalformedSummary) {
+    return { status: "invalid", tokens: null, values: [] };
+  }
+  if (matchedValues.length === 0) {
+    return { status: "missing", tokens: null, values: [] };
+  }
+  const uniqueValues = [...new Set(matchedValues)];
+  if (uniqueValues.length > 1) {
+    return { status: "conflicting", tokens: null, values: uniqueValues };
+  }
+  return { status: "ok", tokens: uniqueValues[0], values: uniqueValues };
 }
 
 export function evaluateTokenBudget({ stdout, stdoutTruncated, tokenBudget, maxStdoutBytes }) {
@@ -516,24 +539,38 @@ export function evaluateTokenBudget({ stdout, stdoutTruncated, tokenBudget, maxS
       reason: `Token budget unverified: preview stdout truncated at REPOMIX_MAX_STDOUT_BYTES=${maxStdoutBytes} (budget=${tokenBudget})`,
     };
   }
-  const parsedTokens = parseTotalTokens(stdout);
-  if (parsedTokens === null) {
+  const parsed = parseTotalTokens(stdout);
+  if (parsed.status === "missing") {
     return {
       status: "unverified",
       tokens: null,
       reason: `Token budget unverified: Repomix output missing parseable total token count (budget=${tokenBudget})`,
     };
   }
-  if (parsedTokens > tokenBudget) {
+  if (parsed.status === "invalid") {
+    return {
+      status: "unverified",
+      tokens: null,
+      reason: `Token budget unverified: Repomix output contains malformed total token summary (budget=${tokenBudget})`,
+    };
+  }
+  if (parsed.status === "conflicting") {
+    return {
+      status: "unverified",
+      tokens: null,
+      reason: `Token budget unverified: Repomix output contains conflicting total token counts (${parsed.values.join(", ")}; budget=${tokenBudget})`,
+    };
+  }
+  if (parsed.tokens > tokenBudget) {
     return {
       status: "exceeded",
-      tokens: parsedTokens,
-      reason: `Token budget exceeded: ${parsedTokens} tokens > REPOMIX_TOKEN_BUDGET=${tokenBudget}`,
+      tokens: parsed.tokens,
+      reason: `Token budget exceeded: ${parsed.tokens} tokens > REPOMIX_TOKEN_BUDGET=${tokenBudget}`,
     };
   }
   return {
     status: "verified",
-    tokens: parsedTokens,
+    tokens: parsed.tokens,
     reason: null,
   };
 }

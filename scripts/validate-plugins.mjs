@@ -824,6 +824,96 @@ process.stdout.write(lines.join("\\n") + "\\n");
     }).status,
     "unverified",
   );
+  const spoofedThenOver = evaluateRepomixBudget({
+    stdout: "src/Total Tokens: 2.txt\nTotal Tokens: 500\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(spoofedThenOver.status, "exceeded");
+  assert.equal(spoofedThenOver.tokens, 500);
+
+  const spoofedOnly = evaluateRepomixBudget({
+    stdout: "src/Token count: 2.txt",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(spoofedOnly.status, "unverified");
+  assert.equal(spoofedOnly.tokens, null);
+
+  const suffixedCount = evaluateRepomixBudget({
+    stdout: "Total Tokens: 5k",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(suffixedCount.status, "unverified");
+  assert.equal(suffixedCount.tokens, null);
+
+  const malformedComma = evaluateRepomixBudget({
+    stdout: "Total Tokens: 1,23\n",
+    stdoutTruncated: false,
+    tokenBudget: 2000,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(malformedComma.status, "unverified");
+  assert.equal(malformedComma.tokens, null);
+
+  const conflictingTotals = evaluateRepomixBudget({
+    stdout: "Total Tokens: 10\nTotal Tokens: 500\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(conflictingTotals.status, "unverified");
+  assert.equal(conflictingTotals.tokens, null);
+  assert.match(conflictingTotals.reason || "", /conflicting total token counts/i);
+
+  const conflictingLabels = evaluateRepomixBudget({
+    stdout: "Total Tokens: 10\nToken count: 500\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(conflictingLabels.status, "unverified");
+  assert.equal(conflictingLabels.tokens, null);
+
+  const validAndMalformed = evaluateRepomixBudget({
+    stdout: "Total Tokens: 10\nTotal Tokens: 5k\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(validAndMalformed.status, "unverified");
+  assert.equal(validAndMalformed.tokens, null);
+
+  const thousandsOk = evaluateRepomixBudget({
+    stdout: "Total Tokens: 1,234\n",
+    stdoutTruncated: false,
+    tokenBudget: 2000,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(thousandsOk.status, "verified");
+  assert.equal(thousandsOk.tokens, 1234);
+
+  const thousandsOver = evaluateRepomixBudget({
+    stdout: "  Total Tokens: 1,234,567 tokens\n",
+    stdoutTruncated: false,
+    tokenBudget: 2000,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(thousandsOver.status, "exceeded");
+  assert.equal(thousandsOver.tokens, 1234567);
+
+  const agreeingDuplicates = evaluateRepomixBudget({
+    stdout: "Total Tokens: 15\nTotal token count: 15\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(agreeingDuplicates.status, "verified");
+  assert.equal(agreeingDuplicates.tokens, 15);
   for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveRepomixSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
