@@ -156,8 +156,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/mistral-vibe/adapter.mjs",
-          "sha256": "43f5c808c427cbc32988f955165bea6dc6e88c617d1838e5672b351696d97ead",
-          "size": 31572
+          "sha256": "d273776a12519adf90e0c343874644add13b949b287553b459b4f5d1a4e72397",
+          "size": 32806
         },
         {
           "path": "icon.svg",

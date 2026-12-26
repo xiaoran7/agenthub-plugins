@@ -865,6 +865,133 @@ setInterval(() => {}, 10000);
     }
     assert.equal(stillAlive, false, `Stubborn child PID ${stubbornPid} was not reaped`);
   }
+
+  // 4d. Child stderr sanitization & exit-reason distinction regression tests
+  {
+    const syntheticEmail = "alice.synthetic@example.invalid";
+    const syntheticNote = "PRIVATE_NOTE_SYNTHETIC_9F3A";
+    const leakyScript = path.join(fakeVibeDir, "leaky-vibe-acp.mjs");
+    fs.writeFileSync(
+      leakyScript,
+      `import readline from "node:readline";
+
+const email = ${JSON.stringify(syntheticEmail)};
+const note = ${JSON.stringify(syntheticNote)};
+const mode = process.env.LEAKY_MODE || "exit_1";
+
+if (process.argv.includes("--version")) {
+  process.stderr.write(\`diag user=\${email} note=\${note}\\n\`);
+  if (mode === "probe_ok_stderr") {
+    process.exit(0);
+  }
+  process.stdout.write(\`stdout_diag user=\${email} note=\${note}\\n\`);
+  process.exit(2);
+}
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    process.stderr.write(\`fatal user=\${email} private_note=\${note}\\n\`);
+    if (mode === "signal_term" && process.platform !== "win32") {
+      process.kill(process.pid, "SIGTERM");
+      return;
+    }
+    process.exit(1);
+  }
+});
+`,
+    );
+    const leakyBin =
+      process.platform === "win32"
+        ? path.join(fakeVibeDir, "leaky-vibe-acp.cmd")
+        : path.join(fakeVibeDir, "leaky-vibe-acp");
+    if (process.platform === "win32") {
+      fs.writeFileSync(leakyBin, `@echo off\r\n"${process.execPath}" "${leakyScript}" %*\r\n`);
+    } else {
+      fs.writeFileSync(leakyBin, `#!/bin/sh\nexec "${process.execPath}" "${leakyScript}" "$@"\n`);
+      fs.chmodSync(leakyBin, 0o755);
+    }
+
+    const runLeakyRpc = async (mode, method, params = {}) => {
+      const adapter = spawn(process.execPath, ["adapter.mjs"], {
+        cwd: path.join(rootDir, "plugins/mistral-vibe"),
+        env: {
+          ...process.env,
+          HOME: tmpHome,
+          USERPROFILE: tmpHome,
+          VIBE_HOME: vibeHomeDir,
+          VIBE_ACP_BIN: leakyBin,
+          LEAKY_MODE: mode,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
+      const waitResp = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method} (${mode})`)), 5000);
+        rl.on("line", (line) => {
+          const t = line.trim();
+          if (!t.startsWith("{")) return;
+          const msg = JSON.parse(t);
+          if (msg.id === 1) {
+            clearTimeout(timer);
+            resolve(msg);
+          }
+        });
+      });
+      try {
+        adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) + "\n");
+        return await waitResp;
+      } finally {
+        adapter.stdin.end();
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            adapter.kill("SIGKILL");
+            resolve();
+          }, 3000);
+          adapter.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    };
+
+    const probeFail = await runLeakyRpc("probe_fail", "agenthub/probe");
+    assert.equal(probeFail.result?.available, false);
+    assert.match(probeFail.result?.error || "", /category=probe_exit/);
+    assert.match(probeFail.result?.error || "", /code=2/);
+    assert.ok(!JSON.stringify(probeFail).includes(syntheticEmail));
+    assert.ok(!JSON.stringify(probeFail).includes(syntheticNote));
+
+    const probeOkStderr = await runLeakyRpc("probe_ok_stderr", "agenthub/probe");
+    assert.equal(probeOkStderr.result?.available, true);
+    assert.equal(probeOkStderr.result?.version, null);
+    assert.ok(!JSON.stringify(probeOkStderr).includes(syntheticEmail));
+    assert.ok(!JSON.stringify(probeOkStderr).includes(syntheticNote));
+
+    const exitResp = await runLeakyRpc("exit_1", "session/new", { cwd: tmpHome });
+    assert.equal(exitResp.error?.code, -32000);
+    assert.match(exitResp.error?.message || "", /category=process_exit/);
+    assert.match(exitResp.error?.message || "", /code=1/);
+    assert.ok(!JSON.stringify(exitResp).includes(syntheticEmail));
+    assert.ok(!JSON.stringify(exitResp).includes(syntheticNote));
+
+    if (process.platform !== "win32") {
+      const sigResp = await runLeakyRpc("signal_term", "session/new", { cwd: tmpHome });
+      assert.equal(sigResp.error?.code, -32000);
+      assert.match(sigResp.error?.message || "", /category=process_signal/);
+      assert.match(sigResp.error?.message || "", /signal=SIGTERM/);
+      assert.notEqual(sigResp.error?.message, exitResp.error?.message);
+      assert.ok(!JSON.stringify(sigResp).includes(syntheticEmail));
+      assert.ok(!JSON.stringify(sigResp).includes(syntheticNote));
+    }
+  }
   console.log("PASS: mistral_vibe ACP plugin fixture, security & reaping tests");
 
   // 5. Version bump and Windows npm .cmd shim resolution checks
