@@ -4,6 +4,62 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "cline_cli",
+      "name": "Cline CLI",
+      "display_name": "Cline CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Cline CLI native ACP adapter plugin with standalone ~/.cline/data/ session discovery, Plan/Act mode forwarding, and bidirectional approval bridging",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/cline-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "cline_",
+      "icon": "icon.svg",
+      "aliases": [
+        "cline"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "cline"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/cline-cli/adapter.mjs",
+          "sha256": "9dfc9e5f64285c6eb6fd24d43da07a99157e3ad616abe3ee499ef0f3bf01e358",
+          "size": 36455
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/cline-cli/icon.svg",
+          "sha256": "37a7c81b7c71738f2b7169795443b6dde06f8fb947886f430e8a1d4968b5a325",
+          "size": 553
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/cline-cli/plugin.json",
+          "sha256": "0bd8918da9b6cb5dda2aecc7e570ede712d257715c34c342df32a5d4e0bb7f08",
+          "size": 877
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",

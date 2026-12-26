@@ -383,7 +383,10 @@ try {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+  const { resolveSpawnSpec: resolveClineSpawn, assertSafeClineArgs } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/cline-cli/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveClineSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -396,7 +399,487 @@ try {
     assert.equal(fallback.options.windowsHide, true);
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
+  // Cline-specific extensionless npm bin shim: node_modules/cline/bin/cline
+  const clineBinDir = path.join(shimDir, "node_modules", "cline", "bin");
+  fs.mkdirSync(clineBinDir, { recursive: true });
+  const clineBinTarget = path.join(clineBinDir, "cline");
+  fs.writeFileSync(clineBinTarget, "#!/usr/bin/env node\nconsole.log('3.0.77');\n");
+  const clineCmdShim = path.join(shimDir, "cline.cmd");
+  fs.writeFileSync(
+    clineCmdShim,
+    '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\cline\\bin\\cline" %*\r\n',
+  );
+  const resolvedCline = resolveClineSpawn(clineCmdShim, ["--acp"], "win32");
+  assert.equal(resolvedCline.command, process.execPath);
+  assert.deepEqual(resolvedCline.args, [clineBinTarget, "--acp"]);
+  assert.equal(resolvedCline.options.shell, undefined);
+  assert.equal(resolvedCline.options.windowsHide, true);
   console.log("PASS: Windows .cmd npm shim resolver tests");
+
+  // 5. Cline CLI plugin manifest, storage, security, and isolated fake-CLI ACP tests
+  const clineEntry = registry.plugins.find((p) => p.id === "cline_cli");
+  assert.ok(clineEntry, "Missing cline_cli entry in registry.json");
+  assert.equal(clineEntry.session_prefix, "cline_");
+  assert.ok(clineEntry.aliases.includes("cline"));
+  assert.equal(clineEntry.runtime?.protocol, "acp");
+  for (const cap of ["discover", "launch", "resume", "models", "history", "approvals"]) {
+    assert.equal(clineEntry.capabilities?.[cap], true, `cline_cli capability ${cap} must be true`);
+  }
+
+  for (const badFlag of ["-y", "--yolo", "--auto-approve", "--autoapprove", "-z", "--zen", "--auto-approve=true"]) {
+    assert.throws(() => assertSafeClineArgs(["--acp", badFlag]), /Forbidden auto-approve flag/);
+  }
+
+  // 5a. Standalone ~/.cline/data/ synthetic fixture (SQLite + directory fallback + models + history)
+  const clineDataDir = path.join(tmpHome, ".cline", "data");
+  const clineDbDir = path.join(clineDataDir, "db");
+  const clineSessionsDir = path.join(clineDataDir, "sessions");
+  const clineSettingsDir = path.join(clineDataDir, "settings");
+  fs.mkdirSync(clineDbDir, { recursive: true });
+  fs.mkdirSync(path.join(clineSessionsDir, "csess_001"), { recursive: true });
+  fs.mkdirSync(path.join(clineSessionsDir, "csess_002"), { recursive: true });
+  fs.mkdirSync(clineSettingsDir, { recursive: true });
+
+  const clineDbPath = path.join(clineDbDir, "sessions.db");
+  const clineDb = new DatabaseSync(clineDbPath);
+  clineDb.exec(`
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY,
+      title TEXT,
+      cwd TEXT,
+      model TEXT,
+      prompt_tokens INTEGER,
+      completion_tokens INTEGER,
+      total_tokens INTEGER,
+      cache_read_tokens INTEGER,
+      updated_at INTEGER
+    );
+    INSERT INTO sessions VALUES ('csess_001', 'Refactor auth', '/tmp/clineproj1', 'claude-sonnet-4-5', 120, 80, 200, 30, 1734300002000);
+  `);
+  clineDb.close();
+
+  fs.writeFileSync(
+    path.join(clineSessionsDir, "csess_001", "messages.json"),
+    JSON.stringify([
+      { role: "user", content: "Refactor auth middleware" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Inspecting auth flow" },
+          { type: "tool_use", name: "read_file", input: { path: "auth.ts" } },
+          { type: "text", text: "Auth middleware refactored." },
+        ],
+      },
+    ]),
+  );
+  // Fallback session present only in data/sessions/ (not in sessions.db)
+  fs.writeFileSync(
+    path.join(clineSessionsDir, "csess_002", "metadata.json"),
+    JSON.stringify({
+      title: "Fallback session",
+      cwd: "/tmp/clineproj2",
+      model: "gpt-4.1",
+      updatedAt: 1734300001000,
+    }),
+  );
+  fs.writeFileSync(
+    path.join(clineSettingsDir, "global-settings.json"),
+    JSON.stringify({
+      planModeApiModelId: "claude-sonnet-4-5",
+      actModeApiModelId: "claude-3-7-sonnet",
+    }),
+  );
+  fs.writeFileSync(
+    path.join(clineSettingsDir, "providers.json"),
+    JSON.stringify({
+      providers: {
+        anthropic: { models: ["claude-sonnet-4-5", "claude-opus-4-1"] },
+        openai: { defaultModel: "gpt-4.1" },
+      },
+    }),
+  );
+
+  // Isolated fake cline CLI (zero real credentials / network calls)
+  const fakeClineDir = path.join(tmpHome, "fake-cline");
+  fs.mkdirSync(fakeClineDir, { recursive: true });
+  const fakeClineLogPath = path.join(fakeClineDir, "events.jsonl");
+  const fakeClineJs = path.join(fakeClineDir, "fake-cline.mjs");
+  fs.writeFileSync(
+    fakeClineJs,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'const argv = process.argv.slice(2);',
+      'const logPath = process.env.FAKE_CLINE_LOG;',
+      'const log = (obj) => { if (logPath) fs.appendFileSync(logPath, JSON.stringify(obj) + "\\n"); };',
+      'if (argv.includes("--version")) { process.stdout.write("3.0.77\\n"); process.exit(0); }',
+      'log({ event: "spawn", argv });',
+      'const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+      'let nextSess = 1;',
+      'let nextPermId = 100;',
+      'const pendingPerms = new Map();',
+      'const pendingCancels = new Map();',
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed.startsWith("{")) return;',
+      '  const msg = JSON.parse(trimmed);',
+      '  if (msg.id !== undefined && msg.method === undefined) {',
+      '    const p = pendingPerms.get(String(msg.id));',
+      '    if (p) {',
+      '      pendingPerms.delete(String(msg.id));',
+      '      log({ event: "permission_reply", result: msg.result });',
+      '      write({ jsonrpc: "2.0", id: p.promptReqId, result: { stopReason: "end_turn", permissionResult: msg.result } });',
+      '    }',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/cancel") {',
+      '    log({ event: "rpc", method: msg.method, sessionId: msg.params?.sessionId });',
+      '    const reqId = pendingCancels.get(String(msg.params?.sessionId || ""));',
+      '    if (reqId !== undefined) {',
+      '      pendingCancels.delete(String(msg.params?.sessionId || ""));',
+      '      write({ jsonrpc: "2.0", id: reqId, result: { stopReason: "cancelled" } });',
+      '    }',
+      '    return;',
+      '  }',
+      '  log({ event: "rpc", method: msg.method, params: msg.params });',
+      '  if (msg.method === "initialize") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0", agentInfo: { name: "fake-cline", version: "3.0.77" } } });',
+      '  } else if (msg.method === "session/new") {',
+      '    const sessionId = `native_${nextSess++}`;',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId, configOptions: [{ id: "auto_approve", value: false }, { id: "model", value: "claude-sonnet-4-5" }] } });',
+      '  } else if (msg.method === "session/load") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, configOptions: [{ id: "auto_approve", value: false }] } });',
+      '  } else if (msg.method === "session/set_mode") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { modeId: msg.params.modeId } });',
+      '  } else if (msg.method === "session/set_config_option") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });',
+      '  } else if (msg.method === "session/prompt") {',
+      '    const sid = String(msg.params.sessionId || "");',
+      '    const text = (msg.params.prompt || []).map((p) => p?.text || "").join(" ");',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `echo:${text}` } } } });',
+      '    if (text.includes("NEED_PERM:")) {',
+      '      const permId = `perm_${nextPermId++}`;',
+      '      pendingPerms.set(permId, { promptReqId: msg.id });',
+      '      write({ jsonrpc: "2.0", id: permId, method: "session/request_permission", params: { sessionId: sid, toolCall: { title: "write_to_file" }, options: [{ optionId: "allow_once", kind: "allow_once" }, { optionId: "allow_always", kind: "allow_always" }, { optionId: "reject_once", kind: "reject_once" }] } });',
+      '      return;',
+      '    }',
+      '    if (text.includes("WAIT_CANCEL")) {',
+      '      pendingCancels.set(sid, msg.id);',
+      '      return;',
+      '    }',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
+      '  }',
+      '});',
+      '',
+    ].join("\n"),
+  );
+  const fakeClineBin =
+    process.platform === "win32"
+      ? path.join(fakeClineDir, "cline.cmd")
+      : path.join(fakeClineDir, "cline");
+  if (process.platform === "win32") {
+    fs.writeFileSync(fakeClineBin, `@ECHO off\r\n"${process.execPath}" "${fakeClineJs}" %*\r\n`);
+  } else {
+    fs.writeFileSync(fakeClineBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeClineJs}" "$@"\n`);
+    fs.chmodSync(fakeClineBin, 0o755);
+  }
+
+  // 5b. Probe (available + missing), discover, models, history
+  const clinePluginDir = path.join(rootDir, "plugins/cline-cli");
+  const [cInit, cProbeAvail, cDisc, cModels, cHist] = await callAdapter(
+    clinePluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CLINE_DIR: path.join(tmpHome, ".cline"),
+      CLINE_DATA_DIR: "",
+      CLINE_BINARY: fakeClineBin,
+    },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["agenthub/models", {}],
+      ["agenthub/history", { sessionId: "cline_csess_001" }],
+    ],
+  );
+  assert.equal(cInit.protocolVersion, "1.0");
+  assert.equal(cProbeAvail.available, true);
+  assert.equal(cProbeAvail.binary_path, fakeClineBin);
+  assert.equal(cProbeAvail.version, "3.0.77");
+  assert.equal(cProbeAvail.error, null);
+  assert.equal(cDisc.sessions.length, 2);
+  assert.deepEqual(
+    cDisc.sessions.map((s) => s.id),
+    ["cline_csess_001", "cline_csess_002"],
+  );
+  assert.equal(cDisc.sessions[0].title, "Refactor auth");
+  assert.equal(cDisc.sessions[0].total_tokens, 200);
+  assert.equal(cDisc.sessions[0].cache_read_tokens, 30);
+  assert.equal(cDisc.sessions[1].title, "Fallback session");
+  assert.equal(cDisc.sessions[1].model, "gpt-4.1");
+  const modelIds = cModels.models.map((m) => m.id);
+  assert.ok(modelIds.includes("claude-sonnet-4-5"));
+  assert.ok(modelIds.includes("claude-3-7-sonnet"));
+  assert.ok(modelIds.includes("claude-opus-4-1"));
+  assert.ok(modelIds.includes("gpt-4.1"));
+  assert.equal(cHist.items.length, 4);
+  assert.deepEqual(
+    cHist.items.map((i) => i.type),
+    ["userMessage", "thinking", "commandExecution", "agentMessage"],
+  );
+
+  // Missing binary probe
+  const emptyHome = path.join(tmpHome, "empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  const [cProbeMissing] = await callAdapter(
+    clinePluginDir,
+    {
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      PATH: "",
+      NPM_CONFIG_PREFIX: "",
+      CLINE_BINARY: "",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(cProbeMissing.available, false);
+  assert.equal(cProbeMissing.binary_path, null);
+  assert.match(String(cProbeMissing.error || ""), /cline CLI not found/i);
+
+  // 5c. Path-traversal & symlink-escape security guards
+  const clineOutsideDir = path.join(tmpHome, "cline-outside");
+  fs.mkdirSync(clineOutsideDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(clineOutsideDir, "messages.json"),
+    JSON.stringify([{ role: "user", content: "CANARY_CLINE_ESCAPE" }]),
+  );
+  const clineSymDir = path.join(clineSessionsDir, "sym_escape");
+  let clineSymlinkCreated = false;
+  try {
+    fs.symlinkSync(clineOutsideDir, clineSymDir, "dir");
+    clineSymlinkCreated = true;
+  } catch {
+    // Symlinks may require elevated privileges on Windows
+  }
+  const clineSecReqs = [
+    ["agenthub/history", { sessionId: "cline_../../../cline-outside" }],
+    ["agenthub/history", { sessionId: "../cline-outside" }],
+    ["agenthub/history", { sessionId: "cline_-flag" }],
+    ["session/load", { sessionId: "cline_../../../cline-outside" }],
+    ["session/load", { sessionId: "-flag" }],
+    ["session/prompt", { sessionId: "cline_../../../cline-outside", prompt: [{ text: "hi" }] }],
+    ["session/prompt", { sessionId: "cline_-flag", prompt: [{ text: "hi" }] }],
+  ];
+  if (clineSymlinkCreated) {
+    clineSecReqs.push(["agenthub/history", { sessionId: "cline_sym_escape" }]);
+  }
+  const clineSecResps = await callAdapterRaw(
+    clinePluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CLINE_DATA_DIR: clineDataDir,
+      CLINE_BINARY: fakeClineBin,
+    },
+    clineSecReqs,
+  );
+  assert.deepEqual(clineSecResps[0].result?.items, []);
+  assert.deepEqual(clineSecResps[1].result?.items, []);
+  assert.deepEqual(clineSecResps[2].result?.items, []);
+  assert.equal(clineSecResps[3].error?.code, -32602);
+  assert.equal(clineSecResps[4].error?.code, -32602);
+  assert.equal(clineSecResps[5].error?.code, -32602);
+  assert.equal(clineSecResps[6].error?.code, -32602);
+  if (clineSymlinkCreated) {
+    assert.deepEqual(clineSecResps[7].result?.items, []);
+  }
+
+  // 5d. Interactive fake-CLI ACP lifecycle: streaming, Plan/Act mode, turn-1 guard,
+  // bidirectional session/request_permission, no-auto-approve config guard, session/cancel, resume
+  const clineManifest = JSON.parse(fs.readFileSync(path.join(clinePluginDir, "plugin.json"), "utf8"));
+  const clineAdapter = spawn(process.execPath, clineManifest.runtime.args, {
+    cwd: clinePluginDir,
+    env: {
+      ...process.env,
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CLINE_DATA_DIR: clineDataDir,
+      CLINE_BINARY: fakeClineBin,
+      FAKE_CLINE_LOG: fakeClineLogPath,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const clineRl = readline.createInterface({ input: clineAdapter.stdout, crlfDelay: Infinity });
+  const clinePending = new Map();
+  const clineUpdates = [];
+  const seenPermRequests = [];
+  let clineNextId = 1;
+  let nextPermDecision = "allow_once";
+  let onWaitCancelReady = null;
+
+  clineRl.on("line", (line) => {
+    const t = line.trim();
+    if (!t.startsWith("{")) return;
+    const msg = JSON.parse(t);
+    if (msg.id !== undefined && msg.method === undefined && clinePending.has(msg.id)) {
+      const p = clinePending.get(msg.id);
+      clinePending.delete(msg.id);
+      p.resolve(msg);
+      return;
+    }
+    if (msg.method === "session/update") {
+      clineUpdates.push(msg.params);
+      if (msg.params?.update?.content?.text === "echo:WAIT_CANCEL" && onWaitCancelReady) {
+        const cb = onWaitCancelReady;
+        onWaitCancelReady = null;
+        cb();
+      }
+      return;
+    }
+    if (msg.method === "session/request_permission") {
+      seenPermRequests.push(msg);
+      clineAdapter.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { outcome: { outcome: "selected", optionId: nextPermDecision } },
+        }) + "\n",
+      );
+    }
+  });
+  const clineRpc = (method, params = {}) =>
+    new Promise((resolve) => {
+      const id = clineNextId++;
+      clinePending.set(id, { resolve });
+      clineAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+
+  try {
+    // Launch session in Plan mode
+    const newResp = await clineRpc("session/new", {
+      cwd: "/tmp/clineproj1",
+      _meta: { mode: "plan" },
+    });
+    assert.equal(newResp.result?.sessionId, "cline_native_1");
+    assert.ok(
+      !(newResp.result?.configOptions || []).some((o) => o.id === "auto_approve"),
+      "auto_approve configOption must be stripped",
+    );
+
+    // Block auto_approve config option
+    const autoApproveBlocked = await clineRpc("session/set_config_option", {
+      sessionId: "cline_native_1",
+      configId: "auto_approve",
+      value: true,
+    });
+    assert.equal(autoApproveBlocked.error?.code, -32602);
+
+    // Turn 1 streaming prompt
+    const turn1 = await clineRpc("session/prompt", {
+      sessionId: "cline_native_1",
+      prompt: [{ type: "text", text: "turn 1 plan" }],
+    });
+    assert.equal(turn1.result?.stopReason, "end_turn");
+    assert.ok(
+      clineUpdates.some(
+        (u) => u.sessionId === "cline_native_1" && u.update?.content?.text === "echo:turn 1 plan",
+      ),
+    );
+
+    // Mid-session mode switch after turn 1 must be guarded (cli-v3.0.77 sessionManager caveat)
+    const midSwitch = await clineRpc("session/set_mode", {
+      sessionId: "cline_native_1",
+      modeId: "act",
+    });
+    assert.equal(midSwitch.error?.code, -32002);
+
+    // Turn 2 with bidirectional session/request_permission (allow_once, allow_always, reject_once)
+    for (const decision of ["allow_once", "allow_always", "reject_once"]) {
+      nextPermDecision = decision;
+      const permTurn = await clineRpc("session/prompt", {
+        sessionId: "cline_native_1",
+        prompt: [{ type: "text", text: `NEED_PERM:${decision}` }],
+      });
+      assert.equal(permTurn.result?.stopReason, "end_turn");
+      assert.equal(permTurn.result?.permissionResult?.outcome?.optionId, decision);
+    }
+    assert.equal(seenPermRequests.length, 3);
+    assert.ok(seenPermRequests.every((r) => r.params?.sessionId === "cline_native_1"));
+
+    // session/load resume with Act mode forwarded before turn 1
+    const loadResp = await clineRpc("session/load", {
+      sessionId: "cline_csess_001",
+      cwd: "/tmp/clineproj1",
+      permissionMode: "act",
+    });
+    assert.equal(loadResp.result?.sessionId, "cline_csess_001");
+    const resumedTurn = await clineRpc("session/prompt", {
+      sessionId: "cline_csess_001",
+      prompt: [{ type: "text", text: "resumed act turn" }],
+    });
+    assert.equal(resumedTurn.result?.stopReason, "end_turn");
+
+    // session/cancel notification during in-flight prompt
+    const waitCancelReady = new Promise((resolve) => {
+      onWaitCancelReady = resolve;
+    });
+    const cancelPromise = clineRpc("session/prompt", {
+      sessionId: "cline_csess_001",
+      prompt: [{ type: "text", text: "WAIT_CANCEL" }],
+    });
+    await waitCancelReady;
+    clineAdapter.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "cline_csess_001" },
+      }) + "\n",
+    );
+    const cancelledResp = await cancelPromise;
+    assert.equal(cancelledResp.result?.stopReason, "cancelled");
+  } finally {
+    clineAdapter.kill();
+  }
+
+  // Verify fake-CLI event log: exact args, mode ordering, zero auto_approve, cancel forwarded
+  const events = fs
+    .readFileSync(fakeClineLogPath, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => JSON.parse(l));
+  const spawnEvent = events.find((e) => e.event === "spawn");
+  assert.deepEqual(spawnEvent?.argv, ["--acp"]);
+  const rpcEvents = events.filter((e) => e.event === "rpc");
+  assert.ok(
+    !rpcEvents.some((e) => e.method === "session/set_config_option"),
+    "blocked auto_approve set_config_option must never reach child",
+  );
+  const firstSetModeIdx = rpcEvents.findIndex(
+    (e) => e.method === "session/set_mode" && e.params?.sessionId === "native_1" && e.params?.modeId === "plan",
+  );
+  const firstPromptIdx = rpcEvents.findIndex(
+    (e) => e.method === "session/prompt" && e.params?.sessionId === "native_1",
+  );
+  assert.ok(firstSetModeIdx >= 0 && firstPromptIdx > firstSetModeIdx, "plan set_mode must precede turn 1 prompt");
+  assert.ok(
+    !rpcEvents.some(
+      (e) => e.method === "session/set_mode" && e.params?.sessionId === "native_1" && e.params?.modeId === "act",
+    ),
+    "post-turn-1 mode switch must not be forwarded to child",
+  );
+  assert.ok(
+    rpcEvents.some(
+      (e) => e.method === "session/set_mode" && e.params?.sessionId === "csess_001" && e.params?.modeId === "act",
+    ),
+    "act mode on session/load must be forwarded before turn 1",
+  );
+  assert.ok(
+    rpcEvents.some((e) => e.method === "session/cancel" && e.sessionId === "csess_001"),
+    "session/cancel must be forwarded with native sessionId",
+  );
+  console.log("PASS: cline_cli ACP plugin fixture, security, and fake-CLI tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }
