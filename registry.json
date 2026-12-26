@@ -46,8 +46,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/factory-droid/adapter.mjs",
-          "sha256": "40f2a8f17db12f1e05e883ea77d29f87b6ea89bf631b0ad387aa84d5a0f9140a",
-          "size": 32780
+          "sha256": "74006203a795ea26dc1b349ecf16ae8668ff1ac4c1d2c5b4c98f6c11d600b582",
+          "size": 33220
         },
         {
           "path": "icon.svg",

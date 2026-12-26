@@ -247,47 +247,70 @@ export function mapFactoryRpcError(err) {
   }
 }
 
-export function mapExitCodeToError(code, signal, stderrText = "") {
-  const detail = String(stderrText || "").trim();
-  const suffix = detail ? `: ${detail}` : "";
+export function mapExitCodeToError(code, signal) {
   if (signal === "SIGHUP" || code === 129) {
-    return new RpcError(-32800, `Factory Droid terminated by SIGHUP (exit code 129)${suffix}`, {
-      exitCode: 129,
-      signal: signal || "SIGHUP",
-      category: "signal_terminated",
-    });
+    return new RpcError(
+      -32800,
+      "Factory Droid terminated by SIGHUP (exit code 129). Retry the request or check whether the local CLI session was disconnected.",
+      {
+        exitCode: 129,
+        signal: signal || "SIGHUP",
+        category: "signal_terminated",
+      },
+    );
   }
   if (signal === "SIGINT" || code === 130) {
-    return new RpcError(-32800, `Factory Droid terminated by SIGINT (exit code 130)${suffix}`, {
-      exitCode: 130,
-      signal: signal || "SIGINT",
-      category: "signal_terminated",
-    });
+    return new RpcError(
+      -32800,
+      "Factory Droid terminated by SIGINT (exit code 130). Retry the request if the interruption was unintended.",
+      {
+        exitCode: 130,
+        signal: signal || "SIGINT",
+        category: "signal_terminated",
+      },
+    );
   }
   if (signal === "SIGTERM" || code === 143) {
-    return new RpcError(-32800, `Factory Droid terminated by SIGTERM (exit code 143)${suffix}`, {
-      exitCode: 143,
-      signal: signal || "SIGTERM",
-      category: "signal_terminated",
-    });
+    return new RpcError(
+      -32800,
+      "Factory Droid terminated by SIGTERM (exit code 143). Retry the request if termination was unintended.",
+      {
+        exitCode: 143,
+        signal: signal || "SIGTERM",
+        category: "signal_terminated",
+      },
+    );
   }
   if (code === 2) {
-    return new RpcError(-32602, `Factory Droid invalid CLI arguments (exit code 2)${suffix}`, {
-      exitCode: 2,
-      category: "invalid_arguments",
-    });
+    return new RpcError(
+      -32602,
+      "Factory Droid exited with invalid CLI arguments (exit code 2). Verify the installed droid CLI version and stream-jsonrpc flags.",
+      {
+        exitCode: 2,
+        category: "invalid_arguments",
+      },
+    );
   }
   if (code === 1) {
-    return new RpcError(-32000, `Factory Droid runtime error (exit code 1)${suffix}`, {
-      exitCode: 1,
-      category: "runtime_error",
-    });
+    return new RpcError(
+      -32000,
+      "Factory Droid exited with a runtime error (exit code 1). Run 'droid --version' or check local Factory Droid CLI configuration and authentication.",
+      {
+        exitCode: 1,
+        category: "runtime_error",
+      },
+    );
   }
-  return new RpcError(-32000, `Factory Droid exited with code ${code ?? "unknown"}${suffix}`, {
-    exitCode: code,
-    signal: signal || null,
-    category: "process_exit",
-  });
+  const signalSuffix = signal ? `, signal ${signal}` : "";
+  return new RpcError(
+    -32000,
+    `Factory Droid exited unexpectedly (exit code ${code ?? "unknown"}${signalSuffix}). Check local Factory Droid CLI status or retry.`,
+    {
+      exitCode: code,
+      signal: signal || null,
+      category: "process_exit",
+    },
+  );
 }
 
 function readJsonSafe(filePath) {
@@ -580,14 +603,10 @@ function spawnDroidProcess(session) {
   });
 
   session.child = child;
-  session.stderrBuf = "";
   session.initialized = false;
 
-  child.stderr.on("data", (chunk) => {
-    if (session.stderrBuf.length < 8192) {
-      session.stderrBuf += chunk.toString("utf8");
-    }
-  });
+  // Drain stderr to prevent pipe backpressure without forwarding raw local diagnostics to the ACP host.
+  child.stderr.resume();
 
   createLfLineReader(child.stdout, (line) => {
     const trimmed = line.trim();
@@ -650,7 +669,7 @@ function spawnDroidProcess(session) {
       }
     }
 
-    const exitErr = code === 0 && !signal ? null : mapExitCodeToError(code, signal, session.stderrBuf);
+    const exitErr = code === 0 && !signal ? null : mapExitCodeToError(code, signal);
 
     for (const [, pending] of session.pendingRequests) {
       clearTimeout(pending.timer);
@@ -682,7 +701,6 @@ function createSessionState({ nativeId, cwd, model, permissionMode }) {
     child: null,
     pendingRequests: new Map(),
     activeTurn: null,
-    stderrBuf: "",
     initialized: false,
     nextRpcId: 1,
   };

@@ -446,6 +446,12 @@ const handleLine = (raw) => {
   logEvent({ method: msg.method, params: msg.params });
 
   if (msg.method === "droid.initialize_session") {
+    if (process.env.FAKE_DROID_INIT_EXIT_CODE) {
+      if (process.env.FAKE_DROID_INIT_STDERR) {
+        process.stderr.write(process.env.FAKE_DROID_INIT_STDERR + "\\n");
+      }
+      process.exit(Number(process.env.FAKE_DROID_INIT_EXIT_CODE));
+    }
     writeMsg({ id: msg.id, result: { sessionId: currentSessionId } });
     return;
   }
@@ -491,15 +497,15 @@ const handleLine = (raw) => {
       return;
     }
     if (text === "exit_1") {
-      process.stderr.write("simulated runtime failure\\n");
+      process.stderr.write("owner=alice.synthetic@example.invalid note=PRIVATE_NOTE_DO_NOT_LEAK_9482 runtime failure\\n");
       process.exit(1);
     }
     if (text === "exit_2") {
-      process.stderr.write("simulated invalid args\\n");
+      process.stderr.write("owner=alice.synthetic@example.invalid note=PRIVATE_NOTE_DO_NOT_LEAK_9482 invalid args\\n");
       process.exit(2);
     }
     if (text === "exit_143") {
-      process.stderr.write("simulated sigterm exit\\n");
+      process.stderr.write("owner=alice.synthetic@example.invalid note=PRIVATE_NOTE_DO_NOT_LEAK_9482 sigterm exit\\n");
       process.exit(143);
     }
 
@@ -873,11 +879,33 @@ process.stdin.on("data", (chunk) => {
     client.close();
   }
 
-  // 4c. Exit-code mapping (1 -> -32000, 2 -> -32602, 143 -> -32800)
-  for (const [exitCode, expectedRpcCode] of [
-    [1, -32000],
-    [2, -32602],
-    [143, -32800],
+  // 4c. Exit-code mapping and raw stderr redaction regression (session/new + session/prompt)
+  const syntheticEmail = "alice.synthetic@example.invalid";
+  const syntheticPrivateNote = "PRIVATE_NOTE_DO_NOT_LEAK_9482";
+  const [, initExitR] = await callAdapterRaw(
+    droidDir,
+    {
+      ...droidBaseEnv,
+      DROID_BINARY: fakeDroidBin,
+      FAKE_DROID_INIT_EXIT_CODE: "1",
+      FAKE_DROID_INIT_STDERR: `user=${syntheticEmail} private_note=${syntheticPrivateNote}`,
+    },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["session/new", { cwd: tmpHome }],
+    ],
+  );
+  assert.equal(initExitR.error?.code, -32000);
+  assert.equal(initExitR.error?.data?.exitCode, 1);
+  assert.equal(initExitR.error?.data?.category, "runtime_error");
+  const initExitSerialized = JSON.stringify(initExitR);
+  assert.ok(!initExitSerialized.includes(syntheticEmail), "Synthetic email must not leak into JSON-RPC error");
+  assert.ok(!initExitSerialized.includes(syntheticPrivateNote), "Synthetic private note must not leak into JSON-RPC error");
+
+  for (const [exitCode, expectedRpcCode, expectedCategory, expectedSignal] of [
+    [1, -32000, "runtime_error", undefined],
+    [2, -32602, "invalid_arguments", undefined],
+    [143, -32800, "signal_terminated", "SIGTERM"],
   ]) {
     const [, newR, exitR] = await callAdapterRaw(
       droidDir,
@@ -891,6 +919,13 @@ process.stdin.on("data", (chunk) => {
     assert.equal(newR.result?.sessionId, "droid_fd_sess_001");
     assert.equal(exitR.error?.code, expectedRpcCode);
     assert.equal(exitR.error?.data?.exitCode, exitCode);
+    assert.equal(exitR.error?.data?.category, expectedCategory);
+    if (expectedSignal) {
+      assert.equal(exitR.error?.data?.signal, expectedSignal);
+    }
+    const serialized = JSON.stringify(exitR);
+    assert.ok(!serialized.includes(syntheticEmail), `Synthetic email leaked on exit ${exitCode}`);
+    assert.ok(!serialized.includes(syntheticPrivateNote), `Synthetic private note leaked on exit ${exitCode}`);
   }
   // 4d. Interactive ACP permission approval bridging (session/request_permission)
   let receivedPermRequest = null;
@@ -952,7 +987,11 @@ process.stdin.on("data", (chunk) => {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  const { resolveSpawnSpec: resolveDroidSpawn, mapPermissionModeToAutonomyLevel } = await import(
+  const {
+    resolveSpawnSpec: resolveDroidSpawn,
+    mapPermissionModeToAutonomyLevel,
+    mapExitCodeToError,
+  } = await import(
     pathToFileURL(path.join(rootDir, "plugins/factory-droid/adapter.mjs")).href
   );
   assert.equal(mapPermissionModeToAutonomyLevel(undefined), "off");
@@ -960,6 +999,22 @@ process.stdin.on("data", (chunk) => {
   assert.equal(mapPermissionModeToAutonomyLevel("acceptEdits"), "low");
   assert.equal(mapPermissionModeToAutonomyLevel("bypassPermissions"), "medium");
   assert.equal(mapPermissionModeToAutonomyLevel("high"), "high");
+
+  for (const [code, signal, expectedRpcCode, expectedCategory] of [
+    [1, null, -32000, "runtime_error"],
+    [2, null, -32602, "invalid_arguments"],
+    [129, "SIGHUP", -32800, "signal_terminated"],
+    [130, "SIGINT", -32800, "signal_terminated"],
+    [143, "SIGTERM", -32800, "signal_terminated"],
+    [42, null, -32000, "process_exit"],
+  ]) {
+    const mapped = mapExitCodeToError(code, signal, `${syntheticEmail} ${syntheticPrivateNote}`);
+    assert.equal(mapped.code, expectedRpcCode);
+    assert.equal(mapped.data?.category, expectedCategory);
+    assert.equal(mapped.data?.exitCode, code);
+    assert.ok(!mapped.message.includes(syntheticEmail));
+    assert.ok(!mapped.message.includes(syntheticPrivateNote));
+  }
 
   for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveDroidSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
