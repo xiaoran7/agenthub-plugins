@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Improved `grok_build` (`plugins/grok-build/adapter.mjs`) `agenthub/history` loading to read `updates.jsonl` asynchronously from the file tail for the last 600 non-empty lines instead of synchronously reading the entire file, added tail-reading regression tests in `scripts/validate-plugins.mjs`, and refreshed `registry.json`.
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
