@@ -30,7 +30,9 @@ You can also point the adapter to a specific executable via the `KIMI_BINARY` en
 
 ## Protocol Behavior
 
-- **Session IDs**: Real upstream session IDs from `session/new` are prefixed with `kimi_`. Both prefixed (`kimi_<native_id>`) and unprefixed (`<native_id>`) IDs are accepted on `session/load`, `session/prompt`, and `session/cancel`. Malformed IDs (path traversal, slashes, control characters, leading dashes) are rejected with JSON-RPC `-32602`.
+- **Session IDs**: Upstream `kimi acp` session IDs are treated as opaque values. Outbound responses and notifications (`session/new`, `session/load`, `session/update`, `session/request_permission`) always prepend one `kimi_` layer (`kimi_<native_id>`), even if `<native_id>` itself starts with `kimi_` (for example, native `kimi_demo01` is exposed to the host as `kimi_kimi_demo01`). Inbound requests and notifications (`session/load`, `session/prompt`, `session/cancel`) strip at most one leading `kimi_` prefix before forwarding to `kimi acp`.
+  - **Bare vs. prefixed ID ambiguity**: Although unprefixed IDs are accepted for convenience when the native ID does not start with `kimi_`, passing a bare native ID that starts with `kimi_` (e.g. `kimi_demo01`) is indistinguishable from passing the prefixed host ID for native `demo01`, because the adapter strips one leading `kimi_` prefix and routes it to `demo01`. Always pass the prefixed `sessionId` returned by `session/new` or `session/load` to avoid ambiguity.
+  - Malformed IDs (path traversal, slashes, control characters, leading dashes, empty) are rejected with JSON-RPC `-32602`.
 - **Streaming**: `agent_thought_chunk` and `agent_message_chunk` notifications are forwarded as distinct `session/update` events with prefixed `sessionId` and are never merged or re-emitted on turn completion.
 - **Cancellation**: `session/cancel` notifications are forwarded to `kimi acp` using the native session ID.
 - **Windows `.cmd` Shims**: Exports and uses `resolveSpawnSpec` to resolve Windows npm `.cmd`/`.bat` shims to their underlying `.mjs`/`.cjs`/`.js` entrypoint and guard fallback shell arguments against unsafe metacharacters.

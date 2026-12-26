@@ -22,14 +22,16 @@ const CAPABILITIES = Object.freeze({
 
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-function toPrefixedId(id) {
-  if (!id) return "";
-  return id.startsWith(SESSION_PREFIX) ? id : `${SESSION_PREFIX}${id}`;
+function toHostSessionId(nativeId) {
+  if (typeof nativeId !== "string" || !nativeId) return "";
+  return `${SESSION_PREFIX}${nativeId}`;
 }
 
-function toNativeId(id) {
-  if (typeof id !== "string" || !id) return "";
-  return id.startsWith(SESSION_PREFIX) ? id.slice(SESSION_PREFIX.length) : id;
+function toNativeId(hostOrRawId) {
+  if (typeof hostOrRawId !== "string" || !hostOrRawId) return "";
+  return hostOrRawId.startsWith(SESSION_PREFIX)
+    ? hostOrRawId.slice(SESSION_PREFIX.length)
+    : hostOrRawId;
 }
 
 export function isValidNativeSessionId(nativeId) {
@@ -195,7 +197,7 @@ function ensureKimiChild() {
       return;
     }
     if (msg.method === "session/update" && msg.params?.sessionId) {
-      const nativeSid = toNativeId(String(msg.params.sessionId));
+      const nativeSid = String(msg.params.sessionId);
       if ((suppressedLoadSessions.get(nativeSid) || 0) > 0) {
         return;
       }
@@ -203,7 +205,7 @@ function ensureKimiChild() {
         ...msg,
         params: {
           ...msg.params,
-          sessionId: toPrefixedId(nativeSid),
+          sessionId: toHostSessionId(nativeSid),
         },
       });
       return;
@@ -213,7 +215,7 @@ function ensureKimiChild() {
       hostPermissions.set(hostReqId, msg.id);
       const nextParams = msg.params ? { ...msg.params } : {};
       if (nextParams.sessionId) {
-        nextParams.sessionId = toPrefixedId(toNativeId(String(nextParams.sessionId)));
+        nextParams.sessionId = toHostSessionId(String(nextParams.sessionId));
       }
       writeOut({ ...msg, id: hostReqId, params: nextParams });
     }
@@ -277,7 +279,7 @@ async function loadSessionReplayFree(nextParams, nativeId) {
     const res = await childRequest("session/resume", nextParams);
     return {
       ...(res && typeof res === "object" ? res : {}),
-      sessionId: toPrefixedId(nativeId),
+      sessionId: toHostSessionId(nativeId),
     };
   } catch (resumeErr) {
     if (!childProc || childProc.killed || childProc.exitCode !== null) {
@@ -288,7 +290,7 @@ async function loadSessionReplayFree(nextParams, nativeId) {
       const res = await childRequest("session/load", nextParams);
       return {
         ...(res && typeof res === "object" ? res : {}),
-        sessionId: toPrefixedId(nativeId),
+        sessionId: toHostSessionId(nativeId),
       };
     } finally {
       endSuppressReplay(nativeId);
@@ -334,13 +336,13 @@ async function handleRequest(msg) {
       case "session/new": {
         await ensureChildInit();
         const res = await childRequest("session/new", params);
-        const nativeId = toNativeId(typeof res?.sessionId === "string" ? res.sessionId.trim() : "");
+        const nativeId = typeof res?.sessionId === "string" ? res.sessionId.trim() : "";
         if (!isValidNativeSessionId(nativeId)) {
           throw new Error("Upstream kimi acp returned an invalid or empty sessionId");
         }
         sendResult(id, {
           ...(res && typeof res === "object" ? res : {}),
-          sessionId: toPrefixedId(nativeId),
+          sessionId: toHostSessionId(nativeId),
         });
         break;
       }

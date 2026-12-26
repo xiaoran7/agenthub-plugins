@@ -394,6 +394,11 @@ if (args[0] !== "acp") {
 
 const statePath = process.env.FAKE_KIMI_STATE;
 const mode = process.env.FAKE_KIMI_MODE || "resume";
+const newIds = (process.env.FAKE_KIMI_NEW_IDS || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+let newIdIdx = 0;
 
 function readState() {
   if (!statePath || !fs.existsSync(statePath)) return { sessions: {}, cancelled: [] };
@@ -459,7 +464,7 @@ rl.on("line", (line) => {
 
   if (method === "session/new") {
     const st = readState();
-    const nativeId = "native-kimi-001";
+    const nativeId = newIds[newIdIdx++] || "native-kimi-001";
     st.sessions[nativeId] = { turns: [] };
     writeState(st);
     send({ jsonrpc: "2.0", id, result: { sessionId: nativeId } });
@@ -880,6 +885,193 @@ rl.on("line", (line) => {
     assert.equal(kimiClient3.updates[1].update.content.text, "answer-4:post-restart load fallback");
   } finally {
     kimiClient3.close();
+  }
+  // 4e. Opaque native ID isolation (demo01 vs kimi_demo01) across prompt, permission, cancel, and restarts
+  const opaqueStatePath = path.join(tmpHome, "fake-kimi-opaque-state.json");
+  const opaqueBaseEnv = {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    KIMI_BINARY: fakeKimiBin,
+    FAKE_KIMI_STATE: opaqueStatePath,
+  };
+  const kimiOpaque1 = startInteractiveAdapter(kimiPluginDir, {
+    ...opaqueBaseEnv,
+    FAKE_KIMI_MODE: "resume",
+    FAKE_KIMI_NEW_IDS: "demo01,kimi_demo01",
+  });
+  try {
+    const newA = await kimiOpaque1.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+    const newB = await kimiOpaque1.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+    assert.equal(newA.result.sessionId, "kimi_demo01");
+    assert.equal(newB.result.sessionId, "kimi_kimi_demo01");
+
+    // Prompt session A (native: demo01)
+    kimiOpaque1.clearUpdates();
+    const promptA1 = await kimiOpaque1.rpc("session/prompt", {
+      sessionId: "kimi_demo01",
+      prompt: [{ text: "msg-a1" }],
+    });
+    assert.equal(promptA1.result.stopReason, "end_turn");
+    assert.equal(kimiOpaque1.updates.length, 2);
+    assert.equal(kimiOpaque1.updates[0].sessionId, "kimi_demo01");
+    assert.equal(kimiOpaque1.updates[0].update.content.text, "thought-1:msg-a1");
+    assert.equal(kimiOpaque1.updates[1].sessionId, "kimi_demo01");
+    assert.equal(kimiOpaque1.updates[1].update.content.text, "answer-1:msg-a1");
+
+    // Prompt session B (native: kimi_demo01) — must not collide with demo01
+    kimiOpaque1.clearUpdates();
+    const promptB1 = await kimiOpaque1.rpc("session/prompt", {
+      sessionId: "kimi_kimi_demo01",
+      prompt: [{ text: "msg-b1" }],
+    });
+    assert.equal(promptB1.result.stopReason, "end_turn");
+    assert.equal(kimiOpaque1.updates.length, 2);
+    assert.equal(kimiOpaque1.updates[0].sessionId, "kimi_kimi_demo01");
+    assert.equal(kimiOpaque1.updates[0].update.content.text, "thought-1:msg-b1");
+    assert.equal(kimiOpaque1.updates[1].sessionId, "kimi_kimi_demo01");
+    assert.equal(kimiOpaque1.updates[1].update.content.text, "answer-1:msg-b1");
+
+    // Permission request on native kimi_demo01 must carry host ID kimi_kimi_demo01
+    kimiOpaque1.clearUpdates();
+    kimiOpaque1.setPermissionHandler((req) => {
+      assert.equal(req.params.sessionId, "kimi_kimi_demo01");
+      return { outcome: { outcome: "selected", optionId: "allow_once" } };
+    });
+    const permB = await kimiOpaque1.rpc("session/prompt", {
+      sessionId: "kimi_kimi_demo01",
+      prompt: [{ text: "trigger-permission" }],
+    });
+    assert.equal(permB.result.stopReason, "end_turn");
+    assert.equal(kimiOpaque1.permissionRequests.length, 1);
+    assert.equal(kimiOpaque1.updates.length, 1);
+    assert.equal(kimiOpaque1.updates[0].sessionId, "kimi_kimi_demo01");
+    assert.equal(kimiOpaque1.updates[0].update.content.text, "permission:allow_once");
+
+    // Cancel routing must preserve distinct opaque native IDs
+    const cancelBPromise = kimiOpaque1.rpc("session/prompt", {
+      sessionId: "kimi_kimi_demo01",
+      prompt: [{ text: "trigger-cancel" }],
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    kimiOpaque1.notify("session/cancel", { sessionId: "kimi_kimi_demo01" });
+    assert.equal((await cancelBPromise).result.stopReason, "cancelled");
+
+    const cancelAPromise = kimiOpaque1.rpc("session/prompt", {
+      sessionId: "kimi_demo01",
+      prompt: [{ text: "trigger-cancel" }],
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    kimiOpaque1.notify("session/cancel", { sessionId: "kimi_demo01" });
+    assert.equal((await cancelAPromise).result.stopReason, "cancelled");
+
+    const opaqueState1 = JSON.parse(fs.readFileSync(opaqueStatePath, "utf8"));
+    assert.deepEqual(opaqueState1.cancelled, ["kimi_demo01", "demo01"]);
+    assert.equal(opaqueState1.sessions.demo01.turns.length, 1);
+    assert.equal(opaqueState1.sessions.kimi_demo01.turns.length, 1);
+  } finally {
+    kimiOpaque1.close();
+  }
+
+  // Restart recovery (session/resume) routing for both demo01 and kimi_demo01
+  const kimiOpaque2 = startInteractiveAdapter(kimiPluginDir, {
+    ...opaqueBaseEnv,
+    FAKE_KIMI_MODE: "resume",
+  });
+  try {
+    kimiOpaque2.clearUpdates();
+    const loadBResume = await kimiOpaque2.rpc("session/load", {
+      sessionId: "kimi_kimi_demo01",
+      cwd: tmpHome,
+      mcpServers: [],
+    });
+    assert.equal(loadBResume.result.sessionId, "kimi_kimi_demo01");
+    const loadAResume = await kimiOpaque2.rpc("session/load", {
+      sessionId: "kimi_demo01",
+      cwd: tmpHome,
+      mcpServers: [],
+    });
+    assert.equal(loadAResume.result.sessionId, "kimi_demo01");
+    assert.equal(kimiOpaque2.updates.length, 0);
+
+    const promptB2 = await kimiOpaque2.rpc("session/prompt", {
+      sessionId: "kimi_kimi_demo01",
+      prompt: [{ text: "msg-b2" }],
+    });
+    assert.equal(promptB2.result.stopReason, "end_turn");
+    assert.equal(kimiOpaque2.updates.length, 2);
+    assert.equal(kimiOpaque2.updates[0].sessionId, "kimi_kimi_demo01");
+    assert.equal(kimiOpaque2.updates[0].update.content.text, "thought-2:msg-b2");
+    assert.equal(kimiOpaque2.updates[1].sessionId, "kimi_kimi_demo01");
+    assert.equal(kimiOpaque2.updates[1].update.content.text, "answer-2:msg-b2");
+
+    kimiOpaque2.clearUpdates();
+    const promptA2 = await kimiOpaque2.rpc("session/prompt", {
+      sessionId: "kimi_demo01",
+      prompt: [{ text: "msg-a2" }],
+    });
+    assert.equal(promptA2.result.stopReason, "end_turn");
+    assert.equal(kimiOpaque2.updates.length, 2);
+    assert.equal(kimiOpaque2.updates[0].sessionId, "kimi_demo01");
+    assert.equal(kimiOpaque2.updates[0].update.content.text, "thought-2:msg-a2");
+    assert.equal(kimiOpaque2.updates[1].sessionId, "kimi_demo01");
+    assert.equal(kimiOpaque2.updates[1].update.content.text, "answer-2:msg-a2");
+  } finally {
+    kimiOpaque2.close();
+  }
+
+  // Restart recovery (session/load fallback with replay suppression) for both demo01 and kimi_demo01
+  const kimiOpaque3 = startInteractiveAdapter(kimiPluginDir, {
+    ...opaqueBaseEnv,
+    FAKE_KIMI_MODE: "load_fallback",
+  });
+  try {
+    kimiOpaque3.clearUpdates();
+    const loadBFallback = await kimiOpaque3.rpc("session/load", {
+      sessionId: "kimi_kimi_demo01",
+      cwd: tmpHome,
+      mcpServers: [],
+    });
+    assert.equal(loadBFallback.result.sessionId, "kimi_kimi_demo01");
+    const loadAFallback = await kimiOpaque3.rpc("session/load", {
+      sessionId: "kimi_demo01",
+      cwd: tmpHome,
+      mcpServers: [],
+    });
+    assert.equal(loadAFallback.result.sessionId, "kimi_demo01");
+    assert.equal(
+      kimiOpaque3.updates.length,
+      0,
+      "Replayed updates must be suppressed for both demo01 and kimi_demo01 during session/load fallback",
+    );
+
+    const promptB3 = await kimiOpaque3.rpc("session/prompt", {
+      sessionId: "kimi_kimi_demo01",
+      prompt: [{ text: "msg-b3" }],
+    });
+    assert.equal(promptB3.result.stopReason, "end_turn");
+    assert.equal(kimiOpaque3.updates.length, 2);
+    assert.equal(kimiOpaque3.updates[0].sessionId, "kimi_kimi_demo01");
+    assert.equal(kimiOpaque3.updates[0].update.content.text, "thought-3:msg-b3");
+    assert.equal(kimiOpaque3.updates[1].sessionId, "kimi_kimi_demo01");
+    assert.equal(kimiOpaque3.updates[1].update.content.text, "answer-3:msg-b3");
+
+    kimiOpaque3.clearUpdates();
+    const promptA3 = await kimiOpaque3.rpc("session/prompt", {
+      sessionId: "kimi_demo01",
+      prompt: [{ text: "msg-a3" }],
+    });
+    assert.equal(promptA3.result.stopReason, "end_turn");
+    assert.equal(kimiOpaque3.updates.length, 2);
+    assert.equal(kimiOpaque3.updates[0].sessionId, "kimi_demo01");
+    assert.equal(kimiOpaque3.updates[0].update.content.text, "thought-3:msg-a3");
+    assert.equal(kimiOpaque3.updates[1].sessionId, "kimi_demo01");
+    assert.equal(kimiOpaque3.updates[1].update.content.text, "answer-3:msg-a3");
+
+    const opaqueStateFinal = JSON.parse(fs.readFileSync(opaqueStatePath, "utf8"));
+    assert.equal(opaqueStateFinal.sessions.demo01.turns.length, 3);
+    assert.equal(opaqueStateFinal.sessions.kimi_demo01.turns.length, 3);
+  } finally {
+    kimiOpaque3.close();
   }
   console.log("PASS: kimi_cli ACP plugin fixture test");
 
