@@ -75,6 +75,45 @@ async function callAdapter(pluginDir, envOverrides, requests) {
   });
 }
 
+function createAdapterClient(pluginDir, envOverrides) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+  const child = spawn(process.execPath, manifest.runtime.args, {
+    cwd: pluginDir,
+    env: { ...process.env, ...envOverrides },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const pending = new Map();
+  const notifications = [];
+  let nextId = 1;
+  rl.on("line", (line) => {
+    const t = line.trim();
+    if (!t.startsWith("{")) return;
+    const msg = JSON.parse(t);
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      p.resolve(msg);
+    } else if (msg.method) {
+      notifications.push(msg);
+    }
+  });
+  const rpc = (method, params = {}) =>
+    new Promise((resolve) => {
+      const id = nextId++;
+      pending.set(id, { resolve });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  const notify = (method, params = {}) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  };
+  const close = () => {
+    rl.close();
+    child.kill();
+  };
+  return { rpc, notify, notifications, close };
+}
+
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-plugins-test-"));
 try {
   // 1. ZCode synthetic SQLite + config fixture
@@ -383,7 +422,10 @@ try {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+  const { resolveSpawnSpec: resolveCcsSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/ccs/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveCcsSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -397,6 +439,312 @@ try {
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
   console.log("PASS: Windows .cmd npm shim resolver tests");
+
+  // 5. CCS account-profile ACP plugin isolated fake-CLI tests
+  const ccsEntry = registry.plugins.find((p) => p.id === "ccs");
+  assert.ok(ccsEntry, "Missing ccs entry in registry.json");
+  assert.equal(ccsEntry.session_prefix, "ccs_");
+  assert.deepEqual(ccsEntry.capabilities, {
+    discover: true,
+    launch: true,
+    resume: true,
+    models: false,
+    history: false,
+    approvals: false,
+  });
+
+  const ccsPluginDir = path.join(rootDir, "plugins/ccs");
+  const ccsFakeBinDir = path.join(tmpHome, "ccs-fake-bin");
+  fs.mkdirSync(ccsFakeBinDir, { recursive: true });
+  const ccsInvocationLog = path.join(tmpHome, "ccs-invocations.jsonl");
+  const fakeCcsScript = path.join(ccsFakeBinDir, "ccs");
+  const fakeCcsBody = [
+    `#!${process.execPath}`,
+    'const fs = require("node:fs");',
+    'const args = process.argv.slice(2);',
+    'const logPath = process.env.CCS_TEST_LOG;',
+    'if (logPath) {',
+    '  fs.appendFileSync(logPath, JSON.stringify({ args, noPreDispatch: process.env.CCS_NO_PRE_DISPATCH || null }) + "\\n");',
+    '}',
+    'if (args.includes("--version")) {',
+    '  process.stdout.write("ccs 8.11.1-fake\\n");',
+    '  process.exit(0);',
+    '}',
+    'const profile = args[0] || "";',
+    'const pIdx = args.indexOf("-p");',
+    'const prompt = pIdx >= 0 ? (args[pIdx + 1] || "") : "";',
+    'const rIdx = args.indexOf("--resume");',
+    'const resumeId = rIdx >= 0 ? (args[rIdx + 1] || "") : null;',
+    'if (prompt.includes("SLEEP_FOR_CANCEL")) {',
+    '  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "cancel_sess_1" }) + "\\n");',
+    '  const timer = setInterval(() => {}, 1000);',
+    '  process.on("SIGTERM", () => { clearInterval(timer); process.exit(143); });',
+    '  return;',
+    '}',
+    'const sessId = resumeId || ("native_" + profile + "_001");',
+    'process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: sessId }) + "\\n");',
+    'process.stdout.write(JSON.stringify({',
+    '  type: "assistant",',
+    '  message: { content: [{ type: "text", text: "profile=" + profile + ";resume=" + (resumeId || "new") + ";prompt=" + prompt }] }',
+    '}) + "\\n");',
+    'process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: sessId, result: "done" }) + "\\n");',
+  ].join("\n") + "\n";
+  fs.writeFileSync(fakeCcsScript, fakeCcsBody, "utf8");
+  fs.chmodSync(fakeCcsScript, 0o755);
+  if (process.platform === "win32") {
+    fs.writeFileSync(
+      path.join(ccsFakeBinDir, "ccs.cmd"),
+      `@echo off\r\n"${process.execPath}" "${fakeCcsScript}" %*\r\n`,
+      "utf8",
+    );
+  }
+
+  // 5a. Missing CLI check
+  const ccsMissingCliHome = path.join(tmpHome, "ccs-missing-cli-home");
+  fs.mkdirSync(ccsMissingCliHome, { recursive: true });
+  const [ccsNoCliInit, ccsNoCliProbe, ccsNoCliDisc] = await callAdapter(
+    ccsPluginDir,
+    {
+      HOME: ccsMissingCliHome,
+      USERPROFILE: ccsMissingCliHome,
+      PATH: "",
+      CCS_BINARY: "",
+      CCS_HOME: "",
+    },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(ccsNoCliInit.protocolVersion, "1.0");
+  assert.deepEqual(ccsNoCliInit.capabilities, ccsEntry.capabilities);
+  assert.equal(ccsNoCliProbe.available, false);
+  assert.ok(typeof ccsNoCliProbe.error === "string" && ccsNoCliProbe.error.length > 0);
+  assert.deepEqual(ccsNoCliDisc.profiles, []);
+  assert.deepEqual(ccsNoCliDisc.sessions, []);
+  assert.equal(fs.existsSync(path.join(ccsMissingCliHome, ".ccs")), false);
+
+  // 5b. Missing config check (CLI present, no ~/.ccs/)
+  const ccsEmptyHome = path.join(tmpHome, "ccs-empty-home");
+  fs.mkdirSync(ccsEmptyHome, { recursive: true });
+  const ccsPathEnv = `${ccsFakeBinDir}${path.delimiter}${path.dirname(process.execPath)}`;
+  const [ccsEmptyProbe, ccsEmptyDisc, ccsEmptyNewRaw] = await callAdapterRaw(
+    ccsPluginDir,
+    {
+      HOME: ccsEmptyHome,
+      USERPROFILE: ccsEmptyHome,
+      PATH: ccsPathEnv,
+      CCS_TEST_LOG: ccsInvocationLog,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["session/new", { cwd: ccsEmptyHome }],
+    ],
+  );
+  assert.equal(ccsEmptyProbe.result?.available, true);
+  assert.equal(ccsEmptyProbe.result?.version, "ccs 8.11.1-fake");
+  assert.deepEqual(ccsEmptyDisc.result?.profiles, []);
+  assert.equal(ccsEmptyNewRaw.error?.code, -32602);
+  assert.equal(fs.existsSync(path.join(ccsEmptyHome, ".ccs")), false);
+
+  // Verify probe set CCS_NO_PRE_DISPATCH=1 and discover did NOT spawn ccs
+  const probeLogs = fs.readFileSync(ccsInvocationLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(probeLogs.length, 1);
+  assert.deepEqual(probeLogs[0].args, ["--version"]);
+  assert.equal(probeLogs[0].noPreDispatch, "1");
+
+  // 5c. Populated config: account discovery (non-secret, non-mutating), dual-profile isolation, resume, rejection, cancel
+  const ccsHome = path.join(tmpHome, "ccs-full-home");
+  const ccsCfgDir = path.join(ccsHome, ".ccs");
+  fs.mkdirSync(ccsCfgDir, { recursive: true });
+  const configYamlPath = path.join(ccsCfgDir, "config.yaml");
+  const profilesJsonPath = path.join(ccsCfgDir, "profiles.json");
+  const configYamlContent = [
+    "version: 2",
+    "default: work",
+    "accounts:",
+    "  work:",
+    '    created: "2026-10-01T00:00:00Z"',
+    "    context_mode: isolated",
+    '    oauth_token: "SECRET_SHOULD_NEVER_LEAK_YAML"',
+    "  personal: {}",
+    "profiles:",
+    "  glm:",
+    "    type: api",
+    "    settings: ~/.ccs/glm.settings.json",
+    "cliproxy:",
+    "  variants:",
+    "    myproxy:",
+    "      provider: gemini",
+  ].join("\n") + "\n";
+  const profilesJsonContent = JSON.stringify(
+    {
+      default: "work",
+      profiles: {
+        work: {
+          type: "account",
+          created: "2026-10-01T00:00:00Z",
+          api_key: "SECRET_SHOULD_NEVER_LEAK_JSON",
+        },
+        staging: {
+          type: "account",
+          created: "2026-10-02T00:00:00Z",
+        },
+      },
+    },
+    null,
+    2,
+  ) + "\n";
+  fs.writeFileSync(configYamlPath, configYamlContent, "utf8");
+  fs.writeFileSync(profilesJsonPath, profilesJsonContent, "utf8");
+  fs.writeFileSync(ccsInvocationLog, "", "utf8");
+
+  const ccsClient = createAdapterClient(ccsPluginDir, {
+    HOME: ccsHome,
+    USERPROFILE: ccsHome,
+    PATH: ccsPathEnv,
+    CCS_TEST_LOG: ccsInvocationLog,
+  });
+  try {
+    const discResp = await ccsClient.rpc("agenthub/discover", {});
+    assert.ok(!discResp.error);
+    const discoveredNames = discResp.result.profiles.map((p) => p.name);
+    assert.deepEqual(discoveredNames, ["personal", "staging", "work"]);
+    const discSerialized = JSON.stringify(discResp.result);
+    assert.equal(discSerialized.includes("SECRET_SHOULD_NEVER_LEAK"), false);
+    assert.equal(discSerialized.includes("glm"), false);
+    assert.equal(discSerialized.includes("myproxy"), false);
+    // Discovery must not spawn ccs or mutate ~/.ccs/
+    assert.equal(fs.readFileSync(ccsInvocationLog, "utf8"), "");
+    assert.deepEqual(fs.readdirSync(ccsCfgDir).sort(), ["config.yaml", "profiles.json"]);
+    assert.equal(fs.readFileSync(configYamlPath, "utf8"), configYamlContent);
+    assert.equal(fs.readFileSync(profilesJsonPath, "utf8"), profilesJsonContent);
+
+    // Reject settings and cliproxy profiles on session/new and session/load
+    const settingsNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "glm" } });
+    assert.equal(settingsNew.error?.code, -32602);
+    assert.match(settingsNew.error?.message || "", /settings/i);
+    assert.match(settingsNew.error?.message || "", /account/i);
+
+    const cliproxyVariantNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "myproxy" } });
+    assert.equal(cliproxyVariantNew.error?.code, -32602);
+    assert.match(cliproxyVariantNew.error?.message || "", /cliproxy/i);
+
+    const cliproxyBuiltinNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "gemini" } });
+    assert.equal(cliproxyBuiltinNew.error?.code, -32602);
+    assert.match(cliproxyBuiltinNew.error?.message || "", /cliproxy/i);
+
+    const settingsLoad = await ccsClient.rpc("session/load", { sessionId: "ccs_glm__sess1", cwd: ccsHome });
+    assert.equal(settingsLoad.error?.code, -32602);
+    const cliproxyLoad = await ccsClient.rpc("session/load", { sessionId: "ccs_myproxy__sess1", cwd: ccsHome });
+    assert.equal(cliproxyLoad.error?.code, -32602);
+
+    // Dual-profile isolation: work vs personal
+    const workNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    const personalNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "personal" } });
+    assert.ok(workNew.result?.sessionId?.startsWith("ccs_work__"));
+    assert.ok(personalNew.result?.sessionId?.startsWith("ccs_personal__"));
+
+    const workPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: workNew.result.sessionId,
+      prompt: [{ text: "hello work" }],
+    });
+    assert.equal(workPrompt.result?.stopReason, "end_turn");
+
+    const personalPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: personalNew.result.sessionId,
+      prompt: [{ text: "hello personal" }],
+    });
+    assert.equal(personalPrompt.result?.stopReason, "end_turn");
+
+    const workUpdates = ccsClient.notifications.filter(
+      (n) => n.method === "session/update" && n.params?.sessionId === workNew.result.sessionId,
+    );
+    const personalUpdates = ccsClient.notifications.filter(
+      (n) => n.method === "session/update" && n.params?.sessionId === personalNew.result.sessionId,
+    );
+    assert.ok(workUpdates.some((u) => u.params?.update?.content?.text?.includes("profile=work;resume=new;prompt=hello work")));
+    assert.ok(
+      personalUpdates.some((u) => u.params?.update?.content?.text?.includes("profile=personal;resume=new;prompt=hello personal")),
+    );
+
+    // Resume on owning profile works, cross-profile mismatch is rejected
+    const resumeId = "ccs_work__existing_sess_42";
+    const mismatchLoad = await ccsClient.rpc("session/load", {
+      sessionId: resumeId,
+      cwd: ccsHome,
+      _meta: { profile: "personal" },
+    });
+    assert.equal(mismatchLoad.error?.code, -32602);
+    assert.match(mismatchLoad.error?.message || "", /mismatch/i);
+
+    const mismatchPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: resumeId,
+      prompt: [{ text: "leak check" }],
+      _meta: { profile: "personal" },
+    });
+    assert.equal(mismatchPrompt.error?.code, -32602);
+    assert.match(mismatchPrompt.error?.message || "", /mismatch/i);
+
+    // Malformed / unsafe session IDs rejected
+    for (const badId of [
+      "ccs_../evil__abc",
+      "ccs_work__../evil",
+      "work__abc",
+      "ccs_-flag__abc",
+      "ccs_work__",
+      "ccs___abc",
+    ]) {
+      const badLoad = await ccsClient.rpc("session/load", { sessionId: badId, cwd: ccsHome });
+      assert.equal(badLoad.error?.code, -32602, `Expected -32602 for bad sessionId ${badId}`);
+    }
+
+    const validLoad = await ccsClient.rpc("session/load", { sessionId: resumeId, cwd: ccsHome });
+    assert.equal(validLoad.result?.sessionId, resumeId);
+    assert.equal(validLoad.result?.profile, "work");
+
+    const resumedPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: resumeId,
+      prompt: [{ text: "continue work" }],
+    });
+    assert.equal(resumedPrompt.result?.stopReason, "end_turn");
+
+    const spawnLogs = fs.readFileSync(ccsInvocationLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(spawnLogs.length, 3);
+    assert.deepEqual(spawnLogs[0], {
+      args: ["work", "-p", "hello work", "--output-format", "stream-json", "--verbose"],
+      noPreDispatch: "1",
+    });
+    assert.deepEqual(spawnLogs[1], {
+      args: ["personal", "-p", "hello personal", "--output-format", "stream-json", "--verbose"],
+      noPreDispatch: "1",
+    });
+    assert.deepEqual(spawnLogs[2], {
+      args: ["work", "--resume", "existing_sess_42", "-p", "continue work", "--output-format", "stream-json", "--verbose"],
+      noPreDispatch: "1",
+    });
+
+    // session/cancel terminates in-flight child cleanly
+    const cancelNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "staging" } });
+    const cancelSid = cancelNew.result.sessionId;
+    const cancelPromptPromise = ccsClient.rpc("session/prompt", {
+      sessionId: cancelSid,
+      prompt: [{ text: "SLEEP_FOR_CANCEL" }],
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const cancelAck = await ccsClient.rpc("session/cancel", { sessionId: cancelSid });
+    assert.equal(cancelAck.result?.stopReason, "cancelled");
+    const cancelledPrompt = await cancelPromptPromise;
+    assert.equal(cancelledPrompt.result?.stopReason, "cancelled");
+
+    // Verify ~/.ccs/ still untouched after all operations
+    assert.deepEqual(fs.readdirSync(ccsCfgDir).sort(), ["config.yaml", "profiles.json"]);
+  } finally {
+    ccsClient.close();
+  }
+  console.log("PASS: ccs ACP plugin isolated fake-CLI tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }

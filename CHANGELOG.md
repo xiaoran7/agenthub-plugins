@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`ccs` (`plugins/ccs`)**：新增零依赖 CCS (`kaitranntt/ccs` v8.11.1) `account` profile ACP stdio 适配插件（`id: "ccs"`，`session_prefix: "ccs_"`），支持只读非密钥账号配置发现、`CCS_NO_PRE_DISPATCH=1` 子进程隔离、`ccs_<profile>__<nativeId>` 复合会话绑定防跨账号恢复串扰、`settings`/`cliproxy` 配置显式拒绝引导、`session/cancel` 取消以及 Windows `.cmd` shim 解析，并在 `scripts/validate-plugins.mjs` 中补齐隔离伪 CLI 回归测试。
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。

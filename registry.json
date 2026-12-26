@@ -4,6 +4,69 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "ccs",
+      "name": "CCS",
+      "display_name": "CCS (Claude Code Switch)",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "CCS (kaitranntt/ccs) account-profile ACP stdio adapter with non-secret profile discovery, CCS_NO_PRE_DISPATCH=1 isolation, and profile-bound session resume",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/ccs",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "ccs_",
+      "icon": "icon.svg",
+      "aliases": [
+        "claude_code_switch",
+        "ccs_account"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": false,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "ccs"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "CHANGELOG.md",
+          "url": "plugins/ccs/CHANGELOG.md",
+          "sha256": "794a7e73023529bb9491601aacf15b05400daa374b6a24a34564deeb1cf6f79a",
+          "size": 824
+        },
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/ccs/adapter.mjs",
+          "sha256": "2fd5e876d6221fb5f1469262896ceacff50e7b5ca1d3529c5c1c8056cbcb0ce6",
+          "size": 30455
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/ccs/icon.svg",
+          "sha256": "24e1364acbc39dfd4ac32a6fad193eceb367cad58897dbb162d441f64cabe668",
+          "size": 463
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/ccs/plugin.json",
+          "sha256": "eac8914922f14bf1753828af50b0afc2c7238f7f0d5a5a0191e38f0fb3cbb454",
+          "size": 913
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
