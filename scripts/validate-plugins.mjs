@@ -361,7 +361,316 @@ try {
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
 
-  // 4. Version bump and Windows npm .cmd shim resolution checks
+  // 4. ccusage read-only utility plugin fake-CLI tests
+  const ccEntry = registry.plugins.find((p) => p.id === "ccusage");
+  assert.ok(ccEntry, "registry.json must contain ccusage plugin");
+  assert.equal(ccEntry.category, "tool");
+  assert.equal(ccEntry.session_prefix, "ccusage_");
+  assert.deepEqual(ccEntry.capabilities, {
+    discover: true,
+    launch: false,
+    resume: false,
+    models: false,
+    history: true,
+    approvals: false,
+  });
+
+  const ccFakeDir = path.join(tmpHome, "fake-ccusage");
+  fs.mkdirSync(ccFakeDir, { recursive: true });
+  const ccLogPath = path.join(ccFakeDir, "invocations.jsonl");
+  const ccPidPath = path.join(ccFakeDir, "slow.pid");
+  const ccScriptPath = path.join(ccFakeDir, "fake-ccusage.mjs");
+  fs.writeFileSync(
+    ccScriptPath,
+    `import fs from "node:fs";
+const args = process.argv.slice(2);
+const mode = process.env.FAKE_CCUSAGE_MODE || "ok";
+const logPath = process.env.FAKE_CCUSAGE_LOG;
+if (logPath) {
+  fs.appendFileSync(logPath, JSON.stringify({
+    args,
+    env: {
+      DO_NOT_TRACK: process.env.DO_NOT_TRACK,
+      CCUSAGE_TELEMETRY_DISABLED: process.env.CCUSAGE_TELEMETRY_DISABLED,
+      LOG_LEVEL: process.env.LOG_LEVEL,
+      NO_COLOR: process.env.NO_COLOR,
+    },
+  }) + "\\n");
+}
+if (args.includes("--version")) {
+  process.stdout.write("20.1.4\\n");
+  process.exit(0);
+}
+if (mode === "empty") {
+  process.stdout.end(JSON.stringify({ daily: [], totals: { totalTokens: 0, totalCost: 0 } }));
+} else if (mode === "large") {
+  const big = "x".repeat(320 * 1024);
+  process.stdout.end(JSON.stringify({ daily: [{ date: "2026-12-26", note: big }] }));
+} else if (mode === "malformed") {
+  process.stdout.end("{ not valid json [[[");
+} else if (mode === "drift") {
+  process.stdout.end(JSON.stringify({ unexpectedSchema: { foo: "bar" } }));
+} else if (mode === "slow") {
+  if (process.env.FAKE_CCUSAGE_PID) {
+    fs.writeFileSync(process.env.FAKE_CCUSAGE_PID, String(process.pid));
+  }
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify({ daily: [] }));
+    process.exit(0);
+  }, 15000);
+} else {
+  const sub = args[0];
+  if (sub === "daily") {
+    process.stdout.write(JSON.stringify({
+      daily: [
+        { date: "2026-12-26", inputTokens: 1200, outputTokens: 300, cacheReadTokens: 100, cacheCreationTokens: 50, totalTokens: 1650, totalCost: 0.0425, modelsUsed: ["claude-sonnet-4"] },
+      ],
+      totals: { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 100, cacheCreationTokens: 50, totalTokens: 1650, totalCost: 0.0425 },
+    }));
+  } else if (sub === "weekly") {
+    process.stdout.write(JSON.stringify({
+      weekly: [
+        { week: "2026-W52", inputTokens: 5000, outputTokens: 1500, cacheReadTokens: 400, cacheCreationTokens: 100, totalTokens: 7000, totalCost: 0.185, modelsUsed: ["gpt-5"] },
+      ],
+      totals: { inputTokens: 5000, outputTokens: 1500, cacheReadTokens: 400, cacheCreationTokens: 100, totalTokens: 7000, totalCost: 0.185 },
+    }));
+  } else if (sub === "monthly") {
+    process.stdout.write(JSON.stringify({
+      monthly: [
+        { month: "2026-12", inputTokens: 20000, outputTokens: 8000, cacheReadTokens: 2000, cacheCreationTokens: 500, totalTokens: 30500, totalCost: 1.25, modelsUsed: ["gemini-2.5-pro"] },
+      ],
+      totals: { inputTokens: 20000, outputTokens: 8000, cacheReadTokens: 2000, cacheCreationTokens: 500, totalTokens: 30500, totalCost: 1.25 },
+    }));
+  } else if (sub === "session") {
+    process.stdout.write(JSON.stringify({
+      sessions: [
+        {
+          sessionId: "raw_secret_session_987654321",
+          projectPath: "/Users/alice/secret-project",
+          lastActivity: "2026-12-26T10:00:00Z",
+          inputTokens: 900,
+          outputTokens: 200,
+          cacheReadTokens: 50,
+          cacheCreationTokens: 0,
+          totalTokens: 1150,
+          totalCost: 0.021,
+          modelsUsed: ["claude-sonnet-4", "550e8400-e29b-41d4-a716-446655440000"],
+        },
+      ],
+      totals: { inputTokens: 900, outputTokens: 200, cacheReadTokens: 50, cacheCreationTokens: 0, totalTokens: 1150, totalCost: 0.021 },
+    }));
+  } else {
+    process.stderr.write("unknown subcommand " + process.env.HOME + "/secret\\n");
+    process.exit(1);
+  }
+}
+`,
+  );
+
+  const ccFakeBin =
+    process.platform === "win32"
+      ? path.join(ccFakeDir, "ccusage.cmd")
+      : path.join(ccFakeDir, "ccusage");
+  if (process.platform === "win32") {
+    fs.writeFileSync(ccFakeBin, `@echo off\r\n"${process.execPath}" "${ccScriptPath}" %*\r\n`);
+  } else {
+    fs.writeFileSync(ccFakeBin, `#!/bin/sh\nexec "${process.execPath}" "${ccScriptPath}" "$@"\n`);
+    fs.chmodSync(ccFakeBin, 0o755);
+  }
+
+  // 4a. Discover must NOT spawn ccusage
+  const [ccInit, ccDisc] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_LOG: ccLogPath },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(ccInit.protocolVersion, "1.0");
+  assert.equal(ccInit.capabilities.launch, false);
+  assert.equal(ccInit.capabilities.resume, false);
+  assert.equal(ccInit.capabilities.discover, true);
+  assert.equal(ccInit.capabilities.history, true);
+  assert.deepEqual(
+    ccDisc.sessions.map((s) => s.id),
+    ["ccusage_daily_7d", "ccusage_weekly_4w", "ccusage_monthly_3m", "ccusage_sessions_10"],
+  );
+  for (const view of ccDisc.sessions) {
+    assert.equal(view.resumable, false, `Expected resumable=false for ${view.id}`);
+  }
+  assert.equal(fs.existsSync(ccLogPath), false, "agenthub/discover must not spawn ccusage");
+
+  // 4b. Probe + daily/weekly/monthly/session JSON success + env/flag + redaction + invalid sessionId
+  const [ccProbe, ccDaily, ccWeekly, ccMonthly, ccSessions, ccInvalidHist] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_LOG: ccLogPath },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/history", { sessionId: "ccusage_daily_7d" }],
+      ["agenthub/history", { sessionId: "ccusage_weekly_4w" }],
+      ["agenthub/history", { sessionId: "ccusage_monthly_3m" }],
+      ["agenthub/history", { sessionId: "ccusage_sessions_10" }],
+      ["agenthub/history", { sessionId: "ccusage_../etc/passwd" }],
+    ],
+  );
+  assert.equal(ccProbe.available, true);
+  assert.equal(ccProbe.version, "20.1.4");
+  assert.match(ccDaily.items[0].text, /2026-12-26/);
+  assert.match(ccDaily.items[0].text, /1,650/);
+  assert.match(ccWeekly.items[0].text, /2026-W52/);
+  assert.match(ccMonthly.items[0].text, /2026-12/);
+  assert.match(ccSessions.items[0].text, /Session #1/);
+  assert.ok(!ccSessions.items[0].text.includes("raw_secret_session_987654321"));
+  assert.ok(!ccSessions.items[0].text.includes("/Users/alice/secret-project"));
+  assert.ok(!ccSessions.items[0].text.includes("550e8400-e29b-41d4-a716-446655440000"));
+  assert.ok(!ccSessions.items[0].text.includes(tmpHome));
+  assert.deepEqual(ccInvalidHist.items, []);
+
+  const invocations = fs
+    .readFileSync(ccLogPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(invocations.length, 5); // probe + 4 valid views (invalid sessionId must not invoke CLI)
+  for (const inv of invocations) {
+    assert.equal(inv.env.DO_NOT_TRACK, "1");
+    assert.equal(inv.env.CCUSAGE_TELEMETRY_DISABLED, "1");
+    assert.equal(inv.env.LOG_LEVEL, "0");
+    assert.equal(inv.env.NO_COLOR, "1");
+  }
+  assert.deepEqual(invocations[1].args, ["daily", "--last", "7", "--json", "--offline"]);
+  assert.deepEqual(invocations[2].args, ["weekly", "--last", "4", "--json", "--offline"]);
+  assert.deepEqual(invocations[3].args, ["monthly", "--last", "3", "--json", "--offline"]);
+  assert.deepEqual(invocations[4].args, ["session", "--last", "10", "--json", "--offline"]);
+
+  // 4c. Empty data, large output truncation, malformed JSON, schema drift
+  const [ccEmpty] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "empty" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  assert.match(ccEmpty.items[0].text, /No local usage records/i);
+
+  const [ccLarge] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "large" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  assert.match(ccLarge.items[0].text, /256 KiB|truncated/i);
+
+  const [ccMalformed] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "malformed" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  assert.match(ccMalformed.items[0].text, /malformed JSON/i);
+
+  const [ccDrift] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "drift" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  assert.match(ccDrift.items[0].text, /schema drift|Unexpected/i);
+
+  // 4d. Missing binary & read-only method rejection
+  const ccMissingResps = await callAdapterRaw(
+    path.join(rootDir, "plugins/ccusage"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CCUSAGE_BINARY: path.join(tmpHome, "does-not-exist-ccusage"),
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/history", { sessionId: "ccusage_daily_7d" }],
+      ["session/new", { cwd: tmpHome }],
+      ["session/load", { sessionId: "ccusage_daily_7d", cwd: tmpHome }],
+      ["session/prompt", { sessionId: "ccusage_daily_7d", prompt: [{ text: "hi" }] }],
+    ],
+  );
+  assert.equal(ccMissingResps[0].result?.available, false);
+  assert.equal(ccMissingResps[0].result?.binary_path, null);
+  assert.match(ccMissingResps[1].result?.items?.[0]?.text || "", /not installed|could not be found/i);
+  for (const idx of [2, 3, 4]) {
+    assert.ok(ccMissingResps[idx].error, `Expected JSON-RPC error for read-only request index ${idx}`);
+    assert.match(ccMissingResps[idx].error.message, /read-only/i);
+  }
+
+  // 4e. session/cancel on slow fake CLI
+  {
+    const ccPluginDir = path.join(rootDir, "plugins/ccusage");
+    const ccChild = spawn(process.execPath, ["adapter.mjs"], {
+      cwd: ccPluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CCUSAGE_BINARY: ccFakeBin,
+        FAKE_CCUSAGE_MODE: "slow",
+        FAKE_CCUSAGE_PID: ccPidPath,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: ccChild.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+      }
+    });
+    try {
+      const startMs = Date.now();
+      const histPromise = new Promise((resolve) => {
+        pending.set(1, { resolve });
+        ccChild.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "agenthub/history",
+            params: { sessionId: "ccusage_daily_7d" },
+          }) + "\n",
+        );
+      });
+      // Wait until the slow fake CLI has started (PID file written), then send session/cancel notification
+      const waitDeadline = Date.now() + 2000;
+      while (!fs.existsSync(ccPidPath) && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(fs.existsSync(ccPidPath), "Expected slow fake CLI to write PID file before cancel");
+      const slowPid = Number(fs.readFileSync(ccPidPath, "utf8").trim());
+      assert.ok(Number.isInteger(slowPid) && slowPid > 0, "Expected valid slow fake CLI PID");
+      ccChild.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: "ccusage_daily_7d" },
+        }) + "\n",
+      );
+      const cancelResp = await histPromise;
+      const elapsedMs = Date.now() - startMs;
+      assert.ok(elapsedMs < 3500, `Expected session/cancel to resolve promptly, took ${elapsedMs}ms`);
+      assert.match(cancelResp.result?.items?.[0]?.text || "", /cancelled/i);
+      let stillAlive = false;
+      try {
+        process.kill(slowPid, 0);
+        stillAlive = true;
+      } catch {
+        stillAlive = false;
+      }
+      assert.equal(stillAlive, false, `Expected cancelled slow fake CLI process ${slowPid} to exit`);
+    } finally {
+      ccChild.kill();
+    }
+  }
+  console.log("PASS: ccusage read-only utility plugin fixture test");
+
+  // 5. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
   assert.equal(gemEntry?.version, "1.0.1");
@@ -383,7 +692,10 @@ try {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+  const { resolveSpawnSpec: resolveCcusageSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/ccusage/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveCcusageSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);

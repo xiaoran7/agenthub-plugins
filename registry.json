@@ -4,6 +4,63 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "ccusage",
+      "name": "ccusage",
+      "display_name": "ccusage",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "本地 AI CLI 用量与费用只读报告工具插件（基于 ccusage --json --offline），支持按日、按周、按月与会话维度查看统计",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/ccusage",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "ccusage_",
+      "icon": "icon.svg",
+      "aliases": [
+        "cc-usage",
+        "usage"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "ccusage"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/ccusage/adapter.mjs",
+          "sha256": "90818771e9bb49dfd71a6b578b04a7abe426191e46c8b3374163992b618057a7",
+          "size": 21898
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/ccusage/icon.svg",
+          "sha256": "8d4d45e13ebedf6d2bbf39e224a05008ab0ce71c9950566383d9dc288fd05160",
+          "size": 430
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/ccusage/plugin.json",
+          "sha256": "5a4cf84050027e6756257e30b4ec9e642afc8500709cabd708b004bdb64e8792",
+          "size": 895
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",

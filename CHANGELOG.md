@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`ccusage` 只读用量工具插件 (`plugins/ccusage`)**：新增首个 `category: "tool"` 只读工具插件（适配上游 `ccusage@20.1.4`），`agenthub/discover` 静态返回 4 个有界只读视图（`ccusage_daily_7d`、`ccusage_weekly_4w`、`ccusage_monthly_3m`、`ccusage_sessions_10`，均为 `resumable: false`），`agenthub/history` 按需以 `--json --offline` 与禁遥测环境变量异步执行并支持 `session/cancel` 中断、256 KiB 输出截断、4.5s 超时保护与路径/会话 ID 脱敏，拒绝 `session/new`/`session/load`/`session/prompt`，并在 `scripts/validate-plugins.mjs` 补齐离线伪 CLI 与 Windows `.cmd` shim 回归测试。
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。

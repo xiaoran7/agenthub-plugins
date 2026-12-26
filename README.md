@@ -8,11 +8,21 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 
 ## Included Plugins
 
-| Plugin ID | Name | Session Prefix | Capabilities |
-| --- | --- | --- | --- |
-| `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
-| `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
-| `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
+| Plugin ID | Name | Category | Session Prefix | Capabilities |
+| --- | --- | --- | --- | --- |
+| `zcode` | [ZCode](plugins/zcode) | `agent` | `zcode_` | discover, launch, resume, models, history, approvals |
+| `grok_build` | [xAI Grok Build](plugins/grok-build) | `agent` | `grok_` | discover, launch, resume, models, history |
+| `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `agent` | `gemini_` | discover, launch, resume, models, history, approvals |
+| `ccusage` | [ccusage](plugins/ccusage) | `tool` | `ccusage_` | discover, history (read-only) |
+
+### `ccusage` Utility Plugin
+
+The `ccusage` plugin (`plugins/ccusage`) wraps upstream [`ccusage/ccusage`](https://github.com/ccusage/ccusage) (`ccusage@20.1.4`, MIT) as a read-only `category: "tool"` plugin:
+
+- **Capabilities**: `discover: true`, `history: true`, `launch: false`, `resume: false`, `models: false`, `approvals: false`. Interactive chat methods (`session/new`, `session/load`, `session/prompt`) are explicitly rejected.
+- **Static bounded views**: `agenthub/discover` returns four read-only report views (`ccusage_daily_7d`, `ccusage_weekly_4w`, `ccusage_monthly_3m`, `ccusage_sessions_10`) with `resumable: false` without spawning `ccusage`.
+- **Offline & privacy-safe execution**: `agenthub/history` runs `ccusage <subcommand> --last <N> --json --offline` on demand with `DO_NOT_TRACK=1`, `CCUSAGE_TELEMETRY_DISABLED=1`, `LOG_LEVEL=0`, and `NO_COLOR=1`, caps stdout at 256 KiB, enforces a 4.5s timeout, supports `session/cancel`, and redacts local home directories, file paths, and raw session IDs.
+- **Environment overrides**: Set `CCUSAGE_BINARY` to point directly to a `ccusage` executable or `.cmd` shim when it is not on `PATH` or standard user binary directories.
 
 ## Plugin Manifest v1 (`plugin.json`)
 

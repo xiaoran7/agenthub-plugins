@@ -1,0 +1,750 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { pathToFileURL } from "node:url";
+
+const PLUGIN_NAME = "agenthub-ccusage-tool";
+const PLUGIN_VERSION = "1.0.0";
+
+const PROBE_TIMEOUT_MS = 2500;
+const HISTORY_TIMEOUT_MS = 4500;
+const MAX_STDOUT_BYTES = 256 * 1024;
+const MAX_STDERR_BYTES = 16 * 1024;
+const MAX_ROWS = 20;
+
+const REPORT_VIEWS = Object.freeze([
+  Object.freeze({
+    id: "ccusage_daily_7d",
+    title: "Daily Usage (Last 7 Days)",
+    subcommand: "daily",
+    last: 7,
+    dataKeys: ["daily", "days"],
+    periodKeys: ["date", "day"],
+  }),
+  Object.freeze({
+    id: "ccusage_weekly_4w",
+    title: "Weekly Usage (Last 4 Weeks)",
+    subcommand: "weekly",
+    last: 4,
+    dataKeys: ["weekly", "weeks"],
+    periodKeys: ["week", "weekStart", "date"],
+  }),
+  Object.freeze({
+    id: "ccusage_monthly_3m",
+    title: "Monthly Usage (Last 3 Months)",
+    subcommand: "monthly",
+    last: 3,
+    dataKeys: ["monthly", "months"],
+    periodKeys: ["month", "date"],
+  }),
+  Object.freeze({
+    id: "ccusage_sessions_10",
+    title: "Recent Sessions (Last 10)",
+    subcommand: "session",
+    last: 10,
+    dataKeys: ["sessions", "session"],
+    periodKeys: ["lastActivity", "last_activity", "date"],
+    isSessionView: true,
+  }),
+]);
+
+const REPORT_VIEWS_BY_ID = new Map(REPORT_VIEWS.map((view) => [view.id, view]));
+
+const activeProcesses = new Map();
+
+function homeDir() {
+  return process.env.USERPROFILE || process.env.HOME || os.homedir();
+}
+
+function buildChildEnv() {
+  return {
+    ...process.env,
+    DO_NOT_TRACK: "1",
+    CCUSAGE_TELEMETRY_DISABLED: "1",
+    LOG_LEVEL: "0",
+    NO_COLOR: "1",
+  };
+}
+
+function parseNpmCmdTarget(cmdPath) {
+  try {
+    const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
+    const patterns = [
+      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+    ];
+    for (const re of patterns) {
+      const match = re.exec(content);
+      if (!match) continue;
+      const rel = match[1].replace(/^[\\/]+/, "").replace(/\\/g, path.sep);
+      const candidate = path.resolve(path.dirname(cmdPath), rel);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    }
+  } catch {
+    // fall through to cmd shell wrapper
+  }
+  return null;
+}
+
+export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    const jsTarget = parseNpmCmdTarget(bin);
+    if (jsTarget) {
+      return {
+        command: process.execPath,
+        args: [jsTarget, ...args],
+        options: { windowsHide: true },
+      };
+    }
+    const unsafe = /[\r\n&|<>^%!"']/;
+    for (const arg of args) {
+      if (unsafe.test(String(arg))) {
+        throw new Error("Unsafe shell metacharacter in Windows command argument");
+      }
+    }
+    return {
+      command: bin,
+      args,
+      options: { shell: true, windowsHide: true },
+    };
+  }
+  return {
+    command: bin,
+    args,
+    options: {},
+  };
+}
+
+function isRegularFile(filePath) {
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function discoverCcusageBinary() {
+  const override = (process.env.CCUSAGE_BINARY || "").trim();
+  if (override) {
+    return isRegularFile(override) ? override : null;
+  }
+  const home = homeDir();
+  const candidates = [
+    path.join(home, ".local", "bin", "ccusage"),
+    path.join(home, ".local", "bin", "ccusage.exe"),
+    path.join(home, ".npm-global", "bin", "ccusage"),
+    path.join(home, ".volta", "bin", "ccusage"),
+    path.join(home, ".bun", "bin", "ccusage"),
+    path.join(home, "AppData", "Roaming", "npm", "ccusage.cmd"),
+  ];
+  for (const candidate of candidates) {
+    if (isRegularFile(candidate)) return candidate;
+  }
+  const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of pathEnv) {
+    for (const ext of exts) {
+      const full = path.join(dir, `ccusage${ext}`);
+      if (isRegularFile(full)) return full;
+    }
+  }
+  return null;
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function sanitizeText(input) {
+  let text = String(input ?? "");
+  const homeCandidates = new Set(
+    [process.env.HOME, process.env.USERPROFILE, os.homedir()]
+      .filter((v) => typeof v === "string" && v.trim().length > 1)
+      .map((v) => v.trim().replace(/[\\/]+$/, "")),
+  );
+  const sortedHomes = Array.from(homeCandidates).sort((a, b) => b.length - a.length);
+  for (const dir of sortedHomes) {
+    text = text.replace(new RegExp(escapeRegExp(dir), "g"), "<redacted-home>");
+    const slashVariant = dir.replace(/\\/g, "/");
+    if (slashVariant !== dir) {
+      text = text.replace(new RegExp(escapeRegExp(slashVariant), "g"), "<redacted-home>");
+    }
+    const backslashVariant = dir.replace(/\//g, "\\");
+    if (backslashVariant !== dir) {
+      text = text.replace(new RegExp(escapeRegExp(backslashVariant), "g"), "<redacted-home>");
+    }
+  }
+  // Redact absolute Unix paths and Windows drive paths
+  text = text.replace(
+    /(?:\/(?:Users|home|private|var|tmp|opt|etc|root|Volumes|mnt|srv))(?:\/[^\s"'`<>|,;)\]]+)+/g,
+    "<redacted-path>",
+  );
+  text = text.replace(/[A-Za-z]:\\(?:[^\s"'`<>|,;)\]]+\\?)+/g, "<redacted-path>");
+  // Redact common raw session identifiers (UUIDs and prefixed session tokens)
+  text = text.replace(
+    /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g,
+    "<redacted-id>",
+  );
+  text = text.replace(/\b(?:sess|session)_[A-Za-z0-9_-]{6,}\b/g, "<redacted-id>");
+  return text;
+}
+
+function killProcessCleanly(child) {
+  if (!child || child.killed || child.exitCode !== null) return;
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    return;
+  }
+  const forceTimer = setTimeout(() => {
+    if (child.exitCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  }, 500);
+  forceTimer.unref();
+  child.once("close", () => clearTimeout(forceTimer));
+}
+
+function cancelActiveProcess(sessionId) {
+  const key = String(sessionId || "");
+  const record = activeProcesses.get(key);
+  if (!record) return false;
+  record.cancelled = true;
+  killProcessCleanly(record.child);
+  return true;
+}
+
+function cancelAllActiveProcesses() {
+  for (const record of activeProcesses.values()) {
+    record.cancelled = true;
+    killProcessCleanly(record.child);
+  }
+  activeProcesses.clear();
+}
+
+function runCcusageCommand(bin, args, { sessionId = null, timeoutMs = HISTORY_TIMEOUT_MS, maxStdoutBytes = MAX_STDOUT_BYTES } = {}) {
+  return new Promise((resolve) => {
+    let spec;
+    try {
+      spec = resolveSpawnSpec(bin, args);
+    } catch (err) {
+      resolve({
+        code: null,
+        signal: null,
+        stdout: "",
+        stderr: err instanceof Error ? err.message : String(err),
+        truncated: false,
+        timedOut: false,
+        cancelled: false,
+        spawnError: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    if (sessionId) {
+      cancelActiveProcess(sessionId);
+    }
+
+    const child = spawn(spec.command, spec.args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: buildChildEnv(),
+      ...spec.options,
+    });
+
+    const record = {
+      child,
+      cancelled: false,
+      timedOut: false,
+      truncated: false,
+    };
+
+    if (sessionId) {
+      activeProcesses.set(sessionId, record);
+    }
+
+    const stdoutChunks = [];
+    let stdoutBytes = 0;
+    const stderrChunks = [];
+    let stderrBytes = 0;
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      record.timedOut = true;
+      killProcessCleanly(child);
+    }, timeoutMs);
+    timer.unref();
+
+    const finish = (code, signal, spawnError = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (sessionId && activeProcesses.get(sessionId) === record) {
+        activeProcesses.delete(sessionId);
+      }
+      resolve({
+        code,
+        signal,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        truncated: record.truncated,
+        timedOut: record.timedOut,
+        cancelled: record.cancelled,
+        spawnError,
+      });
+    };
+
+    child.stdout.on("data", (chunk) => {
+      if (record.truncated) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stdoutBytes + buf.length > maxStdoutBytes) {
+        const remaining = maxStdoutBytes - stdoutBytes;
+        if (remaining > 0) {
+          stdoutChunks.push(buf.subarray(0, remaining));
+          stdoutBytes += remaining;
+        }
+        record.truncated = true;
+        killProcessCleanly(child);
+        return;
+      }
+      stdoutChunks.push(buf);
+      stdoutBytes += buf.length;
+    });
+
+    child.stderr.on("data", (chunk) => {
+      if (stderrBytes >= MAX_STDERR_BYTES) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = MAX_STDERR_BYTES - stderrBytes;
+      if (buf.length > remaining) {
+        stderrChunks.push(buf.subarray(0, remaining));
+        stderrBytes += remaining;
+      } else {
+        stderrChunks.push(buf);
+        stderrBytes += buf.length;
+      }
+    });
+
+    child.on("error", (err) => {
+      finish(null, null, err instanceof Error ? err.message : String(err));
+    });
+
+    child.on("close", (code, signal) => {
+      finish(code, signal, null);
+    });
+  });
+}
+
+function readNumber(obj, keys) {
+  if (!obj || typeof obj !== "object") return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+    if (typeof val === "string" && val.trim() !== "") {
+      const parsed = Number(val);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+function formatInt(n) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return "0";
+  return Math.round(n).toLocaleString("en-US");
+}
+
+function formatCost(n) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return "$0.00";
+  return `$${n.toFixed(n >= 10 ? 2 : 4)}`;
+}
+
+function extractModels(row) {
+  if (!row || typeof row !== "object") return [];
+  const raw = row.modelsUsed ?? row.models_used ?? row.models;
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (item && typeof item === "object") {
+          return String(item.modelName ?? item.model ?? item.id ?? "").trim();
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .slice(0, 4);
+  }
+  if (typeof row.model === "string" && row.model.trim()) {
+    return [row.model.trim()];
+  }
+  return [];
+}
+
+function extractRows(payload, view) {
+  if (Array.isArray(payload)) {
+    return { matched: true, rows: payload, totals: null };
+  }
+  if (!payload || typeof payload !== "object") {
+    return { matched: false, rows: [], totals: null };
+  }
+  const totals = payload.totals && typeof payload.totals === "object" ? payload.totals : null;
+  const candidateKeys = [...view.dataKeys, "data", "items", "entries", "rows"];
+  for (const key of candidateKeys) {
+    if (Array.isArray(payload[key])) {
+      return { matched: true, rows: payload[key], totals };
+    }
+  }
+  return { matched: false, rows: [], totals };
+}
+
+function formatReportMarkdown(view, payload) {
+  const { matched, rows, totals } = extractRows(payload, view);
+  if (!matched) {
+    const keys =
+      payload && typeof payload === "object" && !Array.isArray(payload)
+        ? Object.keys(payload).slice(0, 8).join(", ")
+        : typeof payload;
+    return sanitizeText(
+      `## ${view.title}\n\nUnexpected \`ccusage\` JSON schema (schema drift). Top-level keys: ${keys || "(none)"}.`,
+    );
+  }
+
+  if (rows.length === 0) {
+    return sanitizeText(
+      `## ${view.title}\n\nNo local usage records found for this report window.`,
+    );
+  }
+
+  const lines = [`## ${view.title}`, ""];
+  const boundedRows = rows.slice(0, MAX_ROWS);
+
+  if (view.isSessionView) {
+    lines.push("| Session | Last Activity | Input | Output | Cache | Total Tokens | Cost | Models |");
+    lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |");
+  } else {
+    lines.push("| Period | Input | Output | Cache | Total Tokens | Cost | Models |");
+    lines.push("| --- | ---: | ---: | ---: | ---: | ---: | --- |");
+  }
+
+  let sumInput = 0;
+  let sumOutput = 0;
+  let sumCache = 0;
+  let sumTotal = 0;
+  let sumCost = 0;
+
+  boundedRows.forEach((row, index) => {
+    const input = readNumber(row, ["inputTokens", "input_tokens", "input"]) ?? 0;
+    const output = readNumber(row, ["outputTokens", "output_tokens", "output"]) ?? 0;
+    const cacheRead = readNumber(row, ["cacheReadTokens", "cache_read_tokens"]) ?? 0;
+    const cacheCreate = readNumber(row, ["cacheCreationTokens", "cache_creation_tokens"]) ?? 0;
+    const cache = cacheRead + cacheCreate;
+    const total = readNumber(row, ["totalTokens", "total_tokens"]) ?? input + output + cache;
+    const cost = readNumber(row, ["totalCost", "total_cost", "costUSD", "cost"]) ?? 0;
+    const models = extractModels(row);
+    const modelCell = models.length > 0 ? models.join(", ") : "-";
+
+    sumInput += input;
+    sumOutput += output;
+    sumCache += cache;
+    sumTotal += total;
+    sumCost += cost;
+
+    if (view.isSessionView) {
+      let activity = "-";
+      for (const k of view.periodKeys) {
+        if (row && typeof row[k] === "string" && row[k].trim()) {
+          activity = row[k].trim().slice(0, 32);
+          break;
+        }
+      }
+      // Never emit raw sessionId or projectPath to avoid leaking local identifiers/paths.
+      lines.push(
+        `| Session #${index + 1} | ${activity} | ${formatInt(input)} | ${formatInt(output)} | ${formatInt(cache)} | ${formatInt(total)} | ${formatCost(cost)} | ${modelCell} |`,
+      );
+    } else {
+      let period = `Row #${index + 1}`;
+      for (const k of view.periodKeys) {
+        if (row && typeof row[k] === "string" && row[k].trim()) {
+          period = row[k].trim().slice(0, 32);
+          break;
+        }
+      }
+      lines.push(
+        `| ${period} | ${formatInt(input)} | ${formatInt(output)} | ${formatInt(cache)} | ${formatInt(total)} | ${formatCost(cost)} | ${modelCell} |`,
+      );
+    }
+  });
+
+  const totalInput = readNumber(totals, ["inputTokens", "input_tokens"]) ?? sumInput;
+  const totalOutput = readNumber(totals, ["outputTokens", "output_tokens"]) ?? sumOutput;
+  const totalCache =
+    (readNumber(totals, ["cacheReadTokens", "cache_read_tokens"]) ?? 0) +
+    (readNumber(totals, ["cacheCreationTokens", "cache_creation_tokens"]) ?? 0) ||
+    sumCache;
+  const grandTotal = readNumber(totals, ["totalTokens", "total_tokens"]) ?? sumTotal;
+  const grandCost = readNumber(totals, ["totalCost", "total_cost", "costUSD", "cost"]) ?? sumCost;
+
+  lines.push("");
+  lines.push(
+    `**Totals**: ${formatInt(grandTotal)} tokens (in: ${formatInt(totalInput)}, out: ${formatInt(totalOutput)}, cache: ${formatInt(totalCache)}) · **Cost**: ${formatCost(grandCost)}`,
+  );
+
+  if (rows.length > MAX_ROWS) {
+    lines.push("");
+    lines.push(`_Showing ${MAX_ROWS} of ${rows.length} rows (output bounded)._`);
+  }
+
+  return sanitizeText(lines.join("\n"));
+}
+
+function makeAgentMessage(idSuffix, text) {
+  return [
+    {
+      id: `ccusage_${idSuffix}`,
+      type: "agentMessage",
+      text: sanitizeText(text),
+    },
+  ];
+}
+
+function discoverViews() {
+  const cwd = homeDir();
+  return REPORT_VIEWS.map((view) => ({
+    id: view.id,
+    cwd,
+    title: view.title,
+    model: null,
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    total_tokens: 0,
+    cache_read_tokens: 0,
+    context_used_tokens: 0,
+    context_window_tokens: 0,
+    request_count: 0,
+    last_activity_at_ms: 0,
+    resumable: false,
+    status: { type: "idle" },
+  }));
+}
+
+async function handleProbe() {
+  const bin = discoverCcusageBinary();
+  if (!bin) {
+    return {
+      available: false,
+      binary_path: null,
+      version: null,
+      error: "ccusage CLI not found in CCUSAGE_BINARY, standard user paths, or PATH",
+    };
+  }
+  const out = await runCcusageCommand(bin, ["--version"], {
+    timeoutMs: PROBE_TIMEOUT_MS,
+    maxStdoutBytes: 16 * 1024,
+  });
+  if (out.spawnError) {
+    return {
+      available: false,
+      binary_path: null,
+      version: null,
+      error: sanitizeText(out.spawnError),
+    };
+  }
+  const firstLine = out.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  const version = out.code === 0 && firstLine ? firstLine.slice(0, 80) : null;
+  return {
+    available: true,
+    binary_path: bin,
+    version,
+    error: null,
+  };
+}
+
+async function loadHistory(sessionId) {
+  const view = REPORT_VIEWS_BY_ID.get(String(sessionId || ""));
+  if (!view) {
+    return [];
+  }
+
+  const bin = discoverCcusageBinary();
+  if (!bin) {
+    return makeAgentMessage(
+      `${view.id}_missing`,
+      `## ${view.title}\n\n\`ccusage\` CLI is not installed or could not be found. Install \`ccusage\` or set \`CCUSAGE_BINARY\` to inspect local usage reports.`,
+    );
+  }
+
+  const args = [view.subcommand, "--last", String(view.last), "--json", "--offline"];
+  const res = await runCcusageCommand(bin, args, {
+    sessionId: view.id,
+    timeoutMs: HISTORY_TIMEOUT_MS,
+    maxStdoutBytes: MAX_STDOUT_BYTES,
+  });
+
+  if (res.cancelled) {
+    return makeAgentMessage(
+      `${view.id}_cancelled`,
+      `## ${view.title}\n\nReport load was cancelled.`,
+    );
+  }
+
+  if (res.timedOut) {
+    return makeAgentMessage(
+      `${view.id}_timeout`,
+      `## ${view.title}\n\n\`ccusage\` timed out after ${HISTORY_TIMEOUT_MS} ms while generating this report.`,
+    );
+  }
+
+  if (res.truncated) {
+    return makeAgentMessage(
+      `${view.id}_truncated`,
+      `## ${view.title}\n\n\`ccusage\` output exceeded the ${Math.round(MAX_STDOUT_BYTES / 1024)} KiB safety limit and was truncated to keep AgentHub responsive.`,
+    );
+  }
+
+  if (res.spawnError) {
+    return makeAgentMessage(
+      `${view.id}_error`,
+      `## ${view.title}\n\nFailed to launch \`ccusage\`: ${res.spawnError}`,
+    );
+  }
+
+  if (res.code !== 0) {
+    const detail = res.stderr.trim().slice(0, 400);
+    return makeAgentMessage(
+      `${view.id}_exit`,
+      `## ${view.title}\n\n\`ccusage\` exited with status ${res.code ?? "unknown"}.${detail ? `\n\n\`\`\`\n${detail}\n\`\`\`` : ""}`,
+    );
+  }
+
+  const trimmed = res.stdout.trim();
+  if (!trimmed) {
+    return makeAgentMessage(
+      `${view.id}_empty`,
+      `## ${view.title}\n\nNo local usage records found for this report window.`,
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return makeAgentMessage(
+      `${view.id}_malformed`,
+      `## ${view.title}\n\n\`ccusage\` returned malformed JSON output that could not be parsed.`,
+    );
+  }
+
+  return makeAgentMessage(view.id, formatReportMarkdown(view, parsed));
+}
+
+function writeOut(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\n");
+}
+
+function sendResult(id, result) {
+  writeOut({ jsonrpc: "2.0", id, result });
+}
+
+function sendError(id, code, message) {
+  writeOut({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+async function handleRequest(msg) {
+  const { id, method, params = {} } = msg;
+  try {
+    switch (method) {
+      case "initialize": {
+        sendResult(id, {
+          protocolVersion: "1.0",
+          agentInfo: { name: PLUGIN_NAME, version: PLUGIN_VERSION },
+          agentCapabilities: { loadSession: false },
+          capabilities: {
+            discover: true,
+            launch: false,
+            resume: false,
+            models: false,
+            history: true,
+            approvals: false,
+          },
+        });
+        break;
+      }
+      case "agenthub/probe": {
+        sendResult(id, await handleProbe());
+        break;
+      }
+      case "agenthub/discover": {
+        sendResult(id, { sessions: discoverViews() });
+        break;
+      }
+      case "agenthub/models": {
+        sendResult(id, { models: [] });
+        break;
+      }
+      case "agenthub/history": {
+        const items = await loadHistory(String(params.sessionId || ""));
+        sendResult(id, { items });
+        break;
+      }
+      case "session/cancel": {
+        const cancelled = cancelActiveProcess(String(params.sessionId || ""));
+        sendResult(id, { cancelled });
+        break;
+      }
+      case "session/new":
+      case "session/load":
+      case "session/prompt": {
+        sendError(
+          id,
+          -32000,
+          `ccusage is a read-only utility plugin and does not support ${method}`,
+        );
+        break;
+      }
+      default: {
+        sendError(id, -32601, `Method not found: ${method}`);
+      }
+    }
+  } catch (err) {
+    sendError(id, -32000, sanitizeText(err instanceof Error ? err.message : String(err)));
+  }
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+
+if (isMain) {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (msg.method === "session/cancel" && msg.id === undefined) {
+      cancelActiveProcess(String(msg.params?.sessionId || ""));
+      return;
+    }
+    if (msg.id !== undefined && msg.method) {
+      void handleRequest(msg);
+    }
+  });
+
+  rl.on("close", () => {
+    cancelAllActiveProcesses();
+    process.exit(0);
+  });
+}
