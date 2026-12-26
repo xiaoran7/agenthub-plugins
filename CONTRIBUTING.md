@@ -56,7 +56,7 @@ The harness verifies:
 1. **Manifest & Runner security constraints** (schema, IDs, prefixes, paths, forbidden env keys, forbidden Node flags).
 2. **Scenario A (Happy path & capability alignment)**: `initialize`, `agenthub/probe` (`available: true`), claimed capability RPCs, `session/new`, `session/prompt`, and `>= 1` `session/update` notification.
 3. **Scenario B (Missing CLI)**: `agenthub/probe` returns `available: false` with an actionable `error`; `session/prompt` returns a structured JSON-RPC error without crashing the adapter.
-4. **Scenario C (Cancellation)**: slow `session/prompt` + `session/cancel` resolves with `{ "stopReason": "cancelled" }`.
+4. **Scenario C (Cancellation & same-session concurrency)**: slow `session/prompt` + concurrent same-session `session/prompt` + `session/cancel` resolves the cancelled prompt with `{ "stopReason": "cancelled" }`, rejects or serializes the concurrent request cleanly, emits no stale `session/update` after cancellation, and settles every request exactly once.
 5. **Scenario D (Windows `.cmd` shim safety)**: npm `.cmd` shim resolves to `process.execPath` without `shell: true`; plain `.cmd` fallback uses `{ shell: true, windowsHide: true }`; shell metacharacters (`&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, `'`, `\r`, `\n`) throw.
 
 ## Manifest v1 (`plugin.json`) Reference

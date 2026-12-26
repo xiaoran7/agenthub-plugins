@@ -162,6 +162,17 @@ function extractPromptText(prompt) {
 }
 
 function runPrompt(nativeId, promptText) {
+  let state = sessions.get(nativeId);
+  if (!state) {
+    state = { cwd: ".", activeRun: null };
+    sessions.set(nativeId, state);
+  }
+  if (state.activeRun) {
+    return Promise.reject(
+      new Error(`Session ${toPrefixedId(nativeId)} already has an active prompt in progress`),
+    );
+  }
+
   const binary = discoverCliBinary();
   if (!binary) {
     return Promise.reject(
@@ -169,23 +180,44 @@ function runPrompt(nativeId, promptText) {
     );
   }
 
-  let state = sessions.get(nativeId);
-  if (!state) {
-    state = { cwd: ".", child: null, cancelled: false };
-    sessions.set(nativeId, state);
-  }
-  state.cancelled = false;
-
   const spec = resolveSpawnSpec(binary, ["--prompt", promptText]);
+  const run = { child: null, cancelled: false };
+  state.activeRun = run;
 
   return new Promise((resolve, reject) => {
-    const child = spawn(spec.command, spec.args, {
-      cwd: fs.existsSync(state.cwd) ? state.cwd : process.cwd(),
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-      ...spec.options,
-    });
-    state.child = child;
+    let settled = false;
+    let rl = null;
+
+    const cleanup = () => {
+      if (rl) {
+        rl.close();
+        rl = null;
+      }
+      if (state.activeRun === run) {
+        state.activeRun = null;
+      }
+    };
+
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+
+    let child;
+    try {
+      child = spawn(spec.command, spec.args, {
+        cwd: fs.existsSync(state.cwd) ? state.cwd : process.cwd(),
+        env: process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        ...spec.options,
+      });
+    } catch (err) {
+      finish(reject, err);
+      return;
+    }
+    run.child = child;
 
     let stderrBuf = "";
     child.stderr.setEncoding("utf8");
@@ -193,8 +225,9 @@ function runPrompt(nativeId, promptText) {
       stderrBuf += chunk;
     });
 
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
+      if (run.cancelled || settled) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let text = trimmed;
@@ -212,27 +245,18 @@ function runPrompt(nativeId, promptText) {
       });
     });
 
-    const cleanup = () => {
-      rl.close();
-      if (state.child === child) {
-        state.child = null;
-      }
-    };
-
     child.on("error", (err) => {
-      cleanup();
-      reject(err);
+      finish(reject, err);
     });
 
     child.on("close", (code, signal) => {
-      cleanup();
-      if (state.cancelled) {
-        resolve({ stopReason: "cancelled" });
+      if (run.cancelled) {
+        finish(resolve, { stopReason: "cancelled" });
       } else if (code === 0) {
-        resolve({ stopReason: "end_turn" });
+        finish(resolve, { stopReason: "end_turn" });
       } else {
         const reason = stderrBuf.trim() || (signal ? `terminated by ${signal}` : `exited with code ${code}`);
-        reject(new Error(`minimal-cli failed: ${reason}`));
+        finish(reject, new Error(`minimal-cli failed: ${reason}`));
       }
     });
   });
@@ -242,11 +266,12 @@ function cancelSession(sessionId) {
   const nativeId = toNativeId(typeof sessionId === "string" ? sessionId : "");
   if (!isValidNativeSessionId(nativeId)) return false;
   const state = sessions.get(nativeId);
-  if (!state) return false;
-  state.cancelled = true;
-  if (state.child && !state.child.killed) {
+  const run = state?.activeRun;
+  if (!run) return false;
+  run.cancelled = true;
+  if (run.child && !run.child.killed) {
     try {
-      state.child.kill("SIGTERM");
+      run.child.kill("SIGTERM");
     } catch {
       // ignore
     }
@@ -294,7 +319,7 @@ async function handleRequest(msg) {
       case "session/new": {
         const nativeId = crypto.randomUUID();
         const cwd = typeof params?.cwd === "string" && params.cwd.trim() ? params.cwd : ".";
-        sessions.set(nativeId, { cwd, child: null, cancelled: false });
+        sessions.set(nativeId, { cwd, activeRun: null });
         sendResult(id, { sessionId: toPrefixedId(nativeId) });
         break;
       }

@@ -351,6 +351,8 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
   });
 
   const pending = new Map();
+  const responseCounts = new Map();
+  const duplicateResponses = [];
   const notifications = [];
   const notificationWaiters = [];
   const nonJsonLines = [];
@@ -399,11 +401,19 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
       nonJsonLines.push(trimmed);
       return;
     }
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      const entry = pending.get(msg.id);
-      pending.delete(msg.id);
-      clearTimeout(entry.timer);
-      entry.resolve(msg);
+    if (msg.id !== undefined && msg.method === undefined) {
+      const count = (responseCounts.get(msg.id) || 0) + 1;
+      responseCounts.set(msg.id, count);
+      if (count > 1) {
+        duplicateResponses.push(msg);
+        return;
+      }
+      if (pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
+      }
       return;
     }
     if (typeof msg.method === "string" && msg.id === undefined) {
@@ -513,6 +523,8 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
     notify,
     waitForNotification,
     notifications,
+    responseCounts,
+    duplicateResponses,
     close,
   };
 }
@@ -660,6 +672,11 @@ async function runScenarioA(ctx, fakeCliPath, cliEnvName, tmpDir) {
       typeof updates[0].params?.update?.sessionUpdate === "string",
       "Scenario A: session/update notification must include params.update.sessionUpdate",
     );
+    assert.equal(
+      session.duplicateResponses.length,
+      0,
+      `Scenario A: duplicate JSON-RPC responses detected: ${JSON.stringify(session.duplicateResponses)}`,
+    );
   } finally {
     session.close();
   }
@@ -707,6 +724,11 @@ async function runScenarioB(ctx, cliEnvName, tmpDir) {
     // Verify adapter remained alive after returning the error
     const probeAfter = await session.request("agenthub/probe", {});
     assert.equal(probeAfter?.available, false, "Scenario B: adapter crashed after session/prompt error");
+    assert.equal(
+      session.duplicateResponses.length,
+      0,
+      `Scenario B: duplicate JSON-RPC responses detected: ${JSON.stringify(session.duplicateResponses)}`,
+    );
   } finally {
     session.close();
   }
@@ -724,40 +746,102 @@ async function runScenarioC(ctx, fakeCliPath, cliEnvName, tmpDir) {
     buildCliEnv(cliEnvName, fakeCliPath, {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
-      AGENTHUB_TEST_CLI_DELAY_MS: "10000",
-      MINIMAL_CLI_DELAY_MS: "10000",
+      AGENTHUB_TEST_CLI_DELAY_MS: "500",
+      MINIMAL_CLI_DELAY_MS: "500",
     }),
   );
   try {
     await session.request("initialize", { protocolVersion: "1.0" });
     const created = await session.request("session/new", { cwd: tmpWork, mcpServers: [] });
 
-    const promptPromise = session.requestRaw(
+    const prompt1Promise = session.requestRaw(
       "session/prompt",
       {
         sessionId: created.sessionId,
-        prompt: [{ type: "text", text: "Slow task to cancel" }],
+        prompt: [{ type: "text", text: "First slow task" }],
       },
       5000,
     );
 
     await session.waitForNotification(
       (n) => n.method === "session/update" && n.params?.sessionId === created.sessionId,
-      200,
+      500,
     );
 
+    const prompt2Promise = session.requestRaw(
+      "session/prompt",
+      {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "Second concurrent task" }],
+      },
+      5000,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
     session.notify("session/cancel", { sessionId: created.sessionId });
 
-    const promptResp = await promptPromise;
+    const [prompt1Resp, prompt2Resp] = await Promise.all([prompt1Promise, prompt2Promise]);
     assert.equal(
-      promptResp.error,
+      prompt1Resp.error,
       undefined,
-      `Scenario C: cancelled session/prompt returned unexpected error: ${JSON.stringify(promptResp.error)}`,
+      `Scenario C: cancelled session/prompt returned unexpected error: ${JSON.stringify(prompt1Resp.error)}`,
     );
     assert.equal(
-      promptResp.result?.stopReason,
+      prompt1Resp.result?.stopReason,
       "cancelled",
-      `Scenario C: expected stopReason "cancelled" (got ${JSON.stringify(promptResp.result)})`,
+      `Scenario C: expected stopReason "cancelled" (got ${JSON.stringify(prompt1Resp.result)})`,
+    );
+
+    const prompt2Rejected =
+      isPlainObject(prompt2Resp.error) && typeof prompt2Resp.error.code === "number";
+    const prompt2Serialized =
+      prompt2Resp.error === undefined &&
+      (prompt2Resp.result?.stopReason === "cancelled" ||
+        prompt2Resp.result?.stopReason === "end_turn");
+    assert.ok(
+      prompt2Rejected || prompt2Serialized,
+      `Scenario C: concurrent same-session prompt must be rejected with a JSON-RPC error or serialized cleanly (got ${JSON.stringify(prompt2Resp)})`,
+    );
+
+    const updatesAtSettle = session.notifications.filter(
+      (n) => n.method === "session/update" && n.params?.sessionId === created.sessionId,
+    ).length;
+
+    // Wait longer than the fake CLI delay to verify no stale output arrives from a leaked child
+    await new Promise((resolve) => setTimeout(resolve, 650));
+
+    const updatesAfterQuiet = session.notifications.filter(
+      (n) => n.method === "session/update" && n.params?.sessionId === created.sessionId,
+    );
+    assert.equal(
+      updatesAfterQuiet.length,
+      updatesAtSettle,
+      `Scenario C: received ${updatesAfterQuiet.length - updatesAtSettle} stale session/update notification(s) after cancellation settled`,
+    );
+
+    const staleFromFirst = updatesAfterQuiet.find((n) =>
+      String(n.params?.update?.content?.text || "").includes("Completed: First slow task"),
+    );
+    assert.equal(
+      staleFromFirst,
+      undefined,
+      `Scenario C: received stale completion output from cancelled prompt: ${JSON.stringify(staleFromFirst)}`,
+    );
+
+    assert.equal(
+      session.duplicateResponses.length,
+      0,
+      `Scenario C: duplicate JSON-RPC responses detected: ${JSON.stringify(session.duplicateResponses)}`,
+    );
+    assert.equal(
+      session.responseCounts.get(prompt1Resp.id),
+      1,
+      `Scenario C: first session/prompt request must settle exactly once (got ${session.responseCounts.get(prompt1Resp.id)})`,
+    );
+    assert.equal(
+      session.responseCounts.get(prompt2Resp.id),
+      1,
+      `Scenario C: second session/prompt request must settle exactly once (got ${session.responseCounts.get(prompt2Resp.id)})`,
     );
   } finally {
     session.close();
