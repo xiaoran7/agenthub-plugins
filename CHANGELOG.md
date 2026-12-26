@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`kiro_cli` (`plugins/kiro-cli`, upstream target `3.14.0`)**: Added zero-dependency Kiro CLI V3 ACP adapter (`kiro-cli acp --agent-engine=v3`) with V3 capability negotiation (`agentInfo.version` & `agentCapabilities._meta.kiro.extensionMethods`), `--workspace-trust=trusted|untrusted` support with `-32602` / `workspace-trust:` diagnostics, bidirectional `session/request_permission` preserving exact `options[]`, post-denial and post-cancel recovery, server-backed `discover`/`models`/`history` metadata RPCs, Windows `.cmd` shim resolution, and isolated fake-CLI E2E tests in `scripts/validate-plugins.mjs`. (Verified via isolated fake-CLI tests and Windows shim unit tests; real `kiro-cli` binary, live AWS authentication, and native Windows host execution remain untested in CI.)
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。

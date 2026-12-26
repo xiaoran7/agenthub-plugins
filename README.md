@@ -13,6 +13,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
+| `kiro_cli` | [Kiro CLI](plugins/kiro-cli) | `kiro_` | discover, launch, resume, models, history, approvals |
 
 ## Plugin Manifest v1 (`plugin.json`)
 

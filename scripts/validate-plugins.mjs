@@ -13,11 +13,23 @@ const registryPath = path.join(rootDir, "registry.json");
 const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
 
 assert.equal(registry.schema_version, 1);
-assert.ok(Array.isArray(registry.plugins) && registry.plugins.length >= 3);
+assert.ok(Array.isArray(registry.plugins) && registry.plugins.length >= 4);
 
+const seenPrefixes = new Map();
 for (const plugin of registry.plugins) {
   assert.match(plugin.id, /^[a-z][a-z0-9_-]{1,63}$/);
   assert.ok(Array.isArray(plugin.files) && plugin.files.length >= 2);
+  const prefixes = [
+    plugin.session_prefix,
+    ...(Array.isArray(plugin.session_prefixes) ? plugin.session_prefixes : []),
+  ].filter(Boolean);
+  for (const prefix of new Set(prefixes)) {
+    assert.ok(
+      !seenPrefixes.has(prefix),
+      `Duplicate session_prefix "${prefix}" shared by ${seenPrefixes.get(prefix)} and ${plugin.id}`,
+    );
+    seenPrefixes.set(prefix, plugin.id);
+  }
   for (const file of plugin.files) {
     const abs = path.join(rootDir, file.url);
     assert.ok(fs.existsSync(abs), `Missing file ${abs}`);
@@ -361,7 +373,735 @@ try {
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
 
-  // 4. Version bump and Windows npm .cmd shim resolution checks
+  // 4. Kiro CLI V3 ACP isolated fake-CLI tests
+  const kiroEntry = registry.plugins.find((p) => p.id === "kiro_cli");
+  assert.ok(kiroEntry, "kiro_cli missing from registry.json");
+  assert.equal(kiroEntry.session_prefix, "kiro_");
+  assert.equal(kiroEntry.runtime?.protocol, "acp");
+  assert.equal(kiroEntry.runtime?.transport, "stdio");
+  assert.ok(kiroEntry.aliases?.includes("kiro") && kiroEntry.aliases?.includes("kiro-cli"));
+
+  const { FORBIDDEN_V2_FLAGS, resolveSpawnSpec: resolveKiroSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/kiro-cli/adapter.mjs")).href
+  );
+
+  // 4a. Missing binary probe & graceful metadata fallback
+  const [kMissInit, kMissProbe, kMissDisc, kMissModels, kMissHist] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PATH: "",
+      KIRO_BINARY: path.join(tmpHome, "nonexistent-kiro-cli"),
+    },
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["agenthub/models", {}],
+      ["agenthub/history", { sessionId: "kiro_missing_1" }],
+    ],
+  );
+  assert.equal(kMissInit.protocolVersion, 1);
+  assert.equal(kMissProbe.available, false);
+  assert.equal(kMissProbe.installed, false);
+  assert.equal(kMissProbe.binary_path, null);
+  assert.equal(kMissProbe.version, null);
+  assert.ok(kMissProbe.error);
+  assert.deepEqual(kMissDisc.sessions, []);
+  assert.deepEqual(kMissModels.models, []);
+  assert.deepEqual(kMissHist.items, []);
+  console.log("PASS: kiro_cli missing binary probe & graceful fallback test");
+
+  // Create isolated fake kiro-cli script for E2E V3 ACP tests
+  const fakeKiroScript = path.join(tmpHome, "fake-kiro-cli.mjs");
+  const fakeKiroLogPath = path.join(tmpHome, "fake-kiro-argv.json");
+  fs.writeFileSync(
+    fakeKiroScript,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const cliArgs = process.argv.slice(2);
+if (cliArgs.includes("--version")) {
+  process.stdout.write("kiro-cli 3.14.0\\n");
+  process.exit(0);
+}
+
+const logPath = process.env.FAKE_KIRO_LOG || "";
+if (logPath) {
+  fs.writeFileSync(logPath, JSON.stringify({ argv: cliArgs }), "utf8");
+}
+
+const mode = process.env.FAKE_KIRO_MODE || "v3";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextReqId = 1;
+const pendingClient = new Map();
+const activePrompts = new Map();
+const turnCounts = new Map();
+let setModelCalled = false;
+let setConfigCalls = [];
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+
+function makeConfigOptions(currentModel = "claude-sonnet-3.7") {
+  return [
+    {
+      id: "model",
+      category: "model",
+      name: "Model",
+      currentValue: currentModel,
+      options: [
+        { value: "claude-sonnet-3.7", name: "Claude Sonnet 3.7" },
+        { value: "claude-sonnet-4", name: "Claude Sonnet 4" },
+      ],
+    },
+  ];
+}
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return;
+  const msg = JSON.parse(trimmed);
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    const p = pendingClient.get(String(msg.id));
+    if (p) {
+      pendingClient.delete(String(msg.id));
+      p(msg);
+    }
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    const sid = String(msg.params?.sessionId || "");
+    const active = activePrompts.get(sid);
+    if (active) {
+      activePrompts.delete(sid);
+      clearTimeout(active.timer);
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_cancel_1",
+            title: "long_command",
+            status: "failed",
+            _meta: { kiro: { failureReason: "cancelled" } },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: active.reqId, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+
+  const { id, method, params = {} } = msg;
+  if (method === "initialize") {
+    if (mode === "v2") {
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: "kiro-cli", version: "2.1.0" },
+          agentCapabilities: { loadSession: false },
+        },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "kiro-cli", version: "3.14.0" },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { list: {} },
+          _meta: {
+            kiro: {
+              engine: "v3",
+              extensionMethods: ["kiro.dev/commands/execute", "kiro.dev/metadata"],
+            },
+          },
+        },
+      },
+    });
+    return;
+  }
+
+  if (mode === "signed_out") {
+    send({ jsonrpc: "2.0", id, error: { code: -32000, message: "Not authenticated: please sign in" } });
+    return;
+  }
+
+  if (mode === "untrusted_reject" && method === "session/new") {
+    process.stderr.write("workspace-trust: remote session and .kiro/settings/cli.json blocked in untrusted workspace\\n");
+    send({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32602, message: "Remote sessions are disabled in untrusted workspaces" },
+    });
+    return;
+  }
+
+  if (method === "session/list") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessions: [
+          {
+            sessionId: "sess_v3_alpha",
+            cwd: "/tmp/kiro-proj",
+            title: "Refactor auth",
+            model: "claude-sonnet-4",
+            updatedAt: "2026-12-22T10:00:00.000Z",
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (method === "session/new") {
+    const sid = "sess_v3_live_" + nextReqId++;
+    turnCounts.set(sid, 0);
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: sid,
+        configOptions: makeConfigOptions("claude-sonnet-3.7"),
+        _meta: {
+          kiro: {
+            receivedModelId: params._meta?.kiro?.modelId || null,
+            setModelCalled,
+          },
+        },
+      },
+    });
+    return;
+  }
+
+  if (method === "session/set_model") {
+    setModelCalled = true;
+    send({ jsonrpc: "2.0", id, error: { code: -32601, message: "session/set_model removed in V3" } });
+    return;
+  }
+
+  if (method === "session/set_config_option") {
+    setConfigCalls.push(params);
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        configOptions: makeConfigOptions(String(params.value || "claude-sonnet-4")),
+      },
+    });
+    return;
+  }
+
+  if (method === "session/load") {
+    const sid = String(params.sessionId || "");
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello kiro" } },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "checking workspace" } },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "hist_tc_1",
+          title: "git status",
+          status: "completed",
+          content: "clean",
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi from v3" } },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: sid,
+        cwd: params.cwd,
+        mcpServersCount: Array.isArray(params.mcpServers) ? params.mcpServers.length : -1,
+        configOptions: makeConfigOptions("claude-sonnet-4"),
+      },
+    });
+    return;
+  }
+
+  if (method === "session/prompt") {
+    const sid = String(params.sessionId || "");
+    const text = Array.isArray(params.prompt)
+      ? params.prompt.map((p) => p?.text || "").join(" ")
+      : String(params.prompt || "");
+
+    if (text === "TRIGGER_CRASH") {
+      process.exit(1);
+    }
+
+    if (text === "TRIGGER_CANCEL") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working..." } },
+        },
+      });
+      const timer = setTimeout(() => {
+        activePrompts.delete(sid);
+        send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      }, 5000);
+      activePrompts.set(sid, { reqId: id, timer });
+      return;
+    }
+
+    if (text === "TRIGGER_PERM_ALLOW" || text === "TRIGGER_PERM_DENY") {
+      const permId = "child_perm_" + nextReqId++;
+      const options = [
+        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+        { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
+        { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+        { optionId: "reject_always", name: "Always reject", kind: "reject_always" },
+      ];
+      pendingClient.set(permId, (reply) => {
+        const chosen = reply?.result?.outcome?.optionId || reply?.result?.outcome?.outcome || "unknown";
+        if (chosen === "reject_once" || chosen === "reject_always") {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc_perm_1",
+                title: "rm -rf /tmp/demo",
+                status: "failed",
+                _meta: { kiro: { failureReason: "denied" } },
+              },
+            },
+          });
+          send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", permissionOutcome: chosen } });
+        } else {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc_perm_1",
+                title: "echo ok",
+                status: "completed",
+                content: "ok",
+              },
+            },
+          });
+          send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", permissionOutcome: chosen } });
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: {
+          sessionId: sid,
+          toolCall: { toolCallId: "tc_perm_1", title: "shell_command" },
+          options,
+        },
+      });
+      return;
+    }
+
+    const turn = (turnCounts.get(sid) || 0) + 1;
+    turnCounts.set(sid, turn);
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: \`turn-\${turn}-part1:\` } },
+      },
+    });
+    // Synthetic TurnEnd notification must NOT settle session/prompt prematurely
+    send({ jsonrpc: "2.0", method: "TurnEnd", params: { sessionId: sid } });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: text } },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { stopReason: "end_turn", turn, setConfigCallsCount: setConfigCalls.length },
+    });
+    return;
+  }
+
+  send({ jsonrpc: "2.0", id, error: { code: -32601, message: \`Unknown method \${method}\` } });
+});
+`,
+    "utf8",
+  );
+  let fakeKiroBin = fakeKiroScript;
+  if (process.platform === "win32") {
+    fakeKiroBin = path.join(tmpHome, "fake-kiro-cli.cmd");
+    fs.writeFileSync(
+      fakeKiroBin,
+      `@echo off\r\n"${process.execPath}" "${fakeKiroScript}" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    fs.chmodSync(fakeKiroScript, 0o755);
+  }
+
+  // 4b. Present binary probe, V3 capability negotiation, trusted workspace flag, & metadata RPCs
+  const [kInit, kProbe, kDisc, kModels, kHist] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      KIRO_WORKSPACE_TRUST: "trusted",
+      FAKE_KIRO_LOG: fakeKiroLogPath,
+      FAKE_KIRO_MODE: "v3",
+    },
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["agenthub/models", {}],
+      ["agenthub/history", { sessionId: "kiro_sess_v3_alpha", cwd: "/tmp/kiro-proj" }],
+    ],
+  );
+  assert.equal(kInit.agentInfo.version, "3.14.0");
+  assert.equal(kInit.agentCapabilities.loadSession, true);
+  assert.deepEqual(kInit.agentCapabilities._meta.kiro.extensionMethods, [
+    "kiro.dev/commands/execute",
+    "kiro.dev/metadata",
+  ]);
+  assert.equal(kInit.agentCapabilities._meta.kiro.workspaceTrust, "trusted");
+  assert.equal(kProbe.available, true);
+  assert.equal(kProbe.installed, true);
+  assert.match(kProbe.version, /3\.14\.0/);
+  assert.equal(kDisc.sessions.length, 1);
+  assert.equal(kDisc.sessions[0].id, "kiro_sess_v3_alpha");
+  assert.equal(kModels.models.length, 2);
+  assert.equal(kModels.models[1].id, "claude-sonnet-4");
+  assert.equal(kHist.items.length, 4);
+  assert.equal(kHist.items[0].type, "userMessage");
+  assert.equal(kHist.items[0].text, "hello kiro");
+  assert.equal(kHist.items[1].type, "thinking");
+  assert.equal(kHist.items[2].type, "commandExecution");
+  assert.equal(kHist.items[3].type, "agentMessage");
+  assert.equal(kHist.items[3].text, "hi from v3");
+
+  const trustedArgvLog = JSON.parse(fs.readFileSync(fakeKiroLogPath, "utf8"));
+  assert.deepEqual(trustedArgvLog.argv, [
+    "acp",
+    "--agent-engine=v3",
+    "--workspace-trust=trusted",
+  ]);
+  for (const forbidden of FORBIDDEN_V2_FLAGS) {
+    assert.ok(
+      !trustedArgvLog.argv.some((a) => a === forbidden || a.startsWith(`${forbidden}=`)),
+      `Forbidden V2 flag found in argv: ${forbidden}`,
+    );
+  }
+  console.log("PASS: kiro_cli V3 capability negotiation, trusted flag & metadata RPC tests");
+
+  // 4c. V2 rejection test (protocolVersion: 1 alone must not be treated as V3)
+  const [, kV2New] = await callAdapterRaw(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      FAKE_KIRO_MODE: "v2",
+    },
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["session/new", { cwd: tmpHome, mcpServers: [] }],
+    ],
+  );
+  assert.ok(kV2New.error, "V2 binary should be rejected on session/new");
+  assert.match(kV2New.error.message, /V3/i);
+  console.log("PASS: kiro_cli V2-only binary rejection test");
+
+  // 4d. Untrusted workspace flag & -32602 + workspace-trust: stderr mapping
+  const [, kUntrustedNew] = await callAdapterRaw(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      KIRO_WORKSPACE_TRUST: "untrusted",
+      FAKE_KIRO_LOG: fakeKiroLogPath,
+      FAKE_KIRO_MODE: "untrusted_reject",
+    },
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["session/new", { cwd: tmpHome, mcpServers: [] }],
+    ],
+  );
+  const untrustedArgvLog = JSON.parse(fs.readFileSync(fakeKiroLogPath, "utf8"));
+  assert.deepEqual(untrustedArgvLog.argv, [
+    "acp",
+    "--agent-engine=v3",
+    "--workspace-trust=untrusted",
+  ]);
+  assert.equal(kUntrustedNew.error?.code, -32602);
+  assert.equal(kUntrustedNew.error?.data?.reason, "workspace_trust_rejected");
+  assert.ok(
+    kUntrustedNew.error?.data?.diagnostics?.some((d) => /workspace-trust:/i.test(d)),
+    "Expected workspace-trust: stderr diagnostic in structured error data",
+  );
+  console.log("PASS: kiro_cli untrusted workspace & -32602 diagnostic test");
+
+  // 4e. Signed-out graceful metadata fallback
+  const [kSignOutDisc, kSignOutModels, kSignOutHist] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      FAKE_KIRO_MODE: "signed_out",
+    },
+    [
+      ["agenthub/discover", {}],
+      ["agenthub/models", {}],
+      ["agenthub/history", { sessionId: "kiro_sess_v3_alpha" }],
+    ],
+  );
+  assert.deepEqual(kSignOutDisc.sessions, []);
+  assert.deepEqual(kSignOutModels.models, []);
+  assert.deepEqual(kSignOutHist.items, []);
+  console.log("PASS: kiro_cli signed-out metadata fallback test");
+
+  // 4f. Interactive E2E: 2-turn streaming, model selection, permission allow/deny + recovery, cancel + recovery, crash recovery
+  async function runInteractiveKiroTests() {
+    const pluginDir = path.join(rootDir, "plugins/kiro-cli");
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        KIRO_BINARY: fakeKiroBin,
+        KIRO_WORKSPACE_TRUST: "trusted",
+        FAKE_KIRO_MODE: "v3",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const updates = [];
+    const permissionRequests = [];
+    let nextId = 1;
+    let permHandler = null;
+
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+        return;
+      }
+      if (msg.method === "session/update") {
+        updates.push(msg.params);
+        return;
+      }
+      if (msg.method === "session/request_permission") {
+        permissionRequests.push(msg);
+        if (permHandler) {
+          const reply = permHandler(msg);
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: reply }) + "\n");
+        }
+      }
+    });
+
+    const rpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const notify = (method, params = {}) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    };
+
+    try {
+      const initResp = await rpc("initialize", { protocolVersion: 1 });
+      assert.equal(initResp.result.agentInfo.version, "3.14.0");
+
+      // session/new with _meta.model forwarded via _meta.kiro.modelId and session/set_config_option
+      const newResp = await rpc("session/new", {
+        cwd: tmpHome,
+        mcpServers: [{ name: "demo" }],
+        _meta: { model: "claude-sonnet-4" },
+      });
+      assert.ok(newResp.result?.sessionId?.startsWith("kiro_"));
+      assert.equal(newResp.result._meta?.kiro?.receivedModelId, "claude-sonnet-4");
+      assert.equal(newResp.result.configOptions?.[0]?.currentValue, "claude-sonnet-4");
+      const sid = newResp.result.sessionId;
+
+      // Turn 1 streaming (must ignore synthetic TurnEnd and settle on JSON-RPC response)
+      updates.length = 0;
+      const t1 = await rpc("session/prompt", { sessionId: sid, prompt: [{ text: "first prompt" }] });
+      assert.equal(t1.result?.stopReason, "end_turn");
+      assert.equal(t1.result?.turn, 1);
+      assert.equal(t1.result?.setConfigCallsCount, 1);
+      const t1Text = updates.map((u) => u.update?.content?.text || "").join("");
+      assert.equal(t1Text, "turn-1-part1:first prompt");
+      assert.ok(updates.every((u) => u.sessionId === sid));
+
+      // Turn 2 streaming on same session
+      updates.length = 0;
+      const t2 = await rpc("session/prompt", { sessionId: sid, prompt: [{ text: "second prompt" }] });
+      assert.equal(t2.result?.stopReason, "end_turn");
+      assert.equal(t2.result?.turn, 2);
+      const t2Text = updates.map((u) => u.update?.content?.text || "").join("");
+      assert.equal(t2Text, "turn-2-part1:second prompt");
+
+      // Permission allow (exact options[] preservation)
+      permissionRequests.length = 0;
+      permHandler = (req) => {
+        assert.deepEqual(
+          req.params.options.map((o) => o.optionId),
+          ["allow_once", "allow_always", "reject_once", "reject_always"],
+        );
+        assert.equal(req.params.sessionId, sid);
+        return { outcome: { outcome: "selected", optionId: "allow_once" } };
+      };
+      const allowResp = await rpc("session/prompt", {
+        sessionId: sid,
+        prompt: [{ text: "TRIGGER_PERM_ALLOW" }],
+      });
+      assert.equal(permissionRequests.length, 1);
+      assert.equal(allowResp.result?.permissionOutcome, "allow_once");
+
+      // Permission deny + post-denial recovery
+      updates.length = 0;
+      permissionRequests.length = 0;
+      permHandler = () => ({ outcome: { outcome: "selected", optionId: "reject_once" } });
+      const denyResp = await rpc("session/prompt", {
+        sessionId: sid,
+        prompt: [{ text: "TRIGGER_PERM_DENY" }],
+      });
+      assert.equal(denyResp.result?.permissionOutcome, "reject_once");
+      assert.ok(
+        updates.some(
+          (u) =>
+            u.update?.sessionUpdate === "tool_call_update" &&
+            u.update?._meta?.kiro?.failureReason === "denied",
+        ),
+        "Expected tool_call_update with _meta.kiro.failureReason === 'denied'",
+      );
+      const postDenyResp = await rpc("session/prompt", {
+        sessionId: sid,
+        prompt: [{ text: "after deny" }],
+      });
+      assert.equal(postDenyResp.result?.stopReason, "end_turn");
+      assert.equal(postDenyResp.result?.turn, 3);
+
+      // session/cancel + post-cancel recovery
+      updates.length = 0;
+      const cancelPromptPromise = rpc("session/prompt", {
+        sessionId: sid,
+        prompt: [{ text: "TRIGGER_CANCEL" }],
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      notify("session/cancel", { sessionId: sid });
+      const cancelResp = await cancelPromptPromise;
+      assert.equal(cancelResp.result?.stopReason, "cancelled");
+      assert.ok(
+        updates.some(
+          (u) =>
+            u.update?.sessionUpdate === "tool_call_update" &&
+            u.update?._meta?.kiro?.failureReason === "cancelled",
+        ),
+        "Expected tool_call_update with _meta.kiro.failureReason === 'cancelled'",
+      );
+      const postCancelResp = await rpc("session/prompt", {
+        sessionId: sid,
+        prompt: [{ text: "after cancel" }],
+      });
+      assert.equal(postCancelResp.result?.stopReason, "end_turn");
+      assert.equal(postCancelResp.result?.turn, 4);
+
+      // session/load re-sends cwd & mcpServers and emits replayed updates
+      updates.length = 0;
+      const loadResp = await rpc("session/load", {
+        sessionId: sid,
+        cwd: tmpHome,
+        mcpServers: [{ name: "demo" }],
+      });
+      assert.equal(loadResp.result?.sessionId, sid);
+      assert.equal(loadResp.result?.cwd, tmpHome);
+      assert.equal(loadResp.result?.mcpServersCount, 1);
+      assert.ok(updates.length >= 4);
+
+      // Unexpected child exit cleanup & respawn recovery
+      const crashResp = await rpc("session/prompt", {
+        sessionId: sid,
+        prompt: [{ text: "TRIGGER_CRASH" }],
+      });
+      assert.ok(crashResp.error, "Expected error when child exits unexpectedly");
+      const respawnNew = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+      assert.ok(respawnNew.result?.sessionId?.startsWith("kiro_"));
+      const respawnPrompt = await rpc("session/prompt", {
+        sessionId: respawnNew.result.sessionId,
+        prompt: [{ text: "recovered" }],
+      });
+      assert.equal(respawnPrompt.result?.stopReason, "end_turn");
+    } finally {
+      child.kill();
+    }
+  }
+  await runInteractiveKiroTests();
+  console.log("PASS: kiro_cli 2-turn streaming, permission allow/deny, cancel & crash recovery tests");
+
+  // 5. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
   assert.equal(gemEntry?.version, "1.0.1");
@@ -383,7 +1123,7 @@ try {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveKiroSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
