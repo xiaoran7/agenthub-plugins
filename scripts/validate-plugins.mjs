@@ -504,6 +504,34 @@ try {
   );
   assert.equal(coldHist.items.length, 3);
 
+  // Cold history lookup for a valid session must not fail when an unrelated transcript has non-object messages
+  const corruptHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-corrupt-"));
+  try {
+    const corruptChatsDir = path.join(corruptHome, ".gemini", "tmp", "proj_mix", "chats");
+    fs.mkdirSync(corruptChatsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(corruptChatsDir, "session-001-bad.json"),
+      JSON.stringify({ sessionId: "bad", messages: [null] }),
+    );
+    fs.writeFileSync(
+      path.join(corruptChatsDir, "session-002-good.json"),
+      JSON.stringify({ sessionId: "good", messages: [{ type: "user", content: "ok" }] }),
+    );
+    const corruptEnv = { HOME: corruptHome, USERPROFILE: corruptHome, GEMINI_CLI_HOME: corruptHome };
+    const [goodColdHist, corruptDisc] = await callAdapter(
+      path.join(rootDir, "plugins/gemini-cli"),
+      corruptEnv,
+      [
+        ["agenthub/history", { sessionId: "gemini_good" }],
+        ["agenthub/discover", {}],
+      ],
+    );
+    assert.deepEqual(goodColdHist.items, [{ id: "gem_hist_1", type: "userMessage", text: "ok" }]);
+    assert.ok(corruptDisc.sessions.some((s) => s.id === "gemini_good"));
+  } finally {
+    fs.rmSync(corruptHome, { recursive: true, force: true });
+  }
+
   // Concurrent initialize must not stall behind a multi-transcript cold discover
   const concHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-conc-"));
   try {

@@ -241,7 +241,9 @@ function summarizeChat(parsed, mtimeMs) {
   let requests = 0;
   let lastMs = Math.floor(mtimeMs || 0);
 
-  for (const m of parsed.messages) {
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  for (const m of messages) {
+    if (!m || typeof m !== "object") continue;
     const ts = m.timestamp ? Date.parse(m.timestamp) : 0;
     if (Number.isFinite(ts) && ts > lastMs) lastMs = ts;
     if (m.type === "user" && !title) {
@@ -329,8 +331,12 @@ async function discoverSessions() {
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
       summary = cached.summary;
     } else {
-      const parsed = await parseChatFile(fullPath);
-      summary = summarizeChat(parsed, stat.mtimeMs);
+      try {
+        const parsed = await parseChatFile(fullPath);
+        summary = summarizeChat(parsed, stat.mtimeMs);
+      } catch {
+        summary = null;
+      }
       transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
     }
     if (!summary) return null;
@@ -396,8 +402,18 @@ async function loadHistory(sessionId) {
       transcriptSummaryCache.delete(indexedPath);
     }
     if (stat) {
-      const parsed = await parseChatFile(indexedPath);
-      const summary = summarizeChat(parsed, stat.mtimeMs);
+      let parsed = null;
+      let summary = null;
+      try {
+        parsed = await parseChatFile(indexedPath);
+      } catch {
+        parsed = null;
+      }
+      try {
+        summary = summarizeChat(parsed, stat.mtimeMs);
+      } catch {
+        summary = null;
+      }
       transcriptSummaryCache.set(indexedPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
       if (parsed && parsed.sessionId === nativeId) {
         target = parsed;
@@ -458,8 +474,18 @@ async function loadHistory(sessionId) {
           }
           continue;
         }
-        const parsed = await parseChatFile(fullPath);
-        const summary = summarizeChat(parsed, stat.mtimeMs);
+        let parsed = null;
+        let summary = null;
+        try {
+          parsed = await parseChatFile(fullPath);
+        } catch {
+          parsed = null;
+        }
+        try {
+          summary = summarizeChat(parsed, stat.mtimeMs);
+        } catch {
+          summary = null;
+        }
         transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
         if (summary?.sessionId) {
           sessionPathIndex.set(summary.sessionId, fullPath);
@@ -476,7 +502,9 @@ async function loadHistory(sessionId) {
 
   const items = [];
   let idx = 0;
-  for (const m of target.messages) {
+  const targetMessages = Array.isArray(target.messages) ? target.messages : [];
+  for (const m of targetMessages) {
+    if (!m || typeof m !== "object") continue;
     if (m.type === "user") {
       const text = extractText(m.content).trim();
       if (text) {
