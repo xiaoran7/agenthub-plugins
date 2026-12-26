@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "qwen_code",
+  "name": "Qwen Code",
+  "display_name": "Qwen Code",
+  "version": "1.0.0",
+  "category": "agent",
+  "description": "Qwen Code ACP 适配插件，支持 ~/.qwen 隔离会话发现与历史回放、模型切换、中文 UTF-8 流式输出、工具结果透传与官方 qwen --acp 协议代理",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/qwen-code",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "qwen_",
+  "icon": "icon.svg",
+  "aliases": [
+    "qwen",
+    "qwencode"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "transport": "acp_stdio",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "qwen"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "probe": true,
+    "discover": true,
+    "launch": true,
+    "resume": true,
+    "models": true,
+    "modes": true,
+    "history": true,
+    "cancel": true,
+    "approvals": true,
+    "permissions": true
+  }
+}

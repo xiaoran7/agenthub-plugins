@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`qwen_code` (`plugins/qwen-code`)**：新增零依赖 Qwen Code ACP 插件（目标上游 `QwenLM/qwen-code` `v0.32.0`，原生 `qwen --acp` stdio 协议），支持 `qwen_` 会话前缀重写、`_meta.model` / `session/set_model`（含 `session/set_config_option` 回退与 `qwen-route:v1:` 透传）、`session/set_mode`、`session/cancel`、双向 `session/request_permission`、显式 UTF-8 `StringDecoder` 与严格 `\n` 分行中文流式输出、`tool_call`/`tool_call_update` 完整透传与 `tool_result` 历史回放重建、严格隔离的 `~/.qwen/projects/<sanitized-cwd>/chats/`（含 `.cwd.json` / `.title.json` 与路径/符号链接逃逸防线，零读取 `~/.gemini` 或 `GEMINI_*`），并在 `scripts/validate-plugins.mjs` 补充完整隔离假 CLI 回归测试与 Windows `.cmd` 垫片解析校验。
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
