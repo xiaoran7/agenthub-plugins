@@ -881,29 +881,37 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
     }
   });
 
-  const settleTurn = (outcome) => {
-    const turn = client.activeTurn;
+  const settleTurn = (outcome, targetTurn = client.activeTurn) => {
+    const turn = targetTurn;
     if (!turn || turn.settled) return;
+    if (typeof turn.settle === "function") {
+      turn.settle(outcome);
+      return;
+    }
     turn.settled = true;
     if (turn.fallbackTimer) {
       clearTimeout(turn.fallbackTimer);
       turn.fallbackTimer = null;
     }
-    client.activeTurn = null;
+    if (client.activeTurn === turn) client.activeTurn = null;
     const st = client.nativeId ? sessionState.get(client.nativeId) : null;
     if (st && st.activeTurn === turn) st.activeTurn = null;
     turn.resolve(outcome);
   };
 
-  const failTurn = (err) => {
-    const turn = client.activeTurn;
+  const failTurn = (err, targetTurn = client.activeTurn) => {
+    const turn = targetTurn;
     if (!turn || turn.settled) return;
+    if (typeof turn.fail === "function") {
+      turn.fail(err);
+      return;
+    }
     turn.settled = true;
     if (turn.fallbackTimer) {
       clearTimeout(turn.fallbackTimer);
       turn.fallbackTimer = null;
     }
-    client.activeTurn = null;
+    if (client.activeTurn === turn) client.activeTurn = null;
     const st = client.nativeId ? sessionState.get(client.nativeId) : null;
     if (st && st.activeTurn === turn) st.activeTurn = null;
     turn.reject(err);
@@ -1028,7 +1036,7 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
         if (turn.fallbackTimer) clearTimeout(turn.fallbackTimer);
         turn.fallbackTimer = setTimeout(() => {
           if (!turn.settled && !turn.retrying) {
-            settleTurn({ stopReason: turn.cancelled ? "cancelled" : "end_turn" });
+            settleTurn({ stopReason: turn.cancelled ? "cancelled" : "end_turn" }, turn);
           }
         }, LEGACY_AGENT_END_GRACE_MS);
       }
@@ -1039,7 +1047,7 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
       const turn = client.activeTurn;
       if (!turn || turn.settled) return;
       const aborted = Boolean(event.aborted) || turn.cancelled;
-      settleTurn({ stopReason: aborted ? "cancelled" : "end_turn" });
+      settleTurn({ stopReason: aborted ? "cancelled" : "end_turn" }, turn);
     }
   };
 
@@ -1066,11 +1074,12 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
       p.reject(new Error(errMsg));
     }
     client.pending.clear();
-    if (client.activeTurn && !client.activeTurn.settled) {
-      if (client.activeTurn.cancelled) {
-        settleTurn({ stopReason: "cancelled" });
+    const turn = client.activeTurn;
+    if (turn && !turn.settled) {
+      if (turn.cancelled) {
+        settleTurn({ stopReason: "cancelled" }, turn);
       } else {
-        failTurn(new Error(errMsg));
+        failTurn(new Error(errMsg), turn);
       }
     }
     if (client.nativeId) {
@@ -1194,26 +1203,24 @@ async function ensureSessionClient(nativeId) {
   return client;
 }
 
-async function runPiPrompt(nativeId, text, meta) {
+function runPiPrompt(nativeId, text, meta) {
   if (!isValidNativeSessionId(nativeId)) {
-    throw new Error("Invalid sessionId");
+    return Promise.reject(new Error("Invalid sessionId"));
   }
-  const client = await ensureSessionClient(nativeId);
-  const st = sessionState.get(nativeId);
-
-  const requestedModel = meta?.model || st?.model || null;
-  if (requestedModel && requestedModel !== st?.appliedModel) {
-    const target = parseModelTarget(requestedModel);
-    if (target && target.modelId) {
-      const setRes = await client.sendCommand("set_model", {
-        provider: target.provider,
-        modelId: target.modelId,
-      });
-      if (setRes && setRes.success === false) {
-        throw new Error(setRes.error || `Failed to set model ${requestedModel}`);
-      }
-      if (st) st.appliedModel = requestedModel;
-    }
+  let st = sessionState.get(nativeId);
+  if (!st) {
+    st = {
+      cwd: ".",
+      model: null,
+      appliedModel: null,
+      sessionFile: null,
+      client: null,
+      activeTurn: null,
+    };
+    sessionState.set(nativeId, st);
+  }
+  if (st.activeTurn && !st.activeTurn.settled) {
+    return Promise.reject(new Error("Session already has an active prompt"));
   }
 
   return new Promise((resolve, reject) => {
@@ -1222,40 +1229,120 @@ async function runPiPrompt(nativeId, text, meta) {
       reject,
       settled: false,
       cancelled: false,
+      promptSent: false,
       retrying: false,
       emittedUsageForTurn: false,
       fallbackTimer: null,
+      client: null,
     };
-    client.activeTurn = turn;
-    if (st) st.activeTurn = turn;
 
-    client
-      .sendCommand("prompt", { message: text })
-      .then((res) => {
-        if (turn.settled) return;
-        if (!res || res.success === false) {
-          client.failTurn(new Error(res?.error || "pi prompt failed"));
-          return;
+    const finishTurn = (outcome) => {
+      if (turn.settled) return;
+      turn.settled = true;
+      if (turn.fallbackTimer) {
+        clearTimeout(turn.fallbackTimer);
+        turn.fallbackTimer = null;
+      }
+      if (turn.client && turn.client.activeTurn === turn) {
+        turn.client.activeTurn = null;
+      }
+      if (st.activeTurn === turn) {
+        st.activeTurn = null;
+      }
+      resolve(outcome);
+    };
+
+    const rejectTurn = (err) => {
+      if (turn.settled) return;
+      turn.settled = true;
+      if (turn.fallbackTimer) {
+        clearTimeout(turn.fallbackTimer);
+        turn.fallbackTimer = null;
+      }
+      if (turn.client && turn.client.activeTurn === turn) {
+        turn.client.activeTurn = null;
+      }
+      if (st.activeTurn === turn) {
+        st.activeTurn = null;
+      }
+      reject(err);
+    };
+
+    turn.settle = finishTurn;
+    turn.fail = rejectTurn;
+
+    // Occupy the session synchronously before any async client spawn or model switch.
+    st.activeTurn = turn;
+
+    (async () => {
+      const client = await ensureSessionClient(nativeId);
+      if (turn.settled) return;
+      if (turn.cancelled) {
+        finishTurn({ stopReason: "cancelled" });
+        return;
+      }
+
+      turn.client = client;
+      client.activeTurn = turn;
+
+      const requestedModel = meta?.model || st.model || null;
+      if (requestedModel && requestedModel !== st.appliedModel) {
+        const target = parseModelTarget(requestedModel);
+        if (target && target.modelId) {
+          const setRes = await client.sendCommand("set_model", {
+            provider: target.provider,
+            modelId: target.modelId,
+          });
+          if (turn.settled) return;
+          if (turn.cancelled) {
+            finishTurn({ stopReason: "cancelled" });
+            return;
+          }
+          if (setRes && setRes.success === false) {
+            throw new Error(setRes.error || `Failed to set model ${requestedModel}`);
+          }
+          st.appliedModel = requestedModel;
         }
-        // Per earendil-works/pi v1.12.0 rpc.md:
-        // prompt response is only a command ack (started, queued, handled).
-        const disposition = res.data?.disposition;
-        if (disposition === "handled") {
-          client.settleTurn({ stopReason: "end_turn" });
-        }
-      })
-      .catch((err) => {
-        client.failTurn(err instanceof Error ? err : new Error(String(err)));
-      });
+      }
+
+      if (turn.settled) return;
+      if (turn.cancelled) {
+        finishTurn({ stopReason: "cancelled" });
+        return;
+      }
+
+      turn.promptSent = true;
+      const res = await client.sendCommand("prompt", { message: text });
+      if (turn.settled) return;
+      if (!res || res.success === false) {
+        rejectTurn(new Error(res?.error || "pi prompt failed"));
+        return;
+      }
+      // Per earendil-works/pi v1.12.0 rpc.md:
+      // prompt response is only a command ack (started, queued, handled).
+      const disposition = res.data?.disposition;
+      if (disposition === "handled") {
+        finishTurn({ stopReason: turn.cancelled ? "cancelled" : "end_turn" });
+      }
+    })().catch((err) => {
+      if (turn.settled) return;
+      if (turn.cancelled) {
+        finishTurn({ stopReason: "cancelled" });
+        return;
+      }
+      rejectTurn(err instanceof Error ? err : new Error(String(err)));
+    });
   });
 }
 
 async function handleCancel(nativeId) {
   if (!isValidNativeSessionId(nativeId)) return;
   const st = sessionState.get(nativeId);
-  const client = st?.client;
-  if (!client || client.exited || !client.activeTurn) return;
-  client.activeTurn.cancelled = true;
+  const turn = st?.activeTurn;
+  if (!turn || turn.settled) return;
+  turn.cancelled = true;
+  const client = turn.client || st?.client;
+  if (!client || client.exited || !turn.promptSent) return;
   try {
     await client.sendCommand("abort");
   } catch {
@@ -1361,6 +1448,10 @@ async function handleRequest(msg) {
           null;
         const cwd = String(params?.cwd || foundCwd || ".");
         const existing = sessionState.get(nativeId);
+        if (existing?.activeTurn && !existing.activeTurn.settled) {
+          sendError(id, -32000, "Session already has an active prompt");
+          break;
+        }
         const sessionFile = found?.filePath || existing?.sessionFile || null;
 
         if (existing?.client && !existing.client.exited && sessionFile) {

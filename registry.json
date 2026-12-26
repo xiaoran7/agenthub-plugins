@@ -157,8 +157,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/pi-coding-agent/adapter.mjs",
-          "sha256": "dc185d29185df9e4b5f5382079509b3716df5245ff9ef66aefbb60c771055c32",
-          "size": 46067
+          "sha256": "55642e8d951d5b5b6dcaf616006bc17e6bc163564f290bab3fcd8cd342d3c4a2",
+          "size": 48642
         },
         {
           "path": "icon.svg",

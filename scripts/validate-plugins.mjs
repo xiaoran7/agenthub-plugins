@@ -769,8 +769,15 @@ const handleLine = (raw) => {
     return;
   }
   if (cmd.type === "set_model") {
-    appendEntry({ type: "model_change", provider: cmd.provider, modelId: cmd.modelId });
-    emit({ type: "response", id: cmd.id, command: "set_model", success: true, data: { provider: cmd.provider, id: cmd.modelId } });
+    const finishSetModel = () => {
+      appendEntry({ type: "model_change", provider: cmd.provider, modelId: cmd.modelId });
+      emit({ type: "response", id: cmd.id, command: "set_model", success: true, data: { provider: cmd.provider, id: cmd.modelId } });
+    };
+    if (cmd.modelId === "slow-model") {
+      setTimeout(finishSetModel, 60);
+    } else {
+      finishSetModel();
+    }
     return;
   }
   if (cmd.type === "switch_session") {
@@ -792,6 +799,23 @@ const handleLine = (raw) => {
     const message = String(cmd.message || "");
     if (message.includes("__HANDLED__")) {
       emit({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "handled" } });
+      return;
+    }
+    if (message.includes("__DELAYED_HANDLED__")) {
+      setTimeout(() => {
+        emit({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "handled" } });
+      }, 50);
+      return;
+    }
+    if (message.includes("__CANCEL_LATE_RESPONSE__")) {
+      const promptId = cmd.id;
+      waitingAbort = () => {
+        emit({ type: "agent_end", willRetry: false });
+        emit({ type: "agent_settled", aborted: true });
+        setTimeout(() => {
+          emit({ type: "response", id: promptId, command: "prompt", success: false, error: "late-aborted-response" });
+        }, 20);
+      };
       return;
     }
     if (message.includes("__RETRY__")) {
@@ -995,6 +1019,66 @@ process.stdin.on("end", () => {
     piClient.notify("session/cancel", { sessionId: createdPiSessionId });
     const cancelOutcome = await cancelPromptPromise;
     assert.equal(cancelOutcome.stopReason, "cancelled");
+
+    // Regression: concurrent prompts, cancel during async set_model, and late-arriving prompt response must never hang or clobber turns
+    const withTimeout = (promise, ms, label) =>
+      Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`Timeout after ${ms}ms: ${label}`)), ms)),
+      ]);
+
+    // 1. Concurrent prompts on same session with 50ms delayed disposition="handled" responses
+    const conc1 = piClient.rpcRaw("session/prompt", {
+      sessionId: createdPiSessionId,
+      prompt: [{ text: "__DELAYED_HANDLED__ #1" }],
+    });
+    const conc2 = piClient.rpcRaw("session/prompt", {
+      sessionId: createdPiSessionId,
+      prompt: [{ text: "__DELAYED_HANDLED__ #2" }],
+    });
+    const [concRes1, concRes2] = await withTimeout(
+      Promise.all([conc1, conc2]),
+      1500,
+      "concurrent delayed handled prompts",
+    );
+    assert.equal(concRes1.result?.stopReason, "end_turn");
+    assert.equal(concRes2.error?.code, -32000);
+
+    // 2. Concurrent prompt rejected while first prompt is still in async set_model, and cancel settles first cleanly
+    const slowModelPrompt1 = piClient.rpcRaw("session/prompt", {
+      sessionId: createdPiSessionId,
+      prompt: [{ text: "__DELAYED_HANDLED__ slow-model" }],
+      _meta: { model: "openai/slow-model" },
+    });
+    const slowModelPrompt2 = piClient.rpcRaw("session/prompt", {
+      sessionId: createdPiSessionId,
+      prompt: [{ text: "__DELAYED_HANDLED__ concurrent-during-set-model" }],
+    });
+    const slowModelRes2 = await withTimeout(slowModelPrompt2, 1500, "concurrent prompt during set_model");
+    assert.equal(slowModelRes2.error?.code, -32000);
+    piClient.notify("session/cancel", { sessionId: createdPiSessionId });
+    const slowModelRes1 = await withTimeout(slowModelPrompt1, 1500, "cancel during set_model");
+    assert.equal(slowModelRes1.result?.stopReason, "cancelled");
+
+    // 3. Cancelled prompt whose late error response arrives while a subsequent prompt is active must not clobber or fail the new turn
+    const lateCancelPrompt = piClient.rpcRaw("session/prompt", {
+      sessionId: createdPiSessionId,
+      prompt: [{ text: "__CANCEL_LATE_RESPONSE__" }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    piClient.notify("session/cancel", { sessionId: createdPiSessionId });
+    const lateCancelRes = await withTimeout(lateCancelPrompt, 1500, "cancel with late prompt response");
+    assert.equal(lateCancelRes.result?.stopReason, "cancelled");
+
+    const afterLateCancelRes = await withTimeout(
+      piClient.rpcRaw("session/prompt", {
+        sessionId: createdPiSessionId,
+        prompt: [{ text: "__DELAYED_HANDLED__ after-late-cancel" }],
+      }),
+      1500,
+      "subsequent prompt during late response from cancelled turn",
+    );
+    assert.equal(afterLateCancelRes.result?.stopReason, "end_turn");
   } finally {
     const exitCode = await piClient.closeGracefully();
     assert.equal(exitCode, 0, `Pi adapter did not exit cleanly on stdin EOF: ${piClient.getStderr()}`);
