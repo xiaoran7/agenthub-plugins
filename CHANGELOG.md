@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Improved `gemini_cli` (`plugins/gemini-cli/adapter.mjs`) with bounded-concurrency async transcript scanning, a metadata-keyed (`mtimeMs`/`size`) transcript summary cache with deleted-file pruning, and a `sessionId -> path` index for `agenthub/discover` and `agenthub/history`; isolated corrupt or non-object transcript messages and avoided caching `null` summaries on read or parse failures so subsequent calls retry automatically.
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
