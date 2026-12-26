@@ -99,8 +99,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/grok-build/adapter.mjs",
-          "sha256": "39b6b9725631482a90d9b2c91558b4566d58fa5a4c892f94e6e39a6df5bf1f08",
-          "size": 20558
+          "sha256": "cd3b27ab9410910738d0d124ecc32d7a6617ebfac7ec59dff533f0e88befd4ba",
+          "size": 20864
         },
         {
           "path": "icon.svg",

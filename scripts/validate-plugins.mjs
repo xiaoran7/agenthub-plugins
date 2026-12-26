@@ -503,6 +503,116 @@ try {
   } finally {
     fsp.open = origOpen;
   }
+
+  // Non-zero short reads (max 33 bytes per read, chunkSize = 64) with UTF-8 spanning chunk & short-read boundaries
+  const shortReadChunkSize = 64;
+  const shortReadMaxBytes = 33;
+  const shortReadLines = [
+    JSON.stringify({ type: "user", text: "short-read-01-中文边界🚀第一条消息" }),
+    JSON.stringify({ type: "text", data: "short-read-02-跨块解码测试🌟第二段内容" }),
+    JSON.stringify({ type: "end" }),
+    JSON.stringify({ type: "user", text: "short-read-04-多字节汉字🎉第三条记录" }),
+    JSON.stringify({ type: "text", data: "short-read-05-完整保留历史🔥第四段回复" }),
+    JSON.stringify({ type: "end" }),
+    JSON.stringify({ type: "user", text: "short-read-07-尾部对齐校验🧪第五条提问" }),
+    JSON.stringify({ type: "text", data: "short-read-08-最终收尾确认✅第六段总结" }),
+  ];
+  const shortReadUpdates = createGrokSession("s_tail_short_read", shortReadLines.join("\n") + "\n");
+  const shortReadFullBuf = fs.readFileSync(shortReadUpdates);
+  const shortReadSize = shortReadFullBuf.length;
+  // Verify multi-byte UTF-8 sequences actually straddle at least one 64-byte chunk boundary
+  // and at least one 33-byte short-read boundary inside a chunk.
+  let crossesChunkBoundary = false;
+  let crossesShortReadBoundary = false;
+  for (let pos = shortReadSize; pos > 0; ) {
+    const step = Math.min(shortReadChunkSize, pos);
+    pos -= step;
+    if (pos > 0 && (shortReadFullBuf[pos] & 0xc0) === 0x80) {
+      crossesChunkBoundary = true;
+    }
+    const mid = pos + shortReadMaxBytes;
+    if (step > shortReadMaxBytes && (shortReadFullBuf[mid] & 0xc0) === 0x80) {
+      crossesShortReadBoundary = true;
+    }
+  }
+  assert.ok(crossesChunkBoundary, "Short-read fixture must have UTF-8 spanning a 64-byte chunk boundary");
+  assert.ok(crossesShortReadBoundary, "Short-read fixture must have UTF-8 spanning a 33-byte short-read boundary");
+
+  let shortReadCalls = 0;
+  let shortReadClosed = 0;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origRead = handle.read.bind(handle);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (buf, offset, length, position) => {
+      shortReadCalls += 1;
+      const capped = Math.min(length, shortReadMaxBytes);
+      return origRead(buf, offset, capped, position);
+    };
+    handle.close = async () => {
+      shortReadClosed += 1;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const shortAll = await readTailLines(shortReadUpdates, 600, shortReadChunkSize);
+    const expectedAll = fullFileTail(shortReadUpdates, 600);
+    assert.equal(shortAll.length, expectedAll.length);
+    for (let i = 0; i < expectedAll.length; i += 1) {
+      assert.equal(shortAll[i], expectedAll[i], `Short-read line ${i} mismatch`);
+      assert.ok(!shortAll[i].includes("\uFFFD"), `Short-read line ${i} contains replacement char`);
+      assert.doesNotThrow(() => JSON.parse(shortAll[i]), `Short-read line ${i} must remain valid JSON`);
+    }
+
+    const shortLast5 = await readTailLines(shortReadUpdates, 5, shortReadChunkSize);
+    const expectedLast5 = fullFileTail(shortReadUpdates, 5);
+    assert.deepEqual(shortLast5, expectedLast5);
+    assert.ok(
+      shortReadCalls > Math.ceil(shortReadSize / shortReadChunkSize),
+      "Expected multiple short read() calls per chunk",
+    );
+    assert.equal(shortReadClosed, 2);
+  } finally {
+    fsp.open = origOpen;
+  }
+
+  // Simulated mid-chunk concurrent truncation after a tail chunk was already collected:
+  // must not concatenate across the missing byte gap.
+  let midTruncClosed = false;
+  let midTruncCalls = 0;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origRead = handle.read.bind(handle);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (buf, offset, length, position) => {
+      midTruncCalls += 1;
+      if (midTruncCalls === 1) {
+        return origRead(buf, offset, length, position);
+      }
+      if (midTruncCalls === 2) {
+        return origRead(buf, offset, Math.min(length, 20), position);
+      }
+      return { bytesRead: 0, buffer: buf };
+    };
+    handle.close = async () => {
+      midTruncClosed = true;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const midTruncTail = await readTailLines(shortReadUpdates, 600, shortReadChunkSize);
+    const expectedFirstChunkOnly = shortReadFullBuf
+      .subarray(shortReadSize - shortReadChunkSize)
+      .toString("utf8")
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.deepEqual(midTruncTail, expectedFirstChunkOnly);
+    assert.equal(midTruncClosed, true);
+  } finally {
+    fsp.open = origOpen;
+  }
   console.log("PASS: grok_build async tail history regression tests");
 
   // 3. Gemini CLI synthetic fixture

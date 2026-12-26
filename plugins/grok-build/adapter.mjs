@@ -268,13 +268,24 @@ export async function readTailLines(
       const readSize = Math.min(stepBytes, position);
       position -= readSize;
       const buf = Buffer.allocUnsafe(readSize);
-      const { bytesRead } = await handle.read(buf, 0, readSize, position);
-      if (bytesRead === 0) break;
+      let chunkOffset = 0;
+      while (chunkOffset < readSize) {
+        const { bytesRead } = await handle.read(
+          buf,
+          chunkOffset,
+          readSize - chunkOffset,
+          position + chunkOffset,
+        );
+        if (bytesRead <= 0) break;
+        chunkOffset += bytesRead;
+      }
+      if (chunkOffset === 0) break;
+      if (chunkOffset < readSize && chunks.length > 0) break;
 
-      const slice = bytesRead === readSize ? buf : buf.subarray(0, bytesRead);
+      const slice = chunkOffset === readSize ? buf : buf.subarray(0, chunkOffset);
       let cutOffset = 0;
 
-      for (let i = bytesRead - 1; i >= 0; i -= 1) {
+      for (let i = chunkOffset - 1; i >= 0; i -= 1) {
         const byte = slice[i];
         if (byte === 0x0a) {
           if (currentLineHasContent) {
@@ -290,7 +301,7 @@ export async function readTailLines(
         }
       }
 
-      if (cutOffset < bytesRead) {
+      if (cutOffset < chunkOffset) {
         chunks.push(cutOffset === 0 ? slice : slice.subarray(cutOffset));
       }
     }
