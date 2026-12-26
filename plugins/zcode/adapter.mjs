@@ -527,14 +527,61 @@ function formatZcodeSpawnError(nodeBin, script, err) {
   );
 }
 
+function classifyZcodeExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or verify your ZCode installation locally.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Open ZCode locally to sign in or verify your credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check Node and ZCode file permissions, or verify NODE_BINARY and ZCODE_APP_SERVER_PATH.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that ZCode is installed properly or update ZCODE_APP_SERVER_PATH.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run ZCode locally to inspect diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run ZCode locally to inspect diagnostics and verify your installation or configuration.",
+  };
+}
+
 function formatZcodeExitError(code, signal, stderrText) {
   const status = signal
     ? `terminated by signal ${signal}`
     : `exited with code ${code ?? "unknown"}`;
-  const stderrPart = stderrText ? ` Stderr: ${stderrText}` : "";
-  return new Error(
-    `ZCode app-server process ${status}.${stderrPart} Verify your ZCode installation or run ZCode locally to check configuration.`,
-  );
+  const { category, hint } = classifyZcodeExitDiagnostics(code, signal, stderrText);
+  return new Error(`ZCode app-server process ${status} (${category}). ${hint}`);
 }
 
 function ensureZcodeChild() {

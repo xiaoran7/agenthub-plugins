@@ -442,14 +442,61 @@ function formatGeminiSpawnError(bin, err) {
   );
 }
 
+function classifyGeminiExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'gemini' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run 'gemini' in a terminal to sign in or refresh your credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'gemini' in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Gemini CLI is installed properly or update GEMINI_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'gemini' in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'gemini' in a terminal to inspect local diagnostics and check your installation or authentication.",
+  };
+}
+
 function formatGeminiExitError(code, signal, stderrText) {
   const status = signal
     ? `terminated by signal ${signal}`
     : `exited with code ${code ?? "unknown"}`;
-  const stderrPart = stderrText ? ` Stderr: ${stderrText}` : "";
-  return new Error(
-    `Gemini CLI ACP process ${status}.${stderrPart} Run 'gemini' in a terminal to check your installation or authentication.`,
-  );
+  const { category, hint } = classifyGeminiExitDiagnostics(code, signal, stderrText);
+  return new Error(`Gemini CLI ACP process ${status} (${category}). ${hint}`);
 }
 
 function ensureGeminiChild() {

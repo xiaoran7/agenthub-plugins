@@ -550,48 +550,92 @@ try {
     console.log("PASS: spawn EACCES handling tests");
   }
 
-  // 5d. Non-zero exit with stderr capture (bounded at 4 KiB)
-  const failingScript = path.join(diagDir, "fail-stderr.mjs");
-  fs.writeFileSync(
-    failingScript,
-    `#!${process.execPath}\nprocess.stderr.write("AUTH_REQUIRED_MARKER: please login\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
-  );
-  if (process.platform !== "win32") fs.chmodSync(failingScript, 0o755);
+  // 5d. Non-zero exit diagnostics: classify exit reason without leaking raw stderr
+  const syntheticEmailMarker = "synthetic.user+diag@example.invalid";
+  const syntheticPrivateNoteMarker = "PRIVATE_NOTE_CANARY_9f8e7d";
 
-  const [zcodeExitErr] = await callAdapterRaw(
+  const authFailingScript = path.join(diagDir, "fail-auth-stderr.mjs");
+  fs.writeFileSync(
+    authFailingScript,
+    `#!${process.execPath}\nprocess.stderr.write("Authentication required: please login\\nAccount: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
+  );
+  if (process.platform !== "win32") fs.chmodSync(authFailingScript, 0o755);
+
+  const genericFailingScript = path.join(diagDir, "fail-generic-stderr.mjs");
+  fs.writeFileSync(
+    genericFailingScript,
+    `#!${process.execPath}\nprocess.stderr.write("Unexpected internal failure\\nAccount: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n");\nprocess.exit(2);\n`,
+  );
+  if (process.platform !== "win32") fs.chmodSync(genericFailingScript, 0o755);
+
+  const assertSanitizedExitResponse = (resp, expectedCodeText, expectedCategory, forbiddenLegacyCode) => {
+    assert.equal(resp.error?.code, -32000);
+    const msg = resp.error?.message || "";
+    const serialized = JSON.stringify(resp);
+    assert.ok(msg.includes(expectedCodeText), `Expected '${expectedCodeText}' in: ${msg}`);
+    assert.ok(msg.includes(expectedCategory), `Expected '${expectedCategory}' in: ${msg}`);
+    assert.ok(!serialized.includes(syntheticEmailMarker), `Synthetic email marker leaked into response: ${serialized}`);
+    assert.ok(
+      !serialized.includes(syntheticPrivateNoteMarker),
+      `Synthetic private note marker leaked into response: ${serialized}`,
+    );
+    if (forbiddenLegacyCode) {
+      assert.ok(!msg.includes(forbiddenLegacyCode), `Legacy code '${forbiddenLegacyCode}' present in: ${msg}`);
+    }
+  };
+
+  const [zcodeAuthExitErr] = await callAdapterRaw(
     path.join(rootDir, "plugins/zcode"),
-    { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath, ZCODE_APP_SERVER_PATH: failingScript },
+    { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath, ZCODE_APP_SERVER_PATH: authFailingScript },
     [["session/new", { cwd: tmpHome }]],
   );
-  assert.equal(zcodeExitErr.error?.code, -32000);
-  assert.ok(zcodeExitErr.error?.message?.includes("code 1"));
-  assert.ok(zcodeExitErr.error?.message?.includes("AUTH_REQUIRED_MARKER: please login"));
-  assert.ok(!zcodeExitErr.error?.message?.includes("zcode_process_exited"));
-  assert.ok((zcodeExitErr.error?.message || "").length < 4600);
+  assertSanitizedExitResponse(zcodeAuthExitErr, "code 1", "authentication error", "zcode_process_exited");
+
+  const [zcodeGenericExitErr] = await callAdapterRaw(
+    path.join(rootDir, "plugins/zcode"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath, ZCODE_APP_SERVER_PATH: genericFailingScript },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assertSanitizedExitResponse(zcodeGenericExitErr, "code 2", "process exit error", "zcode_process_exited");
+  assert.notEqual(zcodeAuthExitErr.error?.message, zcodeGenericExitErr.error?.message);
 
   if (process.platform !== "win32") {
-    const [gemExitErr] = await callAdapterRaw(
+    const [gemAuthExitErr] = await callAdapterRaw(
       path.join(rootDir, "plugins/gemini-cli"),
-      { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: failingScript },
+      { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: authFailingScript },
       [["session/new", { cwd: tmpHome }]],
     );
-    assert.equal(gemExitErr.error?.code, -32000);
-    assert.ok(gemExitErr.error?.message?.includes("code 1"));
-    assert.ok(gemExitErr.error?.message?.includes("AUTH_REQUIRED_MARKER: please login"));
-    assert.ok(!gemExitErr.error?.message?.includes("gemini_acp_exited"));
-    assert.ok((gemExitErr.error?.message || "").length < 4600);
+    assertSanitizedExitResponse(gemAuthExitErr, "code 1", "authentication error", "gemini_acp_exited");
 
-    const [grokExitErr] = await callAdapterRaw(
+    const [gemGenericExitErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/gemini-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: genericFailingScript },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assertSanitizedExitResponse(gemGenericExitErr, "code 2", "process exit error", "gemini_acp_exited");
+    assert.notEqual(gemAuthExitErr.error?.message, gemGenericExitErr.error?.message);
+
+    const [grokAuthExitErr] = await callAdapterRaw(
       path.join(rootDir, "plugins/grok-build"),
-      { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: failingScript },
+      { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: authFailingScript },
       [["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "hi" }] }]],
     );
-    assert.equal(grokExitErr.error?.code, -32000);
-    assert.ok(grokExitErr.error?.message?.includes("code 1"));
-    assert.ok(grokExitErr.error?.message?.includes("AUTH_REQUIRED_MARKER: please login"));
-    assert.ok((grokExitErr.error?.message || "").length < 4600);
+    assertSanitizedExitResponse(grokAuthExitErr, "code 1", "authentication error", null);
+
+    const [grokGenericExitErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/grok-build"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        GROK_HOME: path.join(tmpHome, ".grok"),
+        GROK_BINARY: genericFailingScript,
+      },
+      [["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "hi" }] }]],
+    );
+    assertSanitizedExitResponse(grokGenericExitErr, "code 2", "process exit error", null);
+    assert.notEqual(grokAuthExitErr.error?.message, grokGenericExitErr.error?.message);
   }
-  console.log("PASS: non-zero exit stderr diagnostics tests");
+  console.log("PASS: non-zero exit sanitized diagnostics tests");
 
   // 5e. Bounded request & prompt timeouts
   const hangingScript = path.join(diagDir, "hang.mjs");
