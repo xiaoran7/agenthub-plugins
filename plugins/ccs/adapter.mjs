@@ -874,17 +874,24 @@ async function handleRequest(msg) {
           break;
         }
         const cwd = String(params?.cwd || existing?.cwd || ".");
-        sessionState.set(parsed.sessionId, {
-          sessionId: parsed.sessionId,
-          profile: parsed.profile,
-          nativeId: parsed.nativeId,
-          remoteSessionId: existing?.remoteSessionId || null,
-          cwd,
-          isNew: false,
-          child: existing?.child || null,
-          cancelled: false,
-          killTimer: existing?.killTimer || null,
-        });
+        if (existing) {
+          existing.cwd = cwd;
+          if (!existing.child) {
+            existing.isNew = false;
+          }
+        } else {
+          sessionState.set(parsed.sessionId, {
+            sessionId: parsed.sessionId,
+            profile: parsed.profile,
+            nativeId: parsed.nativeId,
+            remoteSessionId: null,
+            cwd,
+            isNew: false,
+            child: null,
+            cancelled: false,
+            killTimer: null,
+          });
+        }
         sendResult(id, { sessionId: parsed.sessionId, profile: parsed.profile, cwd });
         break;
       }

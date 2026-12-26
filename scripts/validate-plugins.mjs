@@ -481,6 +481,19 @@ try {
     '  process.on("SIGTERM", () => { clearInterval(timer); process.exit(143); });',
     '  return;',
     '}',
+    'if (prompt.includes("DELAY_NORMAL_EXIT")) {',
+    '  const sessId = resumeId || ("native_" + profile + "_delayed");',
+    '  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: sessId }) + "\\n");',
+    '  setTimeout(() => {',
+    '    process.stdout.write(JSON.stringify({',
+    '      type: "assistant",',
+    '      message: { content: [{ type: "text", text: "profile=" + profile + ";resume=" + (resumeId || "new") + ";prompt=" + prompt }] }',
+    '    }) + "\\n");',
+    '    process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: sessId, result: "done" }) + "\\n");',
+    '    process.exit(0);',
+    '  }, 350);',
+    '  return;',
+    '}',
     'const sessId = resumeId || ("native_" + profile + "_001");',
     'process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: sessId }) + "\\n");',
     'process.stdout.write(JSON.stringify({',
@@ -738,6 +751,60 @@ try {
     assert.equal(cancelAck.result?.stopReason, "cancelled");
     const cancelledPrompt = await cancelPromptPromise;
     assert.equal(cancelledPrompt.result?.stopReason, "cancelled");
+
+    // session/load during an in-flight prompt preserves the same state object so next turn succeeds
+    const reloadNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    const reloadSid = reloadNew.result.sessionId;
+    const reloadFirstPromptPromise = ccsClient.rpc("session/prompt", {
+      sessionId: reloadSid,
+      prompt: [{ text: "DELAY_NORMAL_EXIT" }],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const midFlightLoad = await ccsClient.rpc("session/load", { sessionId: reloadSid, cwd: ccsHome });
+    assert.ok(!midFlightLoad.error, `Unexpected error on mid-flight session/load: ${midFlightLoad.error?.message}`);
+    assert.equal(midFlightLoad.result?.sessionId, reloadSid);
+    const reloadFirstPrompt = await reloadFirstPromptPromise;
+    assert.equal(reloadFirstPrompt.result?.stopReason, "end_turn");
+
+    const reloadSecondPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: reloadSid,
+      prompt: [{ text: "after mid-flight load" }],
+    });
+    assert.ok(
+      !reloadSecondPrompt.error,
+      `Unexpected error on prompt after mid-flight load: ${reloadSecondPrompt.error?.message}`,
+    );
+    assert.equal(reloadSecondPrompt.result?.stopReason, "end_turn");
+    const reloadUpdates = ccsClient.notifications.filter(
+      (n) => n.method === "session/update" && n.params?.sessionId === reloadSid,
+    );
+    assert.ok(
+      reloadUpdates.some((u) =>
+        u.params?.update?.content?.text?.includes("profile=work;resume=native_work_delayed;prompt=after mid-flight load"),
+      ),
+    );
+
+    // session/load during an in-flight prompt preserves cancel semantics and allows subsequent turns
+    const reloadCancelNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "staging" } });
+    const reloadCancelSid = reloadCancelNew.result.sessionId;
+    const reloadCancelPromptPromise = ccsClient.rpc("session/prompt", {
+      sessionId: reloadCancelSid,
+      prompt: [{ text: "SLEEP_FOR_CANCEL" }],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const midFlightCancelLoad = await ccsClient.rpc("session/load", { sessionId: reloadCancelSid, cwd: ccsHome });
+    assert.ok(!midFlightCancelLoad.error);
+    const midFlightCancelAck = await ccsClient.rpc("session/cancel", { sessionId: reloadCancelSid });
+    assert.equal(midFlightCancelAck.result?.cancelled, true);
+    assert.equal(midFlightCancelAck.result?.stopReason, "cancelled");
+    const midFlightCancelledPrompt = await reloadCancelPromptPromise;
+    assert.equal(midFlightCancelledPrompt.result?.stopReason, "cancelled");
+    const postCancelPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: reloadCancelSid,
+      prompt: [{ text: "after reload and cancel" }],
+    });
+    assert.ok(!postCancelPrompt.error);
+    assert.equal(postCancelPrompt.result?.stopReason, "end_turn");
 
     // Verify ~/.ccs/ still untouched after all operations
     assert.deepEqual(fs.readdirSync(ccsCfgDir).sort(), ["config.yaml", "profiles.json"]);

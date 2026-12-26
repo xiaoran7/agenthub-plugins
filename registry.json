@@ -49,8 +49,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/ccs/adapter.mjs",
-          "sha256": "2fd5e876d6221fb5f1469262896ceacff50e7b5ca1d3529c5c1c8056cbcb0ce6",
-          "size": 30455
+          "sha256": "80a38c29f46349b82d35b47c4d7f2cb104ff33dae0e8df5dfdee6133de915868",
+          "size": 30568
         },
         {
           "path": "icon.svg",
