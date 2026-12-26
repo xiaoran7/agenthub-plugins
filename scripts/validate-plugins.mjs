@@ -493,7 +493,16 @@ rl.on("line", (line) => {
   if (method === "session/close") {
     const sid = String(params.sessionId || "");
     sessions.delete(sid);
-    out({ jsonrpc: "2.0", id, result: { closed: true, sessionId: sid } });
+    out({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        closed: true,
+        sessionId: sid,
+        hermesHome: process.env.HERMES_HOME || "",
+        profile: process.env.HERMES_PROFILE || "",
+      },
+    });
     return;
   }
   if (method === "session/prompt") {
@@ -821,6 +830,188 @@ rl.on("line", (line) => {
     console.log("PASS: hermes_agent two-profile isolation test");
   } finally {
     betaClient.close();
+  }
+
+  // Scenario 3b: Single adapter with two profiles returning the SAME native session ID (hs_1)
+  const profileFirstHome = path.join(hermesRoot, "profiles", "first");
+  const profileSecondHome = path.join(hermesRoot, "profiles", "second");
+  fs.mkdirSync(profileFirstHome, { recursive: true });
+  fs.mkdirSync(profileSecondHome, { recursive: true });
+
+  const multiProfileClient = startInteractiveAdapter(hermesPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    HERMES_ROOT: hermesRoot,
+    HERMES_BINARY: fakeBinPath,
+    FAKE_HERMES_LOG: fakeLogPath,
+  });
+  try {
+    const firstSess = await multiProfileClient.rpc("session/new", {
+      cwd: "/tmp/first-proj",
+      _meta: { profile: "first" },
+    });
+    const secondSess = await multiProfileClient.rpc("session/new", {
+      cwd: "/tmp/second-proj",
+      _meta: { profile: "second" },
+    });
+    assert.equal(firstSess.hermesHome, profileFirstHome);
+    assert.equal(secondSess.hermesHome, profileSecondHome);
+    assert.ok(firstSess.sessionId.startsWith("hermes_"));
+    assert.ok(secondSess.sessionId.startsWith("hermes_"));
+    assert.notEqual(firstSess.sessionId, secondSess.sessionId);
+
+    // Explicit _meta.profile with unscoped native ID must route to the requested profile, never the other
+    const firstUnscopedTurn = await multiProfileClient.rpc("session/prompt", {
+      sessionId: "hermes_hs_1",
+      prompt: [{ type: "text", text: "ping-first-unscoped" }],
+      _meta: { profile: "first" },
+    });
+    assert.equal(firstUnscopedTurn.profile, "first");
+    assert.equal(firstUnscopedTurn.hermesHome, profileFirstHome);
+    assert.ok(
+      multiProfileClient.updates.some(
+        (u) => u.sessionId === firstSess.sessionId && u.update?.content?.text?.includes("ping-first-unscoped"),
+      ),
+      "Expected update for first profile to carry firstSess.sessionId",
+    );
+
+    const secondUnscopedTurn = await multiProfileClient.rpc("session/prompt", {
+      sessionId: "hermes_hs_1",
+      prompt: [{ type: "text", text: "ping-second-unscoped" }],
+      _meta: { profile: "second" },
+    });
+    assert.equal(secondUnscopedTurn.profile, "second");
+    assert.equal(secondUnscopedTurn.hermesHome, profileSecondHome);
+    assert.ok(
+      multiProfileClient.updates.some(
+        (u) => u.sessionId === secondSess.sessionId && u.update?.content?.text?.includes("ping-second-unscoped"),
+      ),
+      "Expected update for second profile to carry secondSess.sessionId",
+    );
+
+    // Concurrent bidirectional prompts using scoped IDs without _meta
+    const [firstScopedTurn, secondScopedTurn] = await Promise.all([
+      multiProfileClient.rpc("session/prompt", {
+        sessionId: firstSess.sessionId,
+        prompt: [{ type: "text", text: "SLOW_CONCURRENT first-scoped" }],
+      }),
+      multiProfileClient.rpc("session/prompt", {
+        sessionId: secondSess.sessionId,
+        prompt: [{ type: "text", text: "FAST_CONCURRENT second-scoped" }],
+      }),
+    ]);
+    assert.equal(firstScopedTurn.profile, "first");
+    assert.equal(secondScopedTurn.profile, "second");
+    assert.ok(
+      multiProfileClient.updates.some(
+        (u) => u.sessionId === firstSess.sessionId && u.update?.content?.text?.includes("first-scoped"),
+      ),
+    );
+    assert.ok(
+      multiProfileClient.updates.some(
+        (u) => u.sessionId === secondSess.sessionId && u.update?.content?.text?.includes("second-scoped"),
+      ),
+    );
+
+    // Unscoped colliding sessionId without _meta must be rejected (-32602) across prompt/cancel/close
+    const ambigPrompt = await multiProfileClient.rpcRaw("session/prompt", {
+      sessionId: "hermes_hs_1",
+      prompt: [{ type: "text", text: "should-reject" }],
+    });
+    assert.equal(ambigPrompt.error?.code, -32602);
+    const ambigCancel = await multiProfileClient.rpcRaw("session/cancel", { sessionId: "hermes_hs_1" });
+    assert.equal(ambigCancel.error?.code, -32602);
+    const ambigClose = await multiProfileClient.rpcRaw("session/close", { sessionId: "hermes_hs_1" });
+    assert.equal(ambigClose.error?.code, -32602);
+
+    // Conflicting scoped sessionId + explicit _meta.profile must be rejected (-32602)
+    const mismatchPrompt = await multiProfileClient.rpcRaw("session/prompt", {
+      sessionId: firstSess.sessionId,
+      prompt: [{ type: "text", text: "wrong-profile" }],
+      _meta: { profile: "second" },
+    });
+    assert.equal(mismatchPrompt.error?.code, -32602);
+
+    // Same-ID cancel isolation: cancel first via explicit _meta, verify second stays active until cancelled
+    const firstCancelTurn = multiProfileClient.rpc("session/prompt", {
+      sessionId: firstSess.sessionId,
+      prompt: [{ type: "text", text: "WAIT_FOR_CANCEL first" }],
+    });
+    const secondCancelTurn = multiProfileClient.rpc("session/prompt", {
+      sessionId: secondSess.sessionId,
+      prompt: [{ type: "text", text: "WAIT_FOR_CANCEL second" }],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    let secondDoneEarly = false;
+    secondCancelTurn.then(() => {
+      secondDoneEarly = true;
+    });
+
+    const cancelFirstRes = await multiProfileClient.rpc("session/cancel", {
+      sessionId: "hermes_hs_1",
+      _meta: { profile: "first" },
+    });
+    assert.equal(cancelFirstRes.cancelled, true);
+    assert.equal(cancelFirstRes.sessionId, firstSess.sessionId);
+    const firstCancelled = await firstCancelTurn;
+    assert.equal(firstCancelled.stopReason, "cancelled");
+    assert.ok(
+      multiProfileClient.updates.some(
+        (u) => u.sessionId === firstSess.sessionId && u.update?.content?.text?.includes("[cancelled]"),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(secondDoneEarly, false, "Cancelling first profile must not cancel second profile");
+
+    multiProfileClient.notify("session/cancel", { sessionId: secondSess.sessionId });
+    const secondCancelled = await secondCancelTurn;
+    assert.equal(secondCancelled.stopReason, "cancelled");
+    assert.ok(
+      multiProfileClient.updates.some(
+        (u) => u.sessionId === secondSess.sessionId && u.update?.content?.text?.includes("[cancelled]"),
+      ),
+    );
+
+    // Same-ID close isolation: close first via explicit _meta, ensure third does not fall back to second
+    const closeFirst = await multiProfileClient.rpc("session/close", {
+      sessionId: "hermes_hs_1",
+      _meta: { profile: "first" },
+    });
+    assert.equal(closeFirst.closed, true);
+    assert.equal(closeFirst.profile, "first");
+    assert.equal(closeFirst.sessionId, firstSess.sessionId);
+
+    // Explicit non-running profile must not fall back to second's running child
+    const closeThird = await multiProfileClient.rpc("session/close", {
+      sessionId: "hermes_hs_1",
+      _meta: { profile: "third" },
+    });
+    assert.equal(closeThird.closed, true);
+    assert.equal(closeThird.profile, undefined);
+
+    // Second profile's session must still be intact and usable
+    const secondAfterFirstClose = await multiProfileClient.rpc("session/prompt", {
+      sessionId: secondSess.sessionId,
+      prompt: [{ type: "text", text: "second-still-alive" }],
+    });
+    assert.equal(secondAfterFirstClose.profile, "second");
+    assert.equal(secondAfterFirstClose.hermesHome, profileSecondHome);
+    assert.ok(
+      multiProfileClient.updates.some(
+        (u) => u.sessionId === secondSess.sessionId && u.update?.content?.text?.includes("second-still-alive"),
+      ),
+    );
+
+    const closeSecond = await multiProfileClient.rpc("session/close", {
+      sessionId: secondSess.sessionId,
+    });
+    assert.equal(closeSecond.closed, true);
+    assert.equal(closeSecond.profile, "second");
+    assert.equal(closeSecond.sessionId, secondSess.sessionId);
+    console.log("PASS: hermes_agent multi-profile same-ID routing, cancel, close & attribution test");
+  } finally {
+    multiProfileClient.close();
   }
 
   // Assert no gateway start/restart/mutate command was ever invoked across all Hermes tests

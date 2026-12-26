@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -50,8 +51,12 @@ export function isValidProfileName(profileName) {
 
 export function resolveProfileContext(env = process.env, params = {}) {
   const meta = params && typeof params._meta === "object" && params._meta ? params._meta : {};
-  const explicitHome = String(meta.hermesHome || meta.hermes_home || env.HERMES_HOME || "").trim();
-  const rawProfile = String(meta.profile || meta.hermesProfile || env.HERMES_PROFILE || "").trim();
+  const metaHome = String(meta.hermesHome || meta.hermes_home || "").trim();
+  const metaProfile = String(meta.profile || meta.hermesProfile || "").trim();
+  const hasExplicitMeta = Boolean(metaHome || metaProfile);
+  const envHome = String(env.HERMES_HOME || "").trim();
+  const envProfile = String(env.HERMES_PROFILE || "").trim();
+  const rawProfile = metaProfile || (metaHome ? "" : envProfile);
 
   let profileName = null;
   if (rawProfile) {
@@ -65,8 +70,15 @@ export function resolveProfileContext(env = process.env, params = {}) {
 
   const hermesRoot = path.resolve(String(env.HERMES_ROOT || "").trim() || path.join(homeDir(env), ".hermes"));
   let hermesHome;
-  if (explicitHome) {
-    hermesHome = path.resolve(explicitHome);
+  let explicitHome = false;
+  if (metaHome) {
+    hermesHome = path.resolve(metaHome);
+    explicitHome = true;
+  } else if (metaProfile) {
+    hermesHome = path.resolve(hermesRoot, "profiles", profileName);
+  } else if (envHome) {
+    hermesHome = path.resolve(envHome);
+    explicitHome = true;
   } else if (profileName) {
     hermesHome = path.resolve(hermesRoot, "profiles", profileName);
   } else {
@@ -78,7 +90,70 @@ export function resolveProfileContext(env = process.env, params = {}) {
     hermesRoot,
     hermesHome,
     profileName,
-    explicitHome: Boolean(explicitHome),
+    explicitHome,
+    hasExplicitMeta,
+  };
+}
+
+function profileHomeHash(profileKey) {
+  return crypto.createHash("sha256").update(String(profileKey || "")).digest("hex").slice(0, 8);
+}
+
+export function makeExternalSessionId(profileCtx, nativeId, env = process.env) {
+  const cleanNative = toNativeId(String(nativeId || ""));
+  if (!cleanNative) return "";
+  const defaultCtx = resolveProfileContext(env, {});
+  const needsScope =
+    Boolean(profileCtx?.hasExplicitMeta) || (profileCtx && profileCtx.key !== defaultCtx.key);
+  if (!needsScope) {
+    return toPrefixedId(cleanNative);
+  }
+  if (profileCtx.profileName && !profileCtx.explicitHome) {
+    return `${SESSION_PREFIX}p~${profileCtx.profileName}~${cleanNative}`;
+  }
+  return `${SESSION_PREFIX}h~${profileHomeHash(profileCtx.key)}~${cleanNative}`;
+}
+
+export function parseExternalSessionId(rawSessionId) {
+  const str = String(rawSessionId || "");
+  if (!str) return null;
+  const body = toNativeId(str);
+  if (!body) return null;
+  if (body.includes("~")) {
+    const parts = body.split("~");
+    if (parts.length !== 3) return null;
+    const [kind, scopeValue, nativeId] = parts;
+    if (!isValidNativeSessionId(nativeId)) return null;
+    if (kind === "p" && isValidProfileName(scopeValue)) {
+      return {
+        scoped: true,
+        scopeType: "profile",
+        profileName: scopeValue,
+        homeHash: null,
+        nativeId,
+        externalId: `${SESSION_PREFIX}p~${scopeValue}~${nativeId}`,
+      };
+    }
+    if (kind === "h" && /^[0-9a-f]{8}$/.test(scopeValue)) {
+      return {
+        scoped: true,
+        scopeType: "home",
+        profileName: null,
+        homeHash: scopeValue,
+        nativeId,
+        externalId: `${SESSION_PREFIX}h~${scopeValue}~${nativeId}`,
+      };
+    }
+    return null;
+  }
+  if (!isValidNativeSessionId(body)) return null;
+  return {
+    scoped: false,
+    scopeType: null,
+    profileName: null,
+    homeHash: null,
+    nativeId: body,
+    externalId: toPrefixedId(body),
   };
 }
 
@@ -155,6 +230,8 @@ function buildChildEnv(profileCtx, extraMeta = {}) {
   const env = { ...process.env, HERMES_HOME: profileCtx.hermesHome };
   if (profileCtx.profileName) {
     env.HERMES_PROFILE = profileCtx.profileName;
+  } else {
+    delete env.HERMES_PROFILE;
   }
   if (typeof extraMeta?.model === "string" && extraMeta.model.trim()) {
     env.HERMES_MODEL = extraMeta.model.trim();
@@ -543,7 +620,7 @@ async function discoverSessions(profileCtx) {
       const cwd = String(row.cwd || row.working_dir || "").trim() || profileCtx.hermesHome;
 
       sessions.push({
-        id: toPrefixedId(nativeId),
+        id: makeExternalSessionId(profileCtx, nativeId),
         cwd,
         title,
         model: row.model ? String(row.model) : null,
@@ -573,11 +650,28 @@ async function discoverSessions(profileCtx) {
 }
 
 async function loadHistory(profileCtx, sessionId) {
-  const nativeId = toNativeId(String(sessionId || ""));
-  if (!isValidNativeSessionId(nativeId)) return [];
+  const parsed = parseExternalSessionId(String(sessionId || ""));
+  if (!parsed) return [];
+  let effectiveProfileCtx = profileCtx;
+  if (parsed.scoped) {
+    const registered = externalToRoute.get(parsed.externalId);
+    const scopedCtx = registered
+      ? registered.profileCtx
+      : parsed.scopeType === "profile"
+        ? resolveProfileContext(process.env, { _meta: { profile: parsed.profileName } })
+        : parsed.scopeType === "home" &&
+            profileCtx.hasExplicitMeta &&
+            profileHomeHash(profileCtx.key) === parsed.homeHash
+          ? profileCtx
+          : null;
+    if (!scopedCtx) return [];
+    if (profileCtx.hasExplicitMeta && profileCtx.key !== scopedCtx.key) return [];
+    effectiveProfileCtx = scopedCtx;
+  }
+  const nativeId = parsed.nativeId;
 
   const { DatabaseSync } = await loadSqlite();
-  const db = openStateDbReadOnly(profileCtx, DatabaseSync);
+  const db = openStateDbReadOnly(effectiveProfileCtx, DatabaseSync);
   if (!db) return [];
 
   try {
@@ -753,9 +847,58 @@ function sendError(id, code, message) {
 }
 
 const childStates = new Map();
-const sessionToProfileKey = new Map();
+const externalToRoute = new Map();
+const nativeToRoutes = new Map();
 const hostPermissions = new Map();
 let permCounter = 0;
+
+function makeInvalidParamsError(message) {
+  const err = new Error(message);
+  err.code = -32602;
+  return err;
+}
+
+function getRunningChild(profileKey) {
+  const state = childStates.get(profileKey);
+  if (state && state.proc && !state.proc.killed && state.proc.exitCode === null) {
+    return state;
+  }
+  return null;
+}
+
+function registerSessionRoute(profileCtx, nativeId, externalId) {
+  const route = { profileKey: profileCtx.key, profileCtx, nativeId, externalId };
+  const state = childStates.get(profileCtx.key);
+  if (state) {
+    state.sessions.set(nativeId, externalId);
+  }
+  externalToRoute.set(externalId, route);
+  let byProfile = nativeToRoutes.get(nativeId);
+  if (!byProfile) {
+    byProfile = new Map();
+    nativeToRoutes.set(nativeId, byProfile);
+  }
+  byProfile.set(profileCtx.key, route);
+  return route;
+}
+
+function unregisterSessionRoute(profileKey, nativeId) {
+  const state = childStates.get(profileKey);
+  if (state) {
+    state.sessions.delete(nativeId);
+  }
+  const byProfile = nativeToRoutes.get(nativeId);
+  if (byProfile) {
+    const existing = byProfile.get(profileKey);
+    if (existing) {
+      externalToRoute.delete(existing.externalId);
+    }
+    byProfile.delete(profileKey);
+    if (byProfile.size === 0) {
+      nativeToRoutes.delete(nativeId);
+    }
+  }
+}
 
 function ensureChildState(profileCtx, extraMeta = {}) {
   const existing = childStates.get(profileCtx.key);
@@ -789,6 +932,7 @@ function ensureChildState(profileCtx, extraMeta = {}) {
     initPromise: null,
     nextId: 1,
     pending: new Map(),
+    sessions: new Map(),
   };
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
@@ -816,7 +960,10 @@ function ensureChildState(profileCtx, extraMeta = {}) {
       return;
     }
     if (msg.method === "session/update" && msg.params?.sessionId) {
-      msg.params.sessionId = toPrefixedId(String(msg.params.sessionId));
+      const nativeSid = toNativeId(String(msg.params.sessionId));
+      const externalSid =
+        state.sessions.get(nativeSid) || makeExternalSessionId(state.profileCtx, nativeSid);
+      msg.params.sessionId = externalSid;
       writeOut(msg);
       return;
     }
@@ -826,9 +973,12 @@ function ensureChildState(profileCtx, extraMeta = {}) {
       hostPermissions.set(hostReqId, { state, childReqId: msg.id });
       const forwarded = { ...msg, id: hostReqId };
       if (forwarded.params?.sessionId) {
+        const nativeSid = toNativeId(String(forwarded.params.sessionId));
+        const externalSid =
+          state.sessions.get(nativeSid) || makeExternalSessionId(state.profileCtx, nativeSid);
         forwarded.params = {
           ...forwarded.params,
-          sessionId: toPrefixedId(String(forwarded.params.sessionId)),
+          sessionId: externalSid,
         };
       }
       writeOut(forwarded);
@@ -840,6 +990,16 @@ function ensureChildState(profileCtx, extraMeta = {}) {
       p.reject(new Error("hermes_acp_exited"));
     }
     state.pending.clear();
+    for (const nativeSid of state.sessions.keys()) {
+      const byProfile = nativeToRoutes.get(nativeSid);
+      if (byProfile) {
+        byProfile.delete(profileCtx.key);
+        if (byProfile.size === 0) {
+          nativeToRoutes.delete(nativeSid);
+        }
+      }
+    }
+    state.sessions.clear();
     state.initialized = false;
     state.initPromise = null;
     if (childStates.get(profileCtx.key) === state) {
@@ -895,28 +1055,79 @@ async function ensureChildInit(profileCtx, extraMeta = {}) {
   return state.initPromise;
 }
 
-function findRunningChildForSession(nativeId, fallbackProfileCtx) {
-  const mappedKey = sessionToProfileKey.get(nativeId);
-  if (mappedKey && childStates.has(mappedKey)) {
-    return childStates.get(mappedKey);
+function resolveSessionRoute(rawSessionId, params = {}) {
+  const parsed = parseExternalSessionId(rawSessionId);
+  if (!parsed) {
+    throw makeInvalidParamsError(`Invalid sessionId: ${String(rawSessionId || "")}`);
   }
-  if (fallbackProfileCtx && childStates.has(fallbackProfileCtx.key)) {
-    return childStates.get(fallbackProfileCtx.key);
-  }
-  if (childStates.size === 1) {
-    return childStates.values().next().value;
-  }
-  return null;
-}
+  const reqProfileCtx = resolveProfileContext(process.env, params);
 
-function requireValidNativeId(rawSessionId) {
-  const nativeId = toNativeId(String(rawSessionId || ""));
-  if (!isValidNativeSessionId(nativeId)) {
-    const err = new Error(`Invalid sessionId: ${String(rawSessionId || "")}`);
-    err.code = -32602;
-    throw err;
+  if (parsed.scoped) {
+    const registered = externalToRoute.get(parsed.externalId);
+    let targetProfileCtx = registered ? registered.profileCtx : null;
+    if (!targetProfileCtx) {
+      if (parsed.scopeType === "profile") {
+        targetProfileCtx = resolveProfileContext(process.env, {
+          _meta: { profile: parsed.profileName },
+        });
+      } else if (
+        parsed.scopeType === "home" &&
+        reqProfileCtx.hasExplicitMeta &&
+        profileHomeHash(reqProfileCtx.key) === parsed.homeHash
+      ) {
+        targetProfileCtx = reqProfileCtx;
+      } else {
+        throw makeInvalidParamsError(`Unknown scoped sessionId: ${String(rawSessionId || "")}`);
+      }
+    }
+    if (reqProfileCtx.hasExplicitMeta && reqProfileCtx.key !== targetProfileCtx.key) {
+      throw makeInvalidParamsError(
+        `Session ${String(rawSessionId || "")} does not belong to requested profile`,
+      );
+    }
+    return {
+      profileCtx: targetProfileCtx,
+      nativeId: parsed.nativeId,
+      externalId: parsed.externalId,
+      state: getRunningChild(targetProfileCtx.key),
+    };
   }
-  return nativeId;
+
+  if (reqProfileCtx.hasExplicitMeta) {
+    const existing = nativeToRoutes.get(parsed.nativeId)?.get(reqProfileCtx.key);
+    const externalId = existing
+      ? existing.externalId
+      : makeExternalSessionId(reqProfileCtx, parsed.nativeId);
+    return {
+      profileCtx: reqProfileCtx,
+      nativeId: parsed.nativeId,
+      externalId,
+      state: getRunningChild(reqProfileCtx.key),
+    };
+  }
+
+  const byProfile = nativeToRoutes.get(parsed.nativeId);
+  if (byProfile && byProfile.size > 1) {
+    throw makeInvalidParamsError(
+      `Ambiguous sessionId "${String(rawSessionId || "")}" exists in multiple profiles; specify _meta.profile or use the scoped sessionId`,
+    );
+  }
+  if (byProfile && byProfile.size === 1) {
+    const onlyRoute = byProfile.values().next().value;
+    return {
+      profileCtx: onlyRoute.profileCtx,
+      nativeId: onlyRoute.nativeId,
+      externalId: onlyRoute.externalId,
+      state: getRunningChild(onlyRoute.profileKey),
+    };
+  }
+
+  return {
+    profileCtx: reqProfileCtx,
+    nativeId: parsed.nativeId,
+    externalId: makeExternalSessionId(reqProfileCtx, parsed.nativeId),
+    state: getRunningChild(reqProfileCtx.key),
+  };
 }
 
 async function handleRequest(msg) {
@@ -964,66 +1175,59 @@ async function handleRequest(msg) {
         const state = await ensureChildInit(profileCtx, params._meta);
         const res = await childRequest(state, "session/new", params);
         const nativeSid = res?.sessionId ? toNativeId(String(res.sessionId)) : "";
+        const externalSid = nativeSid ? makeExternalSessionId(profileCtx, nativeSid) : "";
         if (nativeSid) {
-          sessionToProfileKey.set(nativeSid, profileCtx.key);
+          registerSessionRoute(profileCtx, nativeSid, externalSid);
         }
-        sendResult(id, { ...res, sessionId: nativeSid ? toPrefixedId(nativeSid) : "" });
+        sendResult(id, { ...res, sessionId: externalSid });
         break;
       }
       case "session/load": {
-        const nativeId = requireValidNativeId(params.sessionId);
-        const profileCtx = resolveProfileContext(process.env, params);
-        const state = await ensureChildInit(profileCtx, params._meta);
-        const nextParams = { ...params, sessionId: nativeId };
+        const route = resolveSessionRoute(params.sessionId, params);
+        const state = await ensureChildInit(route.profileCtx, params._meta);
+        const nextParams = { ...params, sessionId: route.nativeId };
         const res = await childRequest(state, "session/load", nextParams);
-        sessionToProfileKey.set(nativeId, profileCtx.key);
-        sendResult(id, { ...res, sessionId: toPrefixedId(nativeId) });
+        registerSessionRoute(route.profileCtx, route.nativeId, route.externalId);
+        sendResult(id, { ...res, sessionId: route.externalId });
         break;
       }
       case "session/resume": {
-        const nativeId = requireValidNativeId(params.sessionId);
-        const profileCtx = resolveProfileContext(process.env, params);
-        const state = await ensureChildInit(profileCtx, params._meta);
-        const nextParams = { ...params, sessionId: nativeId };
+        const route = resolveSessionRoute(params.sessionId, params);
+        const state = await ensureChildInit(route.profileCtx, params._meta);
+        const nextParams = { ...params, sessionId: route.nativeId };
         const res = await childRequest(state, "session/resume", nextParams);
-        sessionToProfileKey.set(nativeId, profileCtx.key);
-        sendResult(id, { ...res, sessionId: toPrefixedId(nativeId) });
+        registerSessionRoute(route.profileCtx, route.nativeId, route.externalId);
+        sendResult(id, { ...res, sessionId: route.externalId });
         break;
       }
       case "session/prompt": {
-        const nativeId = requireValidNativeId(params.sessionId);
-        const mappedKey = sessionToProfileKey.get(nativeId);
-        let state = mappedKey ? childStates.get(mappedKey) : null;
-        if (!state || !state.proc || state.proc.killed || state.proc.exitCode !== null) {
-          const profileCtx = resolveProfileContext(process.env, params);
-          state = await ensureChildInit(profileCtx, params._meta);
-          sessionToProfileKey.set(nativeId, profileCtx.key);
-        }
-        const nextParams = { ...params, sessionId: nativeId };
+        const route = resolveSessionRoute(params.sessionId, params);
+        const state = route.state || (await ensureChildInit(route.profileCtx, params._meta));
+        registerSessionRoute(route.profileCtx, route.nativeId, route.externalId);
+        const nextParams = { ...params, sessionId: route.nativeId };
         const res = await childRequest(state, "session/prompt", nextParams);
         sendResult(id, res);
         break;
       }
       case "session/cancel": {
-        const nativeId = requireValidNativeId(params.sessionId);
-        const profileCtx = resolveProfileContext(process.env, params);
-        const state = findRunningChildForSession(nativeId, profileCtx);
-        const sent = state
-          ? childNotify(state, "session/cancel", { ...params, sessionId: nativeId })
+        const route = resolveSessionRoute(params.sessionId, params);
+        const sent = route.state
+          ? childNotify(route.state, "session/cancel", { ...params, sessionId: route.nativeId })
           : false;
-        sendResult(id, { cancelled: sent, sessionId: toPrefixedId(nativeId) });
+        sendResult(id, { cancelled: sent, sessionId: route.externalId });
         break;
       }
       case "session/close": {
-        const nativeId = requireValidNativeId(params.sessionId);
-        const profileCtx = resolveProfileContext(process.env, params);
-        const state = findRunningChildForSession(nativeId, profileCtx);
-        sessionToProfileKey.delete(nativeId);
-        if (state && state.proc && !state.proc.killed && state.proc.exitCode === null) {
-          const res = await childRequest(state, "session/close", { ...params, sessionId: nativeId });
-          sendResult(id, { ...res, sessionId: toPrefixedId(nativeId) });
+        const route = resolveSessionRoute(params.sessionId, params);
+        unregisterSessionRoute(route.profileCtx.key, route.nativeId);
+        if (route.state) {
+          const res = await childRequest(route.state, "session/close", {
+            ...params,
+            sessionId: route.nativeId,
+          });
+          sendResult(id, { ...res, sessionId: route.externalId });
         } else {
-          sendResult(id, { closed: true, sessionId: toPrefixedId(nativeId) });
+          sendResult(id, { closed: true, sessionId: route.externalId });
         }
         break;
       }
@@ -1080,17 +1284,16 @@ if (isMain) {
       return;
     }
     if (msg.method === "session/cancel" && msg.id === undefined) {
-      const nativeId = toNativeId(String(msg.params?.sessionId || ""));
-      if (isValidNativeSessionId(nativeId)) {
-        try {
-          const profileCtx = resolveProfileContext(process.env, msg.params || {});
-          const state = findRunningChildForSession(nativeId, profileCtx);
-          if (state) {
-            childNotify(state, "session/cancel", { ...(msg.params || {}), sessionId: nativeId });
-          }
-        } catch {
-          // ignore malformed cancel notification
+      try {
+        const route = resolveSessionRoute(msg.params?.sessionId, msg.params || {});
+        if (route.state) {
+          childNotify(route.state, "session/cancel", {
+            ...(msg.params || {}),
+            sessionId: route.nativeId,
+          });
         }
+      } catch {
+        // ignore malformed or ambiguous cancel notification
       }
       return;
     }

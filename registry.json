@@ -157,8 +157,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/hermes-agent/adapter.mjs",
-          "sha256": "89159ac92d25ff9e65d3b03204c218ac4c9045a2ecbc46fa02b7f18e35b990c6",
-          "size": 35515
+          "sha256": "3538ae62c0c46c724b41ae5c6eed542f603c1937a25250e95007145fdb56d85f",
+          "size": 41811
         },
         {
           "path": "icon.svg",
