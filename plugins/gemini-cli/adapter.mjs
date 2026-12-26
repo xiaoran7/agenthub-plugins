@@ -278,7 +278,7 @@ function summarizeChat(parsed, mtimeMs) {
   };
 }
 
-async function discoverSessions() {
+export async function discoverSessions() {
   const resumable = Boolean(discoverGeminiBinary());
   const tmpRoot = path.join(geminiRoot(), "tmp");
   let projEntries;
@@ -337,7 +337,11 @@ async function discoverSessions() {
       } catch {
         summary = null;
       }
-      transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+      if (summary) {
+        transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+      } else {
+        transcriptSummaryCache.delete(fullPath);
+      }
     }
     if (!summary) return null;
     return { fullPath, cwd, summary };
@@ -388,7 +392,7 @@ async function discoverSessions() {
   return Array.from(seen.values()).sort((a, b) => (b.last_activity_at_ms || 0) - (a.last_activity_at_ms || 0));
 }
 
-async function loadHistory(sessionId) {
+export async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
   if (!nativeId) return [];
 
@@ -414,7 +418,11 @@ async function loadHistory(sessionId) {
       } catch {
         summary = null;
       }
-      transcriptSummaryCache.set(indexedPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+      if (summary) {
+        transcriptSummaryCache.set(indexedPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+      } else {
+        transcriptSummaryCache.delete(indexedPath);
+      }
       if (parsed && parsed.sessionId === nativeId) {
         target = parsed;
       } else if (summary?.sessionId) {
@@ -486,9 +494,13 @@ async function loadHistory(sessionId) {
         } catch {
           summary = null;
         }
-        transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
-        if (summary?.sessionId) {
-          sessionPathIndex.set(summary.sessionId, fullPath);
+        if (summary) {
+          transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+          if (summary.sessionId) {
+            sessionPathIndex.set(summary.sessionId, fullPath);
+          }
+        } else {
+          transcriptSummaryCache.delete(fullPath);
         }
         if (!target && parsed && parsed.sessionId === nativeId) {
           target = parsed;

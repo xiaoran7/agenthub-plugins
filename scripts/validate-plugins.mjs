@@ -588,6 +588,101 @@ try {
   } finally {
     fs.rmSync(concHome, { recursive: true, force: true });
   }
+  // Transient readFile EIO must not cache null summaries for unchanged mtime/size files
+  const retryHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-retry-"));
+  const prevGeminiHome = process.env.GEMINI_CLI_HOME;
+  const origReadFile = fs.promises.readFile;
+  try {
+    const retryChatsDir = path.join(retryHome, ".gemini", "tmp", "proj_retry", "chats");
+    fs.mkdirSync(retryChatsDir, { recursive: true });
+    const retryDiscoverFile = path.join(retryChatsDir, "session-retry-discover.json");
+    const retryHistoryFile = path.join(retryChatsDir, "session-retry-history.json");
+    fs.writeFileSync(
+      retryDiscoverFile,
+      JSON.stringify({
+        sessionId: "retry_disc",
+        messages: [{ type: "user", timestamp: "2026-11-20T00:00:00Z", content: "recovered discover" }],
+      }),
+    );
+    fs.writeFileSync(
+      retryHistoryFile,
+      JSON.stringify({
+        sessionId: "retry_hist",
+        messages: [{ type: "user", timestamp: "2026-11-20T00:00:01Z", content: "recovered history" }],
+      }),
+    );
+
+    const { discoverSessions: gemDiscoverSessions, loadHistory: gemLoadHistory } = await import(
+      pathToFileURL(path.join(rootDir, "plugins/gemini-cli/adapter.mjs")).href
+    );
+    process.env.GEMINI_CLI_HOME = retryHome;
+
+    // Reset any cached entries from prior imports
+    await gemDiscoverSessions();
+
+    const readCounts = new Map();
+    const failOnce = new Set([retryDiscoverFile, retryHistoryFile]);
+    fs.promises.readFile = async function patchedReadFile(filePath, ...rest) {
+      const key = String(filePath);
+      readCounts.set(key, (readCounts.get(key) || 0) + 1);
+      if (failOnce.has(key)) {
+        failOnce.delete(key);
+        const err = new Error("transient read failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origReadFile.call(this, filePath, ...rest);
+    };
+
+    // 1) Transient EIO during indexed loadHistory must not poison cache for subsequent discover/history
+    const histAfterIndexedEio = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(histAfterIndexedEio, []);
+    const histRecovered = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(histRecovered, [{ id: "gem_hist_1", type: "userMessage", text: "recovered history" }]);
+    assert.equal(readCounts.get(retryHistoryFile), 2);
+
+    // 2) Transient EIO during discoverSessions (after clearing cache via missing dir) must retry on next call
+    const emptyHome = path.join(retryHome, "nonexistent");
+    process.env.GEMINI_CLI_HOME = emptyHome;
+    assert.deepEqual(await gemDiscoverSessions(), []);
+    process.env.GEMINI_CLI_HOME = retryHome;
+    readCounts.clear();
+    failOnce.add(retryDiscoverFile);
+
+    const firstDisc = await gemDiscoverSessions();
+    assert.ok(!firstDisc.some((s) => s.id === "gemini_retry_disc"));
+    assert.equal(readCounts.get(retryDiscoverFile), 1);
+
+    const secondDisc = await gemDiscoverSessions();
+    assert.ok(secondDisc.some((s) => s.id === "gemini_retry_disc" && s.title === "recovered discover"));
+    assert.equal(readCounts.get(retryDiscoverFile), 2);
+
+    // 3) Once validly parsed, unchanged file hits summary cache without re-reading
+    const thirdDisc = await gemDiscoverSessions();
+    assert.ok(thirdDisc.some((s) => s.id === "gemini_retry_disc"));
+    assert.equal(readCounts.get(retryDiscoverFile), 2);
+
+    // 4) Cold loadHistory fallback scan transient EIO must not poison cache
+    process.env.GEMINI_CLI_HOME = emptyHome;
+    assert.deepEqual(await gemDiscoverSessions(), []);
+    process.env.GEMINI_CLI_HOME = retryHome;
+    readCounts.clear();
+    failOnce.add(retryHistoryFile);
+
+    const coldEioHist = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(coldEioHist, []);
+    assert.equal(readCounts.get(retryHistoryFile), 1);
+
+    const coldRetryHist = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(coldRetryHist, [{ id: "gem_hist_1", type: "userMessage", text: "recovered history" }]);
+    assert.equal(readCounts.get(retryHistoryFile), 2);
+  } finally {
+    fs.promises.readFile = origReadFile;
+    if (prevGeminiHome === undefined) delete process.env.GEMINI_CLI_HOME;
+    else process.env.GEMINI_CLI_HOME = prevGeminiHome;
+    fs.rmSync(retryHome, { recursive: true, force: true });
+  }
+
   console.log("PASS: gemini_cli async cache, history fallback & concurrent initialize tests");
 
   // 4. Version bump and Windows npm .cmd shim resolution checks
