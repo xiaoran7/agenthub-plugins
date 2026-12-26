@@ -879,6 +879,218 @@ try {
     rpcEvents.some((e) => e.method === "session/cancel" && e.sessionId === "csess_001"),
     "session/cancel must be forwarded with native sessionId",
   );
+
+  // 5e. Concurrent cold-start session/new regression: single initialize handshake,
+  // distinct sessionIds, retry after initialize failure, and fresh handshake after child exit
+  const fakeInitJs = path.join(fakeClineDir, "fake-cline-init.mjs");
+  fs.writeFileSync(
+    fakeInitJs,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'const logPath = process.env.FAKE_CLINE_LOG || "";',
+      'const initDelayMs = Number(process.env.FAKE_CLINE_INIT_DELAY_MS || "150");',
+      'const failFirstInit = process.env.FAKE_CLINE_FAIL_FIRST_INIT === "1";',
+      'const log = (entry) => { if (logPath) fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n"); };',
+      'const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+      'log({ event: "spawn", pid: process.pid, argv: process.argv.slice(2) });',
+      'let initAttempts = 0;',
+      'let initInFlight = false;',
+      'let initialized = false;',
+      'let nextSession = 1;',
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed.startsWith("{")) return;',
+      '  const msg = JSON.parse(trimmed);',
+      '  log({ event: "rpc", pid: process.pid, method: msg.method, id: msg.id });',
+      '  if (msg.method === "initialize") {',
+      '    if (initialized || initInFlight) {',
+      '      write({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "duplicate initialize" } });',
+      '      return;',
+      '    }',
+      '    initInFlight = true;',
+      '    initAttempts += 1;',
+      '    const shouldFail = failFirstInit && initAttempts === 1;',
+      '    setTimeout(() => {',
+      '      initInFlight = false;',
+      '      if (shouldFail) {',
+      '        write({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient_init_failure" } });',
+      '        return;',
+      '      }',
+      '      initialized = true;',
+      '      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0" } });',
+      '    }, initDelayMs);',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/new") {',
+      '    if (!initialized) {',
+      '      write({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "not_initialized" } });',
+      '      return;',
+      '    }',
+      '    const sessionId = `concurrent_${nextSession++}`;',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId } });',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/prompt") {',
+      '    const text = (msg.params?.prompt || []).map((p) => p?.text || "").join(" ");',
+      '    if (text.includes("EXIT_CHILD")) {',
+      '      process.exit(1);',
+      '    }',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
+      '  }',
+      '});',
+      '',
+    ].join("\n"),
+  );
+  const fakeInitBin =
+    process.platform === "win32"
+      ? path.join(fakeClineDir, "cline-init.cmd")
+      : path.join(fakeClineDir, "cline-init");
+  if (process.platform === "win32") {
+    fs.writeFileSync(fakeInitBin, `@ECHO off\r\n"${process.execPath}" "${fakeInitJs}" %*\r\n`);
+  } else {
+    fs.writeFileSync(fakeInitBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeInitJs}" "$@"\n`);
+    fs.chmodSync(fakeInitBin, 0o755);
+  }
+
+  const spawnInitAdapter = (extraEnv) => {
+    const proc = spawn(process.execPath, clineManifest.runtime.args, {
+      cwd: clinePluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CLINE_DATA_DIR: clineDataDir,
+        CLINE_BINARY: fakeInitBin,
+        ...extraEnv,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    let nextId = 1;
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+      }
+    });
+    const rpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+    return { proc, rpc };
+  };
+
+  // Case 1: Two concurrent cold-start session/new requests share one initialize handshake
+  const concurrentLogPath = path.join(tmpHome, "fake-cline-concurrent.log");
+  const concurrentHarness = spawnInitAdapter({
+    FAKE_CLINE_LOG: concurrentLogPath,
+    FAKE_CLINE_INIT_DELAY_MS: "150",
+    FAKE_CLINE_FAIL_FIRST_INIT: "0",
+  });
+  try {
+    const [resp1, resp2] = await Promise.all([
+      concurrentHarness.rpc("session/new", { cwd: "/tmp/cline-concurrent-1" }),
+      concurrentHarness.rpc("session/new", { cwd: "/tmp/cline-concurrent-2" }),
+    ]);
+    assert.equal(resp1.error, undefined, `first concurrent session/new failed: ${resp1.error?.message}`);
+    assert.equal(resp2.error, undefined, `second concurrent session/new failed: ${resp2.error?.message}`);
+    assert.ok(resp1.result?.sessionId?.startsWith("cline_concurrent_"));
+    assert.ok(resp2.result?.sessionId?.startsWith("cline_concurrent_"));
+    assert.notEqual(resp1.result.sessionId, resp2.result.sessionId);
+  } finally {
+    concurrentHarness.proc.kill();
+  }
+  const concurrentEvents = fs
+    .readFileSync(concurrentLogPath, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => JSON.parse(l));
+  assert.equal(
+    concurrentEvents.filter((e) => e.event === "spawn").length,
+    1,
+    "concurrent cold-start session/new must spawn only one child process",
+  );
+  assert.equal(
+    concurrentEvents.filter((e) => e.event === "rpc" && e.method === "initialize").length,
+    1,
+    "concurrent cold-start session/new must send initialize exactly once",
+  );
+  assert.equal(
+    concurrentEvents.filter((e) => e.event === "rpc" && e.method === "session/new").length,
+    2,
+    "concurrent cold-start session/new must forward both session/new requests",
+  );
+
+  // Case 2: Failed initialize cleans up shared Promise so retry succeeds; child exit re-initializes
+  const retryLogPath = path.join(tmpHome, "fake-cline-retry.log");
+  const retryHarness = spawnInitAdapter({
+    FAKE_CLINE_LOG: retryLogPath,
+    FAKE_CLINE_INIT_DELAY_MS: "80",
+    FAKE_CLINE_FAIL_FIRST_INIT: "1",
+  });
+  try {
+    const [fail1, fail2] = await Promise.all([
+      retryHarness.rpc("session/new", { cwd: "/tmp/cline-retry-1" }),
+      retryHarness.rpc("session/new", { cwd: "/tmp/cline-retry-2" }),
+    ]);
+    assert.equal(fail1.error?.code, -32000);
+    assert.match(String(fail1.error?.message || ""), /transient_init_failure/);
+    assert.equal(fail2.error?.code, -32000);
+    assert.match(String(fail2.error?.message || ""), /transient_init_failure/);
+
+    // Retry on the same child instance must re-send initialize and succeed
+    const retryOk = await retryHarness.rpc("session/new", { cwd: "/tmp/cline-retry-3" });
+    assert.equal(retryOk.error, undefined, `retry session/new failed: ${retryOk.error?.message}`);
+    assert.equal(retryOk.result?.sessionId, "cline_concurrent_1");
+
+    // Force child exit and verify subsequent session/new respawns and re-initializes cleanly
+    const exitResp = await retryHarness.rpc("session/prompt", {
+      sessionId: retryOk.result.sessionId,
+      prompt: [{ type: "text", text: "EXIT_CHILD" }],
+    });
+    assert.equal(exitResp.error?.code, -32000);
+    assert.match(String(exitResp.error?.message || ""), /cline_acp_exited/);
+
+    // Respawned child still has FAKE_CLINE_FAIL_FIRST_INIT=1, so first init on new child fails, then retry succeeds
+    const respawnFail = await retryHarness.rpc("session/new", { cwd: "/tmp/cline-respawn-1" });
+    assert.equal(respawnFail.error?.code, -32000);
+    assert.match(String(respawnFail.error?.message || ""), /transient_init_failure/);
+
+    const respawnOk = await retryHarness.rpc("session/new", { cwd: "/tmp/cline-respawn-2" });
+    assert.equal(respawnOk.error, undefined, `respawn retry session/new failed: ${respawnOk.error?.message}`);
+    assert.equal(respawnOk.result?.sessionId, "cline_concurrent_1");
+  } finally {
+    retryHarness.proc.kill();
+  }
+  const retryEvents = fs
+    .readFileSync(retryLogPath, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => JSON.parse(l));
+  assert.equal(
+    retryEvents.filter((e) => e.event === "spawn").length,
+    2,
+    "child exit must trigger respawn on subsequent request",
+  );
+  assert.equal(
+    retryEvents.filter((e) => e.event === "rpc" && e.method === "initialize").length,
+    4,
+    "each child instance should fail first init once and succeed on retry",
+  );
+  assert.equal(
+    retryEvents.filter((e) => e.event === "rpc" && e.method === "session/new").length,
+    2,
+    "only successful retries after initialize should forward session/new",
+  );
   console.log("PASS: cline_cli ACP plugin fixture, security, and fake-CLI tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

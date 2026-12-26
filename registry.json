@@ -42,8 +42,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/cline-cli/adapter.mjs",
-          "sha256": "9dfc9e5f64285c6eb6fd24d43da07a99157e3ad616abe3ee499ef0f3bf01e358",
-          "size": 36455
+          "sha256": "c755f66109d79ad0b8065fa73172fc65832aa3554668c26439cec2e787a57473",
+          "size": 37147
         },
         {
           "path": "icon.svg",

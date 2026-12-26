@@ -739,7 +739,8 @@ function sendError(id, code, message) {
 }
 
 let childProc = null;
-let childInitialized = false;
+let childInitProc = null;
+let childInitPromise = null;
 let childNextId = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
@@ -757,13 +758,15 @@ function ensureClineChild() {
   }
   assertSafeClineArgs(CLINE_ACP_ARGS);
   const spec = resolveSpawnSpec(bin, [...CLINE_ACP_ARGS]);
-  childProc = spawn(spec.command, spec.args, {
+  const proc = spawn(spec.command, spec.args, {
     stdio: ["pipe", "pipe", "ignore"],
     ...spec.options,
   });
-  childInitialized = false;
+  childProc = proc;
+  childInitProc = null;
+  childInitPromise = null;
 
-  const rl = readline.createInterface({ input: childProc.stdout, crlfDelay: Infinity });
+  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
@@ -807,38 +810,62 @@ function ensureClineChild() {
     }
   });
 
-  childProc.on("exit", () => {
-    for (const [, p] of childPending.entries()) {
-      p.reject(new Error("cline_acp_exited"));
+  proc.on("exit", () => {
+    if (childInitProc === proc) {
+      childInitProc = null;
+      childInitPromise = null;
     }
-    childPending.clear();
-    hostPermissions.clear();
-    sessionRuntimeState.clear();
-    childProc = null;
-    childInitialized = false;
+    if (childProc === proc) {
+      for (const [, p] of childPending.entries()) {
+        p.reject(new Error("cline_acp_exited"));
+      }
+      childPending.clear();
+      hostPermissions.clear();
+      sessionRuntimeState.clear();
+      childProc = null;
+    }
   });
 
-  return childProc;
+  return proc;
+}
+
+function childRequestOnProc(proc, method, params) {
+  const id = childNextId++;
+  return new Promise((resolve, reject) => {
+    childPending.set(String(id), { resolve, reject });
+    try {
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    } catch (err) {
+      childPending.delete(String(id));
+      reject(err);
+    }
+  });
 }
 
 function childRequest(method, params) {
   const proc = ensureClineChild();
-  const id = childNextId++;
-  return new Promise((resolve, reject) => {
-    childPending.set(String(id), { resolve, reject });
-    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-  });
+  return childRequestOnProc(proc, method, params);
 }
 
 async function ensureChildInit() {
-  ensureClineChild();
-  if (childInitialized) return;
-  await childRequest("initialize", {
+  const proc = ensureClineChild();
+  if (childInitProc === proc && childInitPromise) {
+    return childInitPromise;
+  }
+  const initPromise = childRequestOnProc(proc, "initialize", {
     protocolVersion: "1.0",
     clientInfo: { name: "AgentHub", version: "2.8.0" },
     clientCapabilities: {},
+  }).catch((err) => {
+    if (childInitProc === proc && childInitPromise === initPromise) {
+      childInitProc = null;
+      childInitPromise = null;
+    }
+    throw err;
   });
-  childInitialized = true;
+  childInitProc = proc;
+  childInitPromise = initPromise;
+  return initPromise;
 }
 
 async function applyModeBeforeTurnOne(nativeId, requestedMode) {
