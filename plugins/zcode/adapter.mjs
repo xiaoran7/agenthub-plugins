@@ -7,7 +7,40 @@ import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-zcode-acp";
 const PLUGIN_VERSION = "1.0.0";
-const REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const STDERR_CAPTURE_LIMIT = 4096;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
 
 let sqliteMod = null;
 async function loadSqlite() {
@@ -49,10 +82,29 @@ function resolveNodeExecutable() {
   return process.execPath || "node";
 }
 
-function resolveZcodeAppServerScript() {
+function inspectZcodeAppServerScript() {
   const override = (process.env.ZCODE_APP_SERVER_PATH || "").trim();
   if (override) {
-    return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          script: null,
+          error: `ZCODE_APP_SERVER_PATH points to a path that does not exist: ${override}. Update or unset ZCODE_APP_SERVER_PATH to use standard ZCode installation paths.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          script: null,
+          error: `ZCODE_APP_SERVER_PATH must point to a file, not a directory: ${override}. Update or unset ZCODE_APP_SERVER_PATH to use standard ZCode installation paths.`,
+        };
+      }
+      return { script: override, error: null };
+    } catch (err) {
+      return {
+        script: null,
+        error: `ZCODE_APP_SERVER_PATH cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset ZCODE_APP_SERVER_PATH and try again.`,
+      };
+    }
   }
   const home = homeDir();
   const candidates = [
@@ -65,10 +117,17 @@ function resolveZcodeAppServerScript() {
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      return candidate;
+      return { script: candidate, error: null };
     }
   }
-  return null;
+  return {
+    script: null,
+    error: "ZCode app-server script (zcode.cjs) was not found in standard installation paths. Install ZCode or set ZCODE_APP_SERVER_PATH to zcode.cjs.",
+  };
+}
+
+function resolveZcodeAppServerScript() {
+  return inspectZcodeAppServerScript().script;
 }
 
 function readZcodeConfigJson() {
@@ -455,18 +514,73 @@ const promptWaiters = new Map();
 const hostPendingPermissions = new Map();
 const sessionCwds = new Map();
 
+function formatZcodeSpawnError(nodeBin, script, err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES") {
+    return new Error(
+      `Failed to launch ZCode app-server (${nodeBin} ${script}): permission denied (EACCES). Ensure the Node executable is runnable or check NODE_BINARY and ZCODE_APP_SERVER_PATH.`,
+    );
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  return new Error(
+    `Failed to launch ZCode app-server (${nodeBin} ${script}): ${detail}. Verify NODE_BINARY and ZCODE_APP_SERVER_PATH point to valid files.`,
+  );
+}
+
+function formatZcodeExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const stderrPart = stderrText ? ` Stderr: ${stderrText}` : "";
+  return new Error(
+    `ZCode app-server process ${status}.${stderrPart} Verify your ZCode installation or run ZCode locally to check configuration.`,
+  );
+}
+
 function ensureZcodeChild() {
-  if (zcodeChild && !zcodeChild.killed && zcodeChild.exitCode === null) {
+  if (zcodeChild && !zcodeChild.killed && zcodeChild.exitCode === null && zcodeChild.signalCode === null) {
     return zcodeChild;
   }
-  const script = resolveZcodeAppServerScript();
+  const { script, error } = inspectZcodeAppServerScript();
   if (!script) {
-    throw new Error("zcode_not_available");
+    throw new Error(error);
   }
-  const child = spawn(resolveNodeExecutable(), [script, "app-server"], {
-    stdio: ["pipe", "pipe", "ignore"],
+  const nodeBin = resolveNodeExecutable();
+  const child = spawn(nodeBin, [script, "app-server"], {
+    stdio: ["pipe", "pipe", "pipe"],
   });
   zcodeChild = child;
+
+  const stderrCollector = createStderrCollector();
+  if (child.stderr) {
+    child.stderr.on("data", (chunk) => stderrCollector.append(chunk));
+  }
+  if (child.stdin) {
+    child.stdin.on("error", () => {
+      // Handled by child error/close listeners
+    });
+  }
+
+  let closed = false;
+  const failAllForChild = (err) => {
+    for (const [reqId, p] of zcodePending.entries()) {
+      if (p.child !== child) continue;
+      zcodePending.delete(reqId);
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    for (const [sid, w] of promptWaiters.entries()) {
+      if (w.child !== child) continue;
+      promptWaiters.delete(sid);
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+    if (zcodeChild === child) {
+      hostPendingPermissions.clear();
+      zcodeChild = null;
+    }
+  };
+
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -483,7 +597,12 @@ function ensureZcodeChild() {
         zcodePending.delete(String(msg.id));
         clearTimeout(pending.timer);
         if (msg.error) {
-          pending.reject(new Error(msg.error.message || "zcode_protocol_error"));
+          pending.reject(
+            new Error(
+              msg.error.message ||
+                "ZCode app-server returned an unspecified protocol error. Check ZCode logs or restart the session.",
+            ),
+          );
         } else {
           pending.resolve(msg.result ?? null);
         }
@@ -492,18 +611,15 @@ function ensureZcodeChild() {
     }
     handleZcodeInbound(msg);
   });
-  child.on("exit", () => {
-    for (const [, p] of zcodePending.entries()) {
-      clearTimeout(p.timer);
-      p.reject(new Error("zcode_process_exited"));
-    }
-    zcodePending.clear();
-    for (const [, w] of promptWaiters.entries()) {
-      clearTimeout(w.timer);
-      w.reject(new Error("zcode_process_exited"));
-    }
-    promptWaiters.clear();
-    if (zcodeChild === child) zcodeChild = null;
+  child.on("error", (err) => {
+    if (closed) return;
+    closed = true;
+    failAllForChild(formatZcodeSpawnError(nodeBin, script, err));
+  });
+  child.on("close", (code, signal) => {
+    if (closed) return;
+    closed = true;
+    failAllForChild(formatZcodeExitError(code, signal, stderrCollector.getText()));
   });
   return child;
 }
@@ -511,13 +627,29 @@ function ensureZcodeChild() {
 function zcodeRequest(method, params) {
   const child = ensureZcodeChild();
   const id = String(zcodeNextId++);
+  const timeoutMs = resolveTimeoutMs("ZCODE_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
+      if (!zcodePending.has(id)) return;
       zcodePending.delete(id);
-      reject(new Error(`zcode_timeout: ${method}`));
-    }, REQUEST_TIMEOUT_MS);
-    zcodePending.set(id, { resolve, reject, timer });
-    child.stdin.write(JSON.stringify({ method, id, params }) + "\n");
+      reject(
+        new Error(
+          `ZCode app-server request '${method}' timed out after ${formatDuration(timeoutMs)}. Verify ZCode is installed and responsive, then try again.`,
+        ),
+      );
+    }, timeoutMs);
+    zcodePending.set(id, { resolve, reject, timer, child });
+    try {
+      child.stdin.write(JSON.stringify({ method, id, params }) + "\n");
+    } catch (err) {
+      zcodePending.delete(id);
+      clearTimeout(timer);
+      reject(
+        new Error(
+          `Failed to send '${method}' request to ZCode app-server: ${err instanceof Error ? err.message : String(err)}. Retry or restart the session.`,
+        ),
+      );
+    }
   });
 }
 
@@ -671,13 +803,13 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const script = resolveZcodeAppServerScript();
+        const { script, error } = inspectZcodeAppServerScript();
         const dbPath = discoverZcodeDatabase();
         sendResult(id, {
           available: Boolean(script),
           binary_path: script || dbPath || null,
           version: script ? "app-server" : null,
-          error: script ? null : "zcode.cjs 未在本机常见安装路径找到",
+          error: script ? null : error,
         });
         break;
       }
@@ -701,7 +833,11 @@ async function handleRequest(msg) {
           workspace: { workspacePath: cwd, workspaceKey: cwd },
         });
         const nativeId = res?.session?.sessionId;
-        if (!nativeId) throw new Error("zcode_missing_session_id");
+        if (!nativeId) {
+          throw new Error(
+            "ZCode app-server created a session without returning a sessionId. Update ZCode or restart the app-server and try again.",
+          );
+        }
         sessionCwds.set(nativeId, cwd);
         await zcodeRequest("session/subscribe", {
           sessionId: nativeId,
@@ -741,14 +877,30 @@ async function handleRequest(msg) {
           deliveryKind: "desktop-continuous",
         }).catch(() => {});
         await syncWorkspaceRegistry(cwd);
+        const child = ensureZcodeChild();
+        const promptTimeoutMs = resolveTimeoutMs("ZCODE_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS);
         const turnPromise = new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             promptWaiters.delete(nativeId);
-            reject(new Error("zcode_prompt_timeout"));
-          }, 600_000);
-          promptWaiters.set(nativeId, { resolve, reject, timer });
+            reject(
+              new Error(
+                `ZCode prompt timed out after ${formatDuration(promptTimeoutMs)}. Check whether ZCode is waiting for input or sign-in, then try again.`,
+              ),
+            );
+          }, promptTimeoutMs);
+          promptWaiters.set(nativeId, { resolve, reject, timer, child });
         });
-        await zcodeRequest("session/send", { sessionId: nativeId, content: text });
+        turnPromise.catch(() => {});
+        try {
+          await zcodeRequest("session/send", { sessionId: nativeId, content: text });
+        } catch (err) {
+          const waiter = promptWaiters.get(nativeId);
+          if (waiter) {
+            promptWaiters.delete(nativeId);
+            clearTimeout(waiter.timer);
+          }
+          throw err;
+        }
         const outcome = await turnPromise;
         sendResult(id, outcome);
         break;

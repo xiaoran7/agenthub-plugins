@@ -8,6 +8,39 @@ import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-grok-build-acp";
 const PLUGIN_VERSION = "1.0.1";
+const STDERR_CAPTURE_LIMIT = 4096;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
 
 function homeDir() {
   return process.env.USERPROFILE || process.env.HOME || os.homedir();
@@ -109,10 +142,29 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-function discoverGrokBinary() {
+function inspectGrokBinary() {
   const override = (process.env.GROK_BINARY || "").trim();
   if (override) {
-    return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `GROK_BINARY points to a path that does not exist: ${override}. Update or unset GROK_BINARY to use default Grok CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `GROK_BINARY must point to a file, not a directory: ${override}. Update or unset GROK_BINARY to use default Grok CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `GROK_BINARY cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset GROK_BINARY and try again.`,
+      };
+    }
   }
   const home = homeDir();
   const candidates = [
@@ -122,17 +174,24 @@ function discoverGrokBinary() {
     path.join(home, "AppData", "Roaming", "npm", "grok.cmd"),
   ];
   for (const c of candidates) {
-    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) return { binary: c, error: null };
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `grok${ext}`);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return { binary: full, error: null };
     }
   }
-  return null;
+  return {
+    binary: null,
+    error: "Grok CLI was not found in PATH or ~/.local/bin. Install the Grok CLI or set GROK_BINARY to its executable path.",
+  };
+}
+
+function discoverGrokBinary() {
+  return inspectGrokBinary().binary;
 }
 
 function readJsonSafe(filePath) {
@@ -163,6 +222,7 @@ function discoverSessions() {
     }
   }
 
+  const hasBinary = Boolean(discoverGrokBinary());
   const out = [];
   for (const group of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
     if (!group.isDirectory()) continue;
@@ -195,7 +255,7 @@ function discoverSessions() {
         title: typeof summary.generated_title === "string" ? summary.generated_title.trim().slice(0, 160) : null,
         model: summary.current_model_id || null,
         last_activity_at_ms: timeMs,
-        resumable: true,
+        resumable: hasBinary,
         status: { type: activeSet.has(rawId) ? "running" : "idle" },
       });
     }
@@ -351,13 +411,36 @@ function sendUpdate(sessionId, update) {
 
 const sessionState = new Map();
 
+function formatGrokSpawnError(binary, err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES") {
+    return new Error(
+      `Failed to launch Grok CLI (${binary}): permission denied (EACCES). Ensure the binary is executable (for example, chmod +x) or update GROK_BINARY.`,
+    );
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  return new Error(
+    `Failed to launch Grok CLI (${binary}): ${detail}. Verify that the Grok CLI is installed and GROK_BINARY points to a valid executable.`,
+  );
+}
+
+function formatGrokExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const stderrPart = stderrText ? ` Stderr: ${stderrText}` : "";
+  return new Error(
+    `Grok CLI ${status}.${stderrPart} Run 'grok' in a terminal to check your installation or authentication.`,
+  );
+}
+
 function runGrokPrompt(nativeId, text, meta) {
   if (!isValidNativeSessionId(nativeId)) {
     return Promise.reject(new Error("Invalid sessionId"));
   }
-  const binary = discoverGrokBinary();
+  const { binary, error } = inspectGrokBinary();
   if (!binary) {
-    return Promise.reject(new Error("grok CLI 未找到，请先安装并配置在 PATH 或 ~/.local/bin"));
+    return Promise.reject(new Error(error));
   }
   const st = sessionState.get(nativeId) || { cwd: ".", isNew: false };
   const tmpFile = path.join(os.tmpdir(), `agenthub_grok_prompt_${crypto.randomUUID()}.txt`);
@@ -367,9 +450,21 @@ function runGrokPrompt(nativeId, text, meta) {
     : ["--resume", nativeId, "--prompt-file", tmpFile, "--output-format", "streaming-json"];
   const model = meta?.model || st.model;
   if (model) args.push("--model", String(model));
+  const promptTimeoutMs = resolveTimeoutMs("GROK_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS);
 
   return new Promise((resolve, reject) => {
-    const spawnSpec = resolveSpawnSpec(binary, args);
+    let spawnSpec;
+    try {
+      spawnSpec = resolveSpawnSpec(binary, args);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore
+      }
+      reject(err);
+      return;
+    }
     const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: st.cwd && fs.existsSync(st.cwd) ? st.cwd : undefined,
       stdio: ["ignore", "pipe", "pipe"],
@@ -379,10 +474,10 @@ function runGrokPrompt(nativeId, text, meta) {
     st.cancelled = false;
     sessionState.set(nativeId, st);
 
-    let stderrBuf = "";
-    child.stderr.on("data", (chunk) => {
-      if (stderrBuf.length < 4096) stderrBuf += chunk.toString("utf8");
-    });
+    const stderrCollector = createStderrCollector();
+    if (child.stderr) {
+      child.stderr.on("data", (chunk) => stderrCollector.append(chunk));
+    }
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
@@ -415,7 +510,14 @@ function runGrokPrompt(nativeId, text, meta) {
       }
     });
 
+    let settled = false;
+    let timer = null;
+
     const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       try {
         fs.unlinkSync(tmpFile);
       } catch {
@@ -424,12 +526,32 @@ function runGrokPrompt(nativeId, text, meta) {
       if (st.child === child) st.child = null;
     };
 
-    child.on("error", (err) => {
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (!child.killed) child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
       cleanup();
-      reject(err);
+      reject(
+        new Error(
+          `Grok CLI prompt timed out after ${formatDuration(promptTimeoutMs)}. Run 'grok' in a terminal to complete sign-in or verify the CLI is responsive.`,
+        ),
+      );
+    }, promptTimeoutMs);
+
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(formatGrokSpawnError(binary, err));
     });
 
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       st.isNew = false;
       if (st.cancelled) {
@@ -437,7 +559,7 @@ function runGrokPrompt(nativeId, text, meta) {
       } else if (code === 0) {
         resolve({ stopReason: "end_turn" });
       } else {
-        reject(new Error(stderrBuf.trim() || `grok exited with code ${code}`));
+        reject(formatGrokExitError(code, signal, stderrCollector.getText()));
       }
     });
   });
@@ -464,7 +586,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const binary = discoverGrokBinary();
+        const { binary, error } = inspectGrokBinary();
         let version = null;
         if (binary) {
           const probeSpec = resolveSpawnSpec(binary, ["--version"]);
@@ -475,7 +597,7 @@ async function handleRequest(msg) {
           available: Boolean(binary),
           binary_path: binary,
           version,
-          error: binary ? null : "grok CLI 未在 PATH 或 ~/.local/bin 中找到",
+          error: binary ? null : error,
         });
         break;
       }

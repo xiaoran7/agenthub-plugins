@@ -38,6 +38,10 @@ async function callAdapterRaw(pluginDir, envOverrides, requests) {
   });
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   const pending = new Map();
+  let adapterStderr = "";
+  child.stderr.on("data", (chunk) => {
+    if (adapterStderr.length < 4096) adapterStderr += chunk.toString("utf8");
+  });
   let nextId = 1;
   rl.on("line", (line) => {
     const t = line.trim();
@@ -49,10 +53,20 @@ async function callAdapterRaw(pluginDir, envOverrides, requests) {
       p.resolve(msg);
     }
   });
+  child.on("exit", (code, signal) => {
+    for (const [, p] of pending.entries()) {
+      p.reject(
+        new Error(
+          `Adapter exited unexpectedly (code=${code}, signal=${signal}): ${adapterStderr.trim()}`,
+        ),
+      );
+    }
+    pending.clear();
+  });
   const rpc = (method, params = {}) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const id = nextId++;
-      pending.set(id, { resolve });
+      pending.set(id, { resolve, reject });
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
 
@@ -397,6 +411,240 @@ try {
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
   console.log("PASS: Windows .cmd npm shim resolver tests");
+
+  // 5. Child process & probe diagnostics hardening tests
+  const diagDir = path.join(tmpHome, "diag-fixtures");
+  fs.mkdirSync(diagDir, { recursive: true });
+  const missingGeminiPath = path.join(diagDir, "missing-gemini-bin");
+  const missingGrokPath = path.join(diagDir, "missing-grok-bin");
+  const missingZcodePath = path.join(diagDir, "missing-zcode.cjs");
+
+  // 5a. Invalid override probes (missing path and directory path)
+  const [gemProbeMissing] = await callAdapter(
+    path.join(rootDir, "plugins/gemini-cli"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: missingGeminiPath },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(gemProbeMissing.available, false);
+  assert.equal(gemProbeMissing.binary_path, null);
+  assert.equal(gemProbeMissing.version, null);
+  assert.ok(gemProbeMissing.error.includes("GEMINI_BINARY"));
+  assert.ok(gemProbeMissing.error.includes(missingGeminiPath));
+
+  const [gemProbeDir] = await callAdapter(
+    path.join(rootDir, "plugins/gemini-cli"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: diagDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(gemProbeDir.available, false);
+  assert.ok(gemProbeDir.error.includes("GEMINI_BINARY"));
+  assert.ok(gemProbeDir.error.includes(diagDir));
+
+  const [grokProbeMissing] = await callAdapter(
+    path.join(rootDir, "plugins/grok-build"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: missingGrokPath },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(grokProbeMissing.available, false);
+  assert.equal(grokProbeMissing.binary_path, null);
+  assert.equal(grokProbeMissing.version, null);
+  assert.ok(grokProbeMissing.error.includes("GROK_BINARY"));
+  assert.ok(grokProbeMissing.error.includes(missingGrokPath));
+
+  const [zcodeProbeMissing] = await callAdapter(
+    path.join(rootDir, "plugins/zcode"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath, ZCODE_APP_SERVER_PATH: missingZcodePath },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(zcodeProbeMissing.available, false);
+  assert.equal(zcodeProbeMissing.version, null);
+  assert.ok(zcodeProbeMissing.error.includes("ZCODE_APP_SERVER_PATH"));
+  assert.ok(zcodeProbeMissing.error.includes(missingZcodePath));
+  console.log("PASS: invalid override probe diagnostics tests");
+
+  // 5b. grok-build resumable gating when grok is missing vs present
+  const [grokDiscMissing] = await callAdapter(
+    path.join(rootDir, "plugins/grok-build"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      GROK_HOME: path.join(tmpHome, ".grok"),
+      GROK_BINARY: "",
+      PATH: "",
+    },
+    [["agenthub/discover", {}]],
+  );
+  assert.equal(grokDiscMissing.sessions.length, 1);
+  assert.equal(grokDiscMissing.sessions[0].resumable, false);
+
+  const existingGrokStub = path.join(diagDir, "grok-stub");
+  fs.writeFileSync(existingGrokStub, "#!/bin/sh\nexit 0\n");
+  const [grokDiscPresent] = await callAdapter(
+    path.join(rootDir, "plugins/grok-build"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      GROK_HOME: path.join(tmpHome, ".grok"),
+      GROK_BINARY: existingGrokStub,
+      PATH: "",
+    },
+    [["agenthub/discover", {}]],
+  );
+  assert.equal(grokDiscPresent.sessions.length, 1);
+  assert.equal(grokDiscPresent.sessions[0].resumable, true);
+  console.log("PASS: grok_build resumable gating tests");
+
+  // 5c. Spawn EACCES handling (no uncaught crash; adapter stays responsive)
+  if (process.platform !== "win32") {
+    const nonExecFile = path.join(diagDir, "non-exec-bin");
+    fs.writeFileSync(nonExecFile, "#!/bin/sh\necho should-not-run\n");
+    fs.chmodSync(nonExecFile, 0o644);
+    const dummyZcodeScript = path.join(diagDir, "dummy-zcode.cjs");
+    fs.writeFileSync(dummyZcodeScript, "process.exit(0);\n");
+
+    const [gemEacces, gemAlive] = await callAdapterRaw(
+      path.join(rootDir, "plugins/gemini-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: nonExecFile },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.equal(gemEacces.error?.code, -32000);
+    assert.match(gemEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(gemEacces.error?.message?.includes(nonExecFile));
+    assert.equal(gemAlive.result?.protocolVersion, "1.0");
+
+    const [zcodeEacces, zcodeAlive] = await callAdapterRaw(
+      path.join(rootDir, "plugins/zcode"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        ZCODE_DB: dbPath,
+        NODE_BINARY: nonExecFile,
+        ZCODE_APP_SERVER_PATH: dummyZcodeScript,
+      },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.equal(zcodeEacces.error?.code, -32000);
+    assert.match(zcodeEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.equal(zcodeAlive.result?.protocolVersion, "1.0");
+
+    const [grokNewForEacces, grokEacces, grokAlive] = await callAdapterRaw(
+      path.join(rootDir, "plugins/grok-build"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: nonExecFile },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "hello" }] }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.ok(grokNewForEacces.result?.sessionId);
+    assert.equal(grokEacces.error?.code, -32000);
+    assert.match(grokEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(grokEacces.error?.message?.includes(nonExecFile));
+    assert.equal(grokAlive.result?.protocolVersion, "1.0");
+    console.log("PASS: spawn EACCES handling tests");
+  }
+
+  // 5d. Non-zero exit with stderr capture (bounded at 4 KiB)
+  const failingScript = path.join(diagDir, "fail-stderr.mjs");
+  fs.writeFileSync(
+    failingScript,
+    `#!${process.execPath}\nprocess.stderr.write("AUTH_REQUIRED_MARKER: please login\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
+  );
+  if (process.platform !== "win32") fs.chmodSync(failingScript, 0o755);
+
+  const [zcodeExitErr] = await callAdapterRaw(
+    path.join(rootDir, "plugins/zcode"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath, ZCODE_APP_SERVER_PATH: failingScript },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assert.equal(zcodeExitErr.error?.code, -32000);
+  assert.ok(zcodeExitErr.error?.message?.includes("code 1"));
+  assert.ok(zcodeExitErr.error?.message?.includes("AUTH_REQUIRED_MARKER: please login"));
+  assert.ok(!zcodeExitErr.error?.message?.includes("zcode_process_exited"));
+  assert.ok((zcodeExitErr.error?.message || "").length < 4600);
+
+  if (process.platform !== "win32") {
+    const [gemExitErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/gemini-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: failingScript },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assert.equal(gemExitErr.error?.code, -32000);
+    assert.ok(gemExitErr.error?.message?.includes("code 1"));
+    assert.ok(gemExitErr.error?.message?.includes("AUTH_REQUIRED_MARKER: please login"));
+    assert.ok(!gemExitErr.error?.message?.includes("gemini_acp_exited"));
+    assert.ok((gemExitErr.error?.message || "").length < 4600);
+
+    const [grokExitErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/grok-build"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: failingScript },
+      [["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "hi" }] }]],
+    );
+    assert.equal(grokExitErr.error?.code, -32000);
+    assert.ok(grokExitErr.error?.message?.includes("code 1"));
+    assert.ok(grokExitErr.error?.message?.includes("AUTH_REQUIRED_MARKER: please login"));
+    assert.ok((grokExitErr.error?.message || "").length < 4600);
+  }
+  console.log("PASS: non-zero exit stderr diagnostics tests");
+
+  // 5e. Bounded request & prompt timeouts
+  const hangingScript = path.join(diagDir, "hang.mjs");
+  fs.writeFileSync(hangingScript, `#!${process.execPath}\nsetInterval(() => {}, 60_000);\n`);
+  if (process.platform !== "win32") fs.chmodSync(hangingScript, 0o755);
+
+  const [zcodeTimeoutErr] = await callAdapterRaw(
+    path.join(rootDir, "plugins/zcode"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      ZCODE_DB: dbPath,
+      ZCODE_APP_SERVER_PATH: hangingScript,
+      ZCODE_REQUEST_TIMEOUT_MS: "150",
+    },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assert.equal(zcodeTimeoutErr.error?.code, -32000);
+  assert.match(zcodeTimeoutErr.error?.message || "", /timed out/i);
+  assert.ok(!zcodeTimeoutErr.error?.message?.includes("zcode_timeout"));
+
+  if (process.platform !== "win32") {
+    const [gemTimeoutErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/gemini-cli"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        GEMINI_CLI_HOME: tmpHome,
+        GEMINI_BINARY: hangingScript,
+        GEMINI_ACP_REQUEST_TIMEOUT_MS: "150",
+      },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assert.equal(gemTimeoutErr.error?.code, -32000);
+    assert.match(gemTimeoutErr.error?.message || "", /timed out/i);
+    assert.match(gemTimeoutErr.error?.message || "", /gemini/i);
+
+    const [grokTimeoutErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/grok-build"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        GROK_HOME: path.join(tmpHome, ".grok"),
+        GROK_BINARY: hangingScript,
+        GROK_PROMPT_TIMEOUT_MS: "150",
+      },
+      [["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "hi" }] }]],
+    );
+    assert.equal(grokTimeoutErr.error?.code, -32000);
+    assert.match(grokTimeoutErr.error?.message || "", /timed out/i);
+    assert.match(grokTimeoutErr.error?.message || "", /grok/i);
+  }
+  console.log("PASS: bounded request and prompt timeout tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }
