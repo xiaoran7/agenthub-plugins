@@ -13,6 +13,9 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
+| `opencode` | [OpenCode](plugins/opencode) | `opencode_` | discover, launch, resume, models, history, approvals |
+
+> **OpenCode (`opencode`)**: Connects to upstream [`anomalyco/opencode`](https://github.com/anomalyco/opencode) via its native `opencode acp` stdio server. Supports `OPENCODE_BINARY` path overrides, `opencode_cli` alias routing, integer ACP `protocolVersion: 1` translation, ACP-backed session discovery/history/models, and bidirectional `once`/`always`/`reject` permission approvals.
 
 ## Plugin Manifest v1 (`plugin.json`)
 

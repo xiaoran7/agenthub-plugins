@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added & Changed
+
+- **`opencode` (`plugins/opencode`)**：新增原生 [OpenCode](https://github.com/anomalyco/opencode) ACP 适配插件（`id: "opencode"`、`session_prefix: "opencode_"`、`aliases: ["opencode_cli"]`），支持 `OPENCODE_BINARY` / PATH 探测、Windows `.cmd`/`.bat` shim 解析、AgentHub `"1.0"` 与 `opencode acp` 整数 `protocolVersion: 1` 协议转换、流式 `session/update` 前缀重写、`session/cancel`、`session/load` / `session/resume`、`session/request_permission`（`once` / `always` / `reject`）双向审批，以及基于 ACP 的 `agenthub/discover`、`agenthub/history` 与 `agenthub/models`；并在 `scripts/validate-plugins.mjs` 中补充隔离的 fake-CLI 协议回归测试。
+- **`zcode` (`plugins/zcode`)**：从 `plugin.json` 的 `aliases` 中移除 `"opencode"` 并将 `description` 更新为仅支持 ZCode，消除与独立 `opencode` 插件的路由冲突。
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。

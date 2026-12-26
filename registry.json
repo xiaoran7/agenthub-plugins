@@ -117,12 +117,68 @@
       ]
     },
     {
+      "id": "opencode",
+      "name": "OpenCode",
+      "display_name": "OpenCode",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "OpenCode 原生 ACP 适配插件，支持 opencode acp 会话发现、历史回放、模型列表与双向权限审批",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/opencode",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "opencode_",
+      "icon": "icon.svg",
+      "aliases": [
+        "opencode_cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "opencode"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/opencode/adapter.mjs",
+          "sha256": "c97f90346fc6dc0f416a42f4b7567b3dc42f35c62d963a81329a1551bcaf7bd6",
+          "size": 24568
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/opencode/icon.svg",
+          "sha256": "d802365227194bf0c4cd5401c6031b5dfbf1de58c17279b6236f975a824369bb",
+          "size": 369
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/opencode/plugin.json",
+          "sha256": "a7e57045baa12c0afa94f3bf69b5ec11f059e37c41dbc2bc41f2df7b1fdbc49b",
+          "size": 857
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",
       "version": "1.0.1",
       "category": "agent",
-      "description": "ZCode / OpenCode ACP 适配插件，支持本地 SQLite 会话发现、历史回放、模型列表与双向审批",
+      "description": "ZCode ACP 适配插件，支持本地 SQLite 会话发现、历史回放、模型列表与双向审批",
       "author": "Tanner",
       "license": "MIT",
       "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/zcode",
@@ -134,7 +190,6 @@
       ],
       "icon": "icon.png",
       "aliases": [
-        "opencode",
         "z_code"
       ],
       "capabilities": {
@@ -174,8 +229,8 @@
         {
           "path": "plugin.json",
           "url": "plugins/zcode/plugin.json",
-          "sha256": "4423e20aab9b3693bd9b2117d2c48671a61a05743a0a11c12c0774a744f8c9d0",
-          "size": 938
+          "sha256": "c4ac9d2f546a94604b4443f54f2bd69eeb8580d783295900e1293242aab0b1ed",
+          "size": 911
         }
       ]
     }
