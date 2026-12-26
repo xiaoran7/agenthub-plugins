@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`copilot_cli` (`plugins/copilot-cli`)**: Added zero-dependency GitHub Copilot CLI ACP stdio plugin (`session_prefix: "copilot_"`, aliases `copilot`, `github_copilot`, `github-copilot`, verified capabilities `launch` and `approvals`) targeting upstream `@github/copilot@1.0.129`.
+  - Implemented `agenthub/probe` with `COPILOT_AUTO_UPDATE=false`, `COPILOT_CLI_BIN`/PATH/Windows `.cmd` shim discovery, `--acp --stdio` verification (with `--acp` fallback for older CLIs), and actionable missing-binary and `copilot login` diagnostics.
+  - Bridged `initialize` (integer `protocolVersion: 1`), `session/new` (mapping JSON-RPC `-32000` `Authentication required` to `copilot login` guidance), `session/prompt` streaming (`session/update`), `session/cancel`, and numeric-zero-safe (`id === 0`) bidirectional `session/request_permission` handling that preserves the child process and session map after permission refusals.
+  - Extended `scripts/validate-plugins.mjs` with isolated fake-CLI tests (missing binary, unauthenticated `-32000`, two-turn streaming + `session/cancel`, `id: 0` permission refusal + continuation, `--stdio` fallback, and Windows `copilot.cmd` -> `npm-loader.js` shim resolution) and regenerated `registry.json`.
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
