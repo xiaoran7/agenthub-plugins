@@ -29,7 +29,7 @@ for (const plugin of registry.plugins) {
 }
 console.log("PASS: registry.json SHA-256 & manifest validation");
 
-async function callAdapterRaw(pluginDir, envOverrides, requests) {
+function startAdapterSession(pluginDir, envOverrides) {
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
   const child = spawn(process.execPath, manifest.runtime.args, {
     cwd: pluginDir,
@@ -49,21 +49,34 @@ async function callAdapterRaw(pluginDir, envOverrides, requests) {
       p.resolve(msg);
     }
   });
-  const rpc = (method, params = {}) =>
+  const rpcRaw = (method, params = {}) =>
     new Promise((resolve) => {
       const id = nextId++;
       pending.set(id, { resolve });
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
+  const rpc = async (method, params = {}) => {
+    const msg = await rpcRaw(method, params);
+    if (msg.error) throw new Error(msg.error.message);
+    return msg.result;
+  };
+  const close = () => {
+    rl.close();
+    child.kill();
+  };
+  return { rpc, rpcRaw, close };
+}
 
+async function callAdapterRaw(pluginDir, envOverrides, requests) {
+  const session = startAdapterSession(pluginDir, envOverrides);
   try {
     const results = [];
     for (const [method, params] of requests) {
-      results.push(await rpc(method, params));
+      results.push(await session.rpcRaw(method, params));
     }
     return results;
   } finally {
-    child.kill();
+    session.close();
   }
 }
 
@@ -360,6 +373,194 @@ try {
   assert.equal(mModels.models[0].id, "gemini-2.5-pro");
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
+
+  // 3b. Gemini CLI async cache, invalidation, history fallback, and concurrent initialize tests
+  const gemProj2Dir = path.join(tmpHome, ".gemini", "tmp", "hash2");
+  const gemChats2Dir = path.join(gemProj2Dir, "chats");
+  fs.mkdirSync(gemChats2Dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpHome, ".gemini", "projects.json"),
+    JSON.stringify({ projects: { "/tmp/gemproj2": "hash2" } }),
+  );
+  const gemSess2Path = path.join(gemChats2Dir, "session-002.json");
+  fs.writeFileSync(
+    gemSess2Path,
+    JSON.stringify({
+      sessionId: "gem_def",
+      messages: [
+        { type: "user", timestamp: "2026-11-20T00:00:05Z", content: "second session" },
+        {
+          type: "gemini",
+          timestamp: "2026-11-20T00:00:06Z",
+          model: "gemini-2.5-pro",
+          content: "second reply",
+          tokens: { input: 80, cached: 10, output: 20, thoughts: 0 },
+        },
+      ],
+    }),
+  );
+  // Malformed transcript must be safely ignored without failing discovery or history
+  fs.writeFileSync(path.join(gemChatsDir, "session-corrupt.json"), "{not valid json");
+
+  const gemEnv = { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome };
+  const gemSession = startAdapterSession(path.join(rootDir, "plugins/gemini-cli"), gemEnv);
+  try {
+    const d1 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d1.sessions.map((s) => s.id),
+      ["gemini_gem_def", "gemini_gem_abc"],
+    );
+    assert.equal(d1.sessions[0].cwd, "/tmp/gemproj2");
+    assert.equal(d1.sessions[1].cwd, "/tmp/gemproj");
+
+    // Repeat discover cache hit must still compute fresh cwd from .project_root and projects.json
+    fs.writeFileSync(path.join(gemProjDir, ".project_root"), "/tmp/gemproj-updated");
+    fs.writeFileSync(
+      path.join(tmpHome, ".gemini", "projects.json"),
+      JSON.stringify({ projects: { "/tmp/gemproj2-updated": "hash2" } }),
+    );
+    const d2 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d2.sessions.map((s) => s.id),
+      ["gemini_gem_def", "gemini_gem_abc"],
+    );
+    assert.equal(d2.sessions[0].cwd, "/tmp/gemproj2-updated");
+    assert.equal(d2.sessions[1].cwd, "/tmp/gemproj-updated");
+    assert.equal(d2.sessions[1].prompt_tokens, 100);
+    assert.equal(d2.sessions[1].completion_tokens, 50);
+
+    // Transcript update must invalidate cached summary and update sort order + tokens
+    const gemSess1Path = path.join(gemChatsDir, "session-001.json");
+    fs.writeFileSync(
+      gemSess1Path,
+      JSON.stringify({
+        sessionId: "gem_abc",
+        messages: [
+          { type: "user", timestamp: "2026-11-20T00:00:00Z", content: "explain acp" },
+          {
+            type: "gemini",
+            timestamp: "2026-11-20T00:00:02Z",
+            model: "gemini-2.5-pro",
+            content: "ACP stands for Agent Client Protocol.",
+            tokens: { input: 120, cached: 20, output: 40, thoughts: 10 },
+          },
+          {
+            type: "gemini",
+            timestamp: "2026-11-20T00:01:00Z",
+            model: "gemini-2.5-flash",
+            content: "Follow-up turn.",
+            tokens: { input: 60, cached: 10, output: 30, thoughts: 5 },
+          },
+        ],
+      }),
+    );
+    const futureTime = new Date(Date.now() + 2000);
+    fs.utimesSync(gemSess1Path, futureTime, futureTime);
+
+    const d3 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d3.sessions.map((s) => s.id),
+      ["gemini_gem_abc", "gemini_gem_def"],
+    );
+    assert.equal(d3.sessions[0].model, "gemini-2.5-flash");
+    assert.equal(d3.sessions[0].prompt_tokens, 150);
+    assert.equal(d3.sessions[0].completion_tokens, 85);
+    assert.equal(d3.sessions[0].request_count, 2);
+
+    // Indexed history hit (prefixed and unprefixed) reflects latest transcript
+    const hIndexed = await gemSession.rpc("agenthub/history", { sessionId: "gemini_gem_abc" });
+    assert.equal(hIndexed.items.length, 3);
+    assert.equal(hIndexed.items[2].text, "Follow-up turn.");
+    const hUnprefixed = await gemSession.rpc("agenthub/history", { sessionId: "gem_abc" });
+    assert.equal(hUnprefixed.items.length, 3);
+
+    // Moved transcript after discovery: stale index falls back to async scan and finds moved file
+    const gemSess2MovedPath = path.join(gemChats2Dir, "session-002-moved.json");
+    fs.renameSync(gemSess2Path, gemSess2MovedPath);
+    const hMoved = await gemSession.rpc("agenthub/history", { sessionId: "gemini_gem_def" });
+    assert.equal(hMoved.items.length, 2);
+    assert.equal(hMoved.items[0].text, "second session");
+
+    // Deleted transcript: history returns empty and next discover prunes deleted session
+    fs.unlinkSync(gemSess2MovedPath);
+    const hDeleted = await gemSession.rpc("agenthub/history", { sessionId: "gemini_gem_def" });
+    assert.deepEqual(hDeleted.items, []);
+    const d4 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d4.sessions.map((s) => s.id),
+      ["gemini_gem_abc"],
+    );
+    const hMissing = await gemSession.rpc("agenthub/history", { sessionId: "gemini_does_not_exist" });
+    assert.deepEqual(hMissing.items, []);
+  } finally {
+    gemSession.close();
+  }
+
+  // Cold history lookup before any discover on a fresh adapter process
+  const [coldHist] = await callAdapter(
+    path.join(rootDir, "plugins/gemini-cli"),
+    gemEnv,
+    [["agenthub/history", { sessionId: "gemini_gem_abc" }]],
+  );
+  assert.equal(coldHist.items.length, 3);
+
+  // Concurrent initialize must not stall behind a multi-transcript cold discover
+  const concHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-conc-"));
+  try {
+    const padding = "p".repeat(3000);
+    for (let p = 0; p < 4; p += 1) {
+      const chatsDir = path.join(concHome, ".gemini", "tmp", `proj_${p}`, "chats");
+      fs.mkdirSync(chatsDir, { recursive: true });
+      fs.writeFileSync(path.join(concHome, ".gemini", "tmp", `proj_${p}`, ".project_root"), `/tmp/conc_${p}`);
+      for (let i = 0; i < 20; i += 1) {
+        const idx = p * 20 + i;
+        const messages = Array.from({ length: 12 }, (_, t) => [
+          { type: "user", timestamp: "2026-11-20T00:00:00Z", content: `q${idx}-${t} ${padding}` },
+          {
+            type: "gemini",
+            timestamp: "2026-11-20T00:00:01Z",
+            model: "gemini-2.5-pro",
+            content: `a${idx}-${t} ${padding}`,
+            tokens: { input: 100, cached: 10, output: 50, thoughts: 5 },
+          },
+        ]).flat();
+        fs.writeFileSync(
+          path.join(chatsDir, `session-${String(idx).padStart(3, "0")}.json`),
+          JSON.stringify({ sessionId: `conc_${idx}`, messages }),
+        );
+      }
+    }
+    const concSession = startAdapterSession(path.join(rootDir, "plugins/gemini-cli"), {
+      HOME: concHome,
+      USERPROFILE: concHome,
+      GEMINI_CLI_HOME: concHome,
+    });
+    try {
+      await concSession.rpc("initialize", { protocolVersion: "1.0" });
+      const completionOrder = [];
+      const discP = concSession.rpc("agenthub/discover", {}).then((res) => {
+        completionOrder.push("discover");
+        return res;
+      });
+      const initP = concSession.rpc("initialize", { protocolVersion: "1.0" }).then((res) => {
+        completionOrder.push("initialize");
+        return res;
+      });
+      const [concDisc, concInit] = await Promise.all([discP, initP]);
+      assert.equal(concDisc.sessions.length, 80);
+      assert.equal(concInit.protocolVersion, "1.0");
+      assert.equal(
+        completionOrder[0],
+        "initialize",
+        `Expected concurrent initialize to complete before cold discover, got order: ${completionOrder.join(" -> ")}`,
+      );
+    } finally {
+      concSession.close();
+    }
+  } finally {
+    fs.rmSync(concHome, { recursive: true, force: true });
+  }
+  console.log("PASS: gemini_cli async cache, history fallback & concurrent initialize tests");
 
   // 4. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
