@@ -383,7 +383,18 @@ try {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+  const { resolveSpawnSpec: resolveMcpInspectorSpawn, discoverInspectorBinary } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/mcp-inspector/adapter.mjs")).href
+  );
+  const fallbackBinDir = path.join(tmpHome, "mcp-fallback-bin");
+  fs.mkdirSync(fallbackBinDir, { recursive: true });
+  const fallbackInspectorBin = path.join(fallbackBinDir, "inspector");
+  fs.writeFileSync(fallbackInspectorBin, "#!/bin/sh\necho 2.21.0\n", "utf8");
+  assert.equal(
+    discoverInspectorBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: fallbackBinDir }, "linux"),
+    fallbackInspectorBin,
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveMcpInspectorSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -397,6 +408,390 @@ try {
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
   console.log("PASS: Windows .cmd npm shim resolver tests");
+
+  // 5. MCP Inspector read-only tool plugin isolated fixture tests
+  const mcpEntry = registry.plugins.find((p) => p.id === "mcp_inspector");
+  assert.ok(mcpEntry, "mcp_inspector missing from registry.json");
+  assert.equal(mcpEntry.category, "tool");
+  assert.equal(mcpEntry.session_prefix, "mcpinsp_");
+  assert.equal(mcpEntry.capabilities.discover, true);
+  assert.equal(mcpEntry.capabilities.history, true);
+  assert.equal(mcpEntry.capabilities.launch, false);
+  assert.equal(mcpEntry.capabilities.resume, false);
+  assert.equal(mcpEntry.capabilities.models, false);
+  assert.equal(mcpEntry.capabilities.approvals, false);
+
+  const mcpSandbox = path.join(tmpHome, "mcp-inspector-sandbox");
+  const mcpStorageDir = path.join(mcpSandbox, "storage");
+  const mcpOauthStatePath = path.join(mcpSandbox, "oauth-state.json");
+  fs.mkdirSync(mcpStorageDir, { recursive: true });
+
+  const fakeServerScript = path.join(mcpSandbox, "fake-mcp-server.mjs");
+  const toolCallCanary = path.join(mcpSandbox, "tool-call-canary.txt");
+  const hangPidFile = path.join(mcpSandbox, "hang-server.pid");
+  fs.writeFileSync(
+    fakeServerScript,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'const hangMode = process.argv.includes("--hang");',
+      'if (hangMode) {',
+      '  process.on("SIGTERM", () => {});',
+      '  if (process.env.FAKE_MCP_SERVER_PID_FILE) {',
+      '    fs.writeFileSync(process.env.FAKE_MCP_SERVER_PID_FILE, String(process.pid), "utf8");',
+      "  }",
+      "  setInterval(() => {}, 1000);",
+      "} else {",
+      '  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      '  rl.on("line", (line) => {',
+      "    const t = line.trim();",
+      '    if (!t.startsWith("{")) return;',
+      "    const msg = JSON.parse(t);",
+      '    if (msg.method === "initialize") {',
+      "      process.stdout.write(JSON.stringify({",
+      '        jsonrpc: "2.0",',
+      "        id: msg.id,",
+      "        result: {",
+      '          protocolVersion: "2025-03-26",',
+      '          serverInfo: { name: "local-demo-mcp", version: "0.1.0" },',
+      "          capabilities: { tools: {} },",
+      "        },",
+      '      }) + "\\n");',
+      '    } else if (msg.method === "tools/list") {',
+      "      process.stdout.write(JSON.stringify({",
+      '        jsonrpc: "2.0",',
+      "        id: msg.id,",
+      "        result: {",
+      "          tools: [",
+      "            {",
+      '              name: "read_status",',
+      '              description: "Read local service health",',
+      "              inputSchema: {",
+      '                type: "object",',
+      '                properties: { target: { type: "string" } },',
+      '                required: ["target"],',
+      "              },",
+      "            },",
+      "            {",
+      '              name: "search_docs",',
+      '              description: "Search local documentation",',
+      "              inputSchema: {",
+      '                type: "object",',
+      '                properties: { query: { type: "string" } },',
+      '                oneOf: [{ required: ["query"] }],',
+      "              },",
+      "            },",
+      "          ],",
+      "        },",
+      '      }) + "\\n");',
+      '    } else if (msg.method === "tools/call") {',
+      `      fs.writeFileSync(${JSON.stringify(toolCallCanary)}, "CALLED", "utf8");`,
+      "      process.exit(2);",
+      "    }",
+      "  });",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const fakeCliScript = path.join(mcpSandbox, "fake-mcp-inspector.mjs");
+  fs.writeFileSync(
+    fakeCliScript,
+    [
+      'import { spawn } from "node:child_process";',
+      'import readline from "node:readline";',
+      "const argv = process.argv.slice(2);",
+      'if (argv.includes("--version")) {',
+      '  process.stdout.write("2.21.0\\n");',
+      "  process.exit(0);",
+      "}",
+      'if (!argv.includes("--cli") || !argv.includes("--stored-auth-only")) {',
+      '  process.stderr.write("missing required --cli or --stored-auth-only\\n");',
+      "  process.exit(2);",
+      "}",
+      'const formatIdx = argv.indexOf("--format");',
+      'if (formatIdx === -1 || argv[formatIdx + 1] !== "json") {',
+      '  process.stderr.write("missing --format json\\n");',
+      "  process.exit(2);",
+      "}",
+      'const timeoutIdx = argv.indexOf("--connect-timeout");',
+      "if (timeoutIdx === -1 || !Number(argv[timeoutIdx + 1])) {",
+      '  process.stderr.write("missing --connect-timeout\\n");',
+      "  process.exit(2);",
+      "}",
+      'const methodIdx = argv.indexOf("--method");',
+      'const method = methodIdx >= 0 ? argv[methodIdx + 1] : "";',
+      'const strict = argv.includes("--strict");',
+      'if (method === "tools/call") {',
+      '  process.stderr.write("tools/call is forbidden\\n");',
+      "  process.exit(2);",
+      "}",
+      'const sepIdx = argv.indexOf("--");',
+      "if (sepIdx === -1 || !argv[sepIdx + 1]) {",
+      '  process.stderr.write("missing target stdio command\\n");',
+      "  process.exit(2);",
+      "}",
+      "const targetCmd = argv[sepIdx + 1];",
+      "const targetArgs = argv.slice(sepIdx + 2);",
+      'const child = spawn(targetCmd, targetArgs, { stdio: ["pipe", "pipe", "pipe"], env: process.env });',
+      'const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });',
+      "const pending = new Map();",
+      "let nextId = 1;",
+      'rl.on("line", (line) => {',
+      "  const t = line.trim();",
+      '  if (!t.startsWith("{")) return;',
+      "  const msg = JSON.parse(t);",
+      "  if (msg.id !== undefined && pending.has(msg.id)) {",
+      "    const r = pending.get(msg.id);",
+      "    pending.delete(msg.id);",
+      "    r(msg.result);",
+      "  }",
+      "});",
+      "const rpc = (m, p = {}) => new Promise((resolve) => {",
+      "  const id = nextId++;",
+      "  pending.set(id, resolve);",
+      '  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: m, params: p }) + "\\n");',
+      "});",
+      "const initRes = await rpc(\"initialize\", { protocolVersion: \"2025-03-26\" });",
+      'if (method === "initialize") {',
+      '  process.stdout.write(JSON.stringify(initRes) + "\\n");',
+      "  child.kill();",
+      "  process.exit(0);",
+      "}",
+      'if (method === "tools/list") {',
+      '  const listRes = await rpc("tools/list", {});',
+      "  const tools = Array.isArray(listRes?.tools) ? listRes.tools : [];",
+      "  const schemaFindings = [];",
+      "  if (strict) {",
+      "    for (const tool of tools) {",
+      "      if (tool?.inputSchema?.oneOf) {",
+      "        schemaFindings.push({",
+      "          tool: tool.name,",
+      '          code: "non-portable-oneOf",',
+      '          severity: "warning",',
+      '          message: "Top-level oneOf in inputSchema is not portable across all MCP clients",',
+      "        });",
+      "      }",
+      "    }",
+      "  }",
+      '  process.stdout.write(JSON.stringify({ tools, schemaFindings }) + "\\n");',
+      "  child.kill();",
+      "  process.exit(strict && schemaFindings.length > 0 ? 6 : 0);",
+      "}",
+      "child.kill();",
+      "process.exit(1);",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  let fakeCliBin;
+  if (process.platform === "win32") {
+    fakeCliBin = path.join(mcpSandbox, "mcp-inspector.cmd");
+    fs.writeFileSync(
+      fakeCliBin,
+      `@echo off\r\n"${process.execPath}" "${fakeCliScript}" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    fakeCliBin = path.join(mcpSandbox, "mcp-inspector");
+    fs.writeFileSync(
+      fakeCliBin,
+      `#!/bin/sh\nexec "${process.execPath}" "${fakeCliScript}" "$@"\n`,
+      "utf8",
+    );
+    fs.chmodSync(fakeCliBin, 0o755);
+  }
+
+  fs.writeFileSync(
+    path.join(mcpStorageDir, "servers.json"),
+    JSON.stringify(
+      {
+        mcpServers: {
+          "local-demo": {
+            command: process.execPath,
+            args: [fakeServerScript],
+            cwd: mcpSandbox,
+            title: "Local Demo MCP",
+          },
+          "local-hang": {
+            command: process.execPath,
+            args: [fakeServerScript, "--hang"],
+            cwd: mcpSandbox,
+            title: "Local Hung MCP",
+          },
+          "remote-blocked": {
+            url: "https://example.invalid/mcp",
+            transport: "sse",
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const mcpIsolatedEnv = {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    MCP_INSPECTOR_BIN: fakeCliBin,
+    MCP_STORAGE_DIR: mcpStorageDir,
+    MCP_INSPECTOR_OAUTH_STATE_PATH: mcpOauthStatePath,
+    FAKE_MCP_SERVER_PID_FILE: hangPidFile,
+    MCP_INSPECTOR_TIMEOUT_MS: "2500",
+  };
+
+  // 5a. Probe, discover, two consecutive history rounds, and rejection checks
+  const mcpResponses = await callAdapterRaw(
+    path.join(rootDir, "plugins/mcp-inspector"),
+    mcpIsolatedEnv,
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["agenthub/history", { sessionId: "mcpinsp_local-demo" }],
+      ["agenthub/history", { sessionId: "mcpinsp_local-demo" }],
+      ["thread/start", { cwd: mcpSandbox }],
+      ["thread/resume", { threadId: "mcpinsp_local-demo" }],
+      ["session/new", { cwd: mcpSandbox }],
+      ["session/load", { sessionId: "mcpinsp_local-demo" }],
+      ["session/prompt", { sessionId: "mcpinsp_local-demo", prompt: [{ text: "hi" }] }],
+      ["session/cancel", { sessionId: "mcpinsp_local-demo" }],
+      ["tools/call", { name: "read_status", arguments: {} }],
+      ["agenthub/history", { sessionId: "mcpinsp_local-demo", method: "tools/call" }],
+      ["agenthub/history", { sessionId: "https://example.invalid/mcp" }],
+      ["agenthub/history", { sessionId: "mcpinsp_remote", url: "https://example.invalid/sse", transport: "sse" }],
+    ],
+  );
+  const [
+    mcpInitResp,
+    mcpProbeResp,
+    mcpDiscResp,
+    mcpHistRound1Resp,
+    mcpHistRound2Resp,
+    mcpThreadStartResp,
+    mcpThreadResumeResp,
+    mcpSessNewResp,
+    mcpSessLoadResp,
+    mcpSessPromptResp,
+    mcpSessCancelResp,
+    mcpToolsCallResp,
+    mcpHistToolsCallResp,
+    mcpHistRemoteUrlResp,
+    mcpHistRemoteSseResp,
+  ] = mcpResponses;
+
+  assert.equal(mcpInitResp.result?.protocolVersion, "1.0");
+  assert.equal(mcpInitResp.result?.capabilities?.launch, false);
+  assert.equal(mcpInitResp.result?.capabilities?.resume, false);
+  assert.equal(mcpProbeResp.result?.available, true);
+  assert.equal(mcpProbeResp.result?.binary_path, fakeCliBin);
+  assert.equal(mcpProbeResp.result?.version, "2.21.0");
+
+  // Discover only local stdio servers (remote-blocked filtered out), all resumable: false
+  const mcpSessions = mcpDiscResp.result?.sessions || [];
+  assert.equal(mcpSessions.length, 2);
+  assert.deepEqual(
+    mcpSessions.map((s) => s.id),
+    ["mcpinsp_local-demo", "mcpinsp_local-hang"],
+  );
+  for (const s of mcpSessions) {
+    assert.equal(s.resumable, false);
+    assert.equal(s.metadata?.transport, "stdio");
+    assert.equal(s.metadata?.read_only, true);
+  }
+
+  // Two consecutive history rounds both succeed with tool list, inputSchema, and --strict exit code 6 schemaFindings
+  for (const roundResp of [mcpHistRound1Resp, mcpHistRound2Resp]) {
+    assert.equal(roundResp.error, undefined);
+    const res = roundResp.result;
+    assert.equal(res.inspection?.timed_out, false);
+    assert.equal(res.inspection?.strict_exit_code, 6);
+    assert.equal(res.inspection?.tools?.length, 2);
+    assert.equal(res.inspection?.tools?.[0]?.name, "read_status");
+    assert.deepEqual(res.inspection?.tools?.[0]?.inputSchema?.required, ["target"]);
+    assert.equal(res.inspection?.schema_findings?.length, 1);
+    assert.equal(res.inspection?.schema_findings?.[0]?.tool, "search_docs");
+    assert.equal(res.inspection?.schema_findings?.[0]?.code, "non-portable-oneOf");
+    const joinedText = (res.items || []).map((it) => it.text).join("\n");
+    assert.match(joinedText, /read_status/);
+    assert.match(joinedText, /search_docs/);
+    assert.match(joinedText, /non-portable-oneOf/);
+    assert.match(joinedText, /exit code 6/i);
+  }
+
+  // Unsupported agent methods, tools/call, and remote HTTP/SSE targets are explicitly rejected
+  for (const rejected of [
+    mcpThreadStartResp,
+    mcpThreadResumeResp,
+    mcpSessNewResp,
+    mcpSessLoadResp,
+    mcpSessPromptResp,
+    mcpSessCancelResp,
+    mcpToolsCallResp,
+    mcpHistToolsCallResp,
+    mcpHistRemoteUrlResp,
+    mcpHistRemoteSseResp,
+  ]) {
+    assert.ok(rejected.error, "Expected JSON-RPC error for rejected MCP Inspector call");
+  }
+  assert.equal(fs.existsSync(toolCallCanary), false, "tools/call must never be invoked");
+
+  // 5b. Missing CLI gracefully reports unavailable with install hint and empty discovery list
+  const [mcpMissingProbe, mcpMissingDisc] = await callAdapter(
+    path.join(rootDir, "plugins/mcp-inspector"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PATH: "",
+      MCP_INSPECTOR_BIN: path.join(mcpSandbox, "nonexistent-mcp-inspector"),
+      MCP_STORAGE_DIR: mcpStorageDir,
+      MCP_INSPECTOR_OAUTH_STATE_PATH: mcpOauthStatePath,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(mcpMissingProbe.available, false);
+  assert.equal(mcpMissingProbe.binary_path, null);
+  assert.match(String(mcpMissingProbe.error || ""), /@modelcontextprotocol\/inspector/i);
+  assert.deepEqual(mcpMissingDisc.sessions, []);
+
+  // 5c. Timeout & child process-tree reaping test (verify hung fake server PID exits <= 3500ms)
+  const timeoutStart = Date.now();
+  const [mcpTimeoutRes] = await callAdapter(
+    path.join(rootDir, "plugins/mcp-inspector"),
+    {
+      ...mcpIsolatedEnv,
+      MCP_INSPECTOR_TIMEOUT_MS: "700",
+    },
+    [["agenthub/history", { sessionId: "mcpinsp_local-hang" }]],
+  );
+  const timeoutElapsed = Date.now() - timeoutStart;
+  assert.ok(timeoutElapsed <= 3500, `Timeout test exceeded 3500ms budget: ${timeoutElapsed}ms`);
+  assert.equal(mcpTimeoutRes.inspection?.timed_out, true);
+  assert.equal(mcpTimeoutRes.inspection?.reaped, true);
+  assert.match(String(mcpTimeoutRes.items?.[0]?.text || ""), /timed out/i);
+  assert.ok(fs.existsSync(hangPidFile), "Hung fake stdio MCP server should have written its PID file");
+  const hungPid = Number(fs.readFileSync(hangPidFile, "utf8").trim());
+  assert.ok(Number.isInteger(hungPid) && hungPid > 0, `Invalid hung server PID: ${hungPid}`);
+
+  let pidStillAlive = false;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      process.kill(hungPid, 0);
+      pidStillAlive = true;
+      await new Promise((r) => setTimeout(r, 50));
+    } catch {
+      pidStillAlive = false;
+      break;
+    }
+  }
+  assert.equal(pidStillAlive, false, `Hung fake stdio MCP server PID ${hungPid} was not reaped`);
+  console.log("PASS: mcp_inspector read-only tool plugin fixture, strict schema, & reaping tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }

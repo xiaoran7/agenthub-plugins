@@ -117,6 +117,64 @@
       ]
     },
     {
+      "id": "mcp_inspector",
+      "name": "MCP Inspector",
+      "display_name": "MCP Inspector",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only Model Context Protocol (MCP) Inspector utility plugin backed by @modelcontextprotocol/inspector v2.21.0 CLI for local stdio server discovery, tool catalog inspection, and --strict schema diagnostics.",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/mcp-inspector",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "mcpinsp_",
+      "icon": "icon.svg",
+      "aliases": [
+        "mcp-inspector",
+        "inspector"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "mcp-inspector",
+          "inspector"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/mcp-inspector/adapter.mjs",
+          "sha256": "a19d9eee8495d9dada4225de3ddf4a2dcad5ab87dd94bb93ec5d95fb03b35c2e",
+          "size": 27165
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/mcp-inspector/icon.svg",
+          "sha256": "7104a33a8070af796be2b08d6b40f30f6522d22efa63b156b9e32cd4fcd9c634",
+          "size": 523
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/mcp-inspector/plugin.json",
+          "sha256": "529e437ccca74e3ce91514fb0bb1a8fc21bfe64e45b34cede3ab37dba30fa692",
+          "size": 1012
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",
