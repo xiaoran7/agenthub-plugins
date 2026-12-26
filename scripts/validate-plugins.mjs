@@ -532,6 +532,72 @@ try {
     fs.rmSync(corruptHome, { recursive: true, force: true });
   }
 
+  // Duplicate sessionId transcripts: missing-ID query after touching older duplicate must not revert history to older file
+  const dupHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-dup-"));
+  try {
+    const dupChatsDir = path.join(dupHome, ".gemini", "tmp", "proj_dup", "chats");
+    fs.mkdirSync(dupChatsDir, { recursive: true });
+    const dupOldPath = path.join(dupChatsDir, "session-001-old.json");
+    const dupNewPath = path.join(dupChatsDir, "session-002-new.json");
+    fs.writeFileSync(
+      dupOldPath,
+      JSON.stringify({
+        sessionId: "dup_sess",
+        messages: [{ type: "user", content: "old duplicate body" }],
+      }),
+    );
+    fs.writeFileSync(
+      dupNewPath,
+      JSON.stringify({
+        sessionId: "dup_sess",
+        messages: [{ type: "user", content: "new duplicate body" }],
+      }),
+    );
+    fs.utimesSync(dupNewPath, new Date(5000), new Date(5000));
+    fs.utimesSync(dupOldPath, new Date(3000), new Date(3000));
+
+    const dupEnv = { HOME: dupHome, USERPROFILE: dupHome, GEMINI_CLI_HOME: dupHome };
+
+    // Cold history lookup before discover must also pick the newer duplicate matching discover's selection rule
+    const [coldDupHist] = await callAdapter(
+      path.join(rootDir, "plugins/gemini-cli"),
+      dupEnv,
+      [["agenthub/history", { sessionId: "gemini_dup_sess" }]],
+    );
+    assert.deepEqual(coldDupHist.items, [{ id: "gem_hist_1", type: "userMessage", text: "new duplicate body" }]);
+
+    // Warm session: discover + history hit new file, touch old file (3000 -> 3001), query missing ID, history must stay consistent
+    const dupSession = startAdapterSession(path.join(rootDir, "plugins/gemini-cli"), dupEnv);
+    try {
+      const dupDiscBefore = await dupSession.rpc("agenthub/discover", {});
+      assert.equal(dupDiscBefore.sessions.length, 1);
+      assert.equal(dupDiscBefore.sessions[0].id, "gemini_dup_sess");
+      assert.equal(dupDiscBefore.sessions[0].title, "new duplicate body");
+
+      const dupHistBefore = await dupSession.rpc("agenthub/history", { sessionId: "gemini_dup_sess" });
+      assert.deepEqual(dupHistBefore.items, [{ id: "gem_hist_1", type: "userMessage", text: "new duplicate body" }]);
+
+      fs.utimesSync(dupOldPath, new Date(3001), new Date(3001));
+      if (fs.statSync(dupOldPath).mtimeMs === 3000) {
+        fs.utimesSync(dupOldPath, new Date(4000), new Date(4000));
+      }
+
+      const dupMissing = await dupSession.rpc("agenthub/history", { sessionId: "gemini_missing_unrelated" });
+      assert.deepEqual(dupMissing.items, []);
+
+      const dupHistAfter = await dupSession.rpc("agenthub/history", { sessionId: "gemini_dup_sess" });
+      assert.deepEqual(dupHistAfter.items, dupHistBefore.items);
+
+      const dupDiscAfter = await dupSession.rpc("agenthub/discover", {});
+      assert.equal(dupDiscAfter.sessions.length, 1);
+      assert.equal(dupDiscAfter.sessions[0].title, "new duplicate body");
+    } finally {
+      dupSession.close();
+    }
+  } finally {
+    fs.rmSync(dupHome, { recursive: true, force: true });
+  }
+
   // Concurrent initialize must not stall behind a multi-transcript cold discover
   const concHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-conc-"));
   try {

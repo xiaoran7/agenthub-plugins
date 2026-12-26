@@ -425,8 +425,6 @@ export async function loadHistory(sessionId) {
       }
       if (parsed && parsed.sessionId === nativeId) {
         target = parsed;
-      } else if (summary?.sessionId) {
-        sessionPathIndex.set(summary.sessionId, indexedPath);
       }
     }
     if (!target && sessionPathIndex.get(nativeId) === indexedPath) {
@@ -457,58 +455,72 @@ export async function loadHistory(sessionId) {
     });
 
     const candidatePaths = perProjectFiles.flat();
-    let nextIndex = 0;
-    const workerCount = Math.min(TRANSCRIPT_IO_CONCURRENCY, candidatePaths.length);
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (!target && nextIndex < candidatePaths.length) {
-        const fullPath = candidatePaths[nextIndex++];
-        if (fullPath === indexedPath) continue;
-        let stat;
-        try {
-          stat = await fsp.stat(fullPath);
-        } catch {
-          transcriptSummaryCache.delete(fullPath);
-          continue;
+    const matches = await runWithConcurrency(candidatePaths, TRANSCRIPT_IO_CONCURRENCY, async (fullPath) => {
+      if (fullPath === indexedPath) return null;
+      let stat;
+      try {
+        stat = await fsp.stat(fullPath);
+      } catch {
+        transcriptSummaryCache.delete(fullPath);
+        return null;
+      }
+      const cached = transcriptSummaryCache.get(fullPath);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        if (cached.summary?.sessionId !== nativeId) {
+          return null;
         }
-        const cached = transcriptSummaryCache.get(fullPath);
-        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-          if (cached.summary?.sessionId !== nativeId) {
-            continue;
-          }
-          const parsed = await parseChatFile(fullPath);
-          if (!target && parsed && parsed.sessionId === nativeId) {
-            target = parsed;
-            sessionPathIndex.set(nativeId, fullPath);
-          }
-          continue;
-        }
-        let parsed = null;
-        let summary = null;
+        return { fullPath, summary: cached.summary, parsed: null };
+      }
+      let parsed = null;
+      let summary = null;
+      try {
+        parsed = await parseChatFile(fullPath);
+      } catch {
+        parsed = null;
+      }
+      try {
+        summary = summarizeChat(parsed, stat.mtimeMs);
+      } catch {
+        summary = null;
+      }
+      if (summary) {
+        transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+      } else {
+        transcriptSummaryCache.delete(fullPath);
+      }
+      if (parsed && summary && summary.sessionId === nativeId) {
+        return { fullPath, summary, parsed };
+      }
+      return null;
+    });
+
+    const rankedMatches = matches
+      .map((entry, order) => (entry ? { ...entry, order } : null))
+      .filter(Boolean)
+      .sort((a, b) => {
+        const diff = (b.summary.last_activity_at_ms || 0) - (a.summary.last_activity_at_ms || 0);
+        return diff !== 0 ? diff : b.order - a.order;
+      });
+
+    for (const candidate of rankedMatches) {
+      let parsed = candidate.parsed;
+      if (!parsed) {
         try {
-          parsed = await parseChatFile(fullPath);
+          parsed = await parseChatFile(candidate.fullPath);
         } catch {
           parsed = null;
         }
-        try {
-          summary = summarizeChat(parsed, stat.mtimeMs);
-        } catch {
-          summary = null;
-        }
-        if (summary) {
-          transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
-          if (summary.sessionId) {
-            sessionPathIndex.set(summary.sessionId, fullPath);
-          }
-        } else {
-          transcriptSummaryCache.delete(fullPath);
-        }
-        if (!target && parsed && parsed.sessionId === nativeId) {
-          target = parsed;
-          sessionPathIndex.set(nativeId, fullPath);
+        if (!parsed) {
+          transcriptSummaryCache.delete(candidate.fullPath);
+          continue;
         }
       }
-    });
-    await Promise.all(workers);
+      if (parsed.sessionId === nativeId) {
+        target = parsed;
+        sessionPathIndex.set(nativeId, candidate.fullPath);
+        break;
+      }
+    }
   }
   if (!target) return [];
 
