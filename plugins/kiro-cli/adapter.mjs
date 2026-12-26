@@ -224,6 +224,8 @@ const hostPermissions = new Map();
 const sessionMeta = new Map();
 const activeTurns = new Map();
 const historyCollectors = new Map();
+const sessionLoadQueues = new Map();
+const inflightHistoryLoads = new Map();
 
 let recentStderr = [];
 let trustDiagnostics = [];
@@ -265,6 +267,7 @@ function cleanupChildState(reasonMessage) {
   hostPermissions.clear();
   activeTurns.clear();
   historyCollectors.clear();
+  inflightHistoryLoads.clear();
   childProc = null;
   childInitialized = false;
   childInitPromise = null;
@@ -753,35 +756,80 @@ async function handleModels(params) {
   }
 }
 
+function enqueueSessionLoad(nativeId, task) {
+  const prev = sessionLoadQueues.get(nativeId) || Promise.resolve();
+  const run = prev.catch(() => {}).then(task);
+  const tail = run.catch(() => {});
+  sessionLoadQueues.set(nativeId, tail);
+  tail.finally(() => {
+    if (sessionLoadQueues.get(nativeId) === tail) {
+      sessionLoadQueues.delete(nativeId);
+    }
+  });
+  return run;
+}
+
+function makeHistoryDedupeKey(nativeId, cwd, mcpServers) {
+  let serializedServers = "[]";
+  try {
+    serializedServers = JSON.stringify(mcpServers);
+  } catch {
+    serializedServers = String(mcpServers?.length || 0);
+  }
+  return `${nativeId}\0${cwd}\0${serializedServers}`;
+}
+
 async function handleHistory(params) {
   const nativeId = toNativeId(String(params?.sessionId || "").trim());
   if (!nativeId || !discoverKiroBinary()) return { items: [] };
-  const deadline = Date.now() + getMetadataTimeoutMs();
-  const collector = [];
-  try {
-    const remaining = () => Math.max(250, deadline - Date.now());
-    await ensureChildInit(remaining());
-    const meta = sessionMeta.get(nativeId);
-    // Register update collector BEFORE calling session/load
-    historyCollectors.set(nativeId, collector);
-    const res = await childRequest(
-      "session/load",
-      {
-        sessionId: nativeId,
-        cwd: params?.cwd || meta?.cwd || process.cwd(),
-        mcpServers: Array.isArray(params?.mcpServers)
-          ? params.mcpServers
-          : (meta?.mcpServers || []),
-      },
-      remaining(),
-    );
-    cacheModelsIfPresent(res);
-    return { items: convertReplayUpdatesToHistoryItems(collector) };
-  } catch {
-    return { items: [] };
-  } finally {
-    historyCollectors.delete(nativeId);
+  const meta = sessionMeta.get(nativeId);
+  const cwd = params?.cwd || meta?.cwd || process.cwd();
+  const mcpServers = Array.isArray(params?.mcpServers)
+    ? params.mcpServers
+    : (meta?.mcpServers || []);
+  const dedupeKey = makeHistoryDedupeKey(nativeId, cwd, mcpServers);
+
+  const inflight = inflightHistoryLoads.get(dedupeKey);
+  if (inflight) {
+    return inflight;
   }
+
+  const deadline = Date.now() + getMetadataTimeoutMs();
+  const loadPromise = enqueueSessionLoad(nativeId, async () => {
+    const collector = [];
+    try {
+      const remaining = () => Math.max(250, deadline - Date.now());
+      await ensureChildInit(remaining());
+      // Register update collector BEFORE calling session/load
+      historyCollectors.set(nativeId, collector);
+      const res = await childRequest(
+        "session/load",
+        {
+          sessionId: nativeId,
+          cwd,
+          mcpServers,
+        },
+        remaining(),
+      );
+      cacheModelsIfPresent(res);
+      return { items: convertReplayUpdatesToHistoryItems(collector) };
+    } catch {
+      return { items: [] };
+    } finally {
+      if (historyCollectors.get(nativeId) === collector) {
+        historyCollectors.delete(nativeId);
+      }
+    }
+  });
+
+  inflightHistoryLoads.set(dedupeKey, loadPromise);
+  loadPromise.finally(() => {
+    if (inflightHistoryLoads.get(dedupeKey) === loadPromise) {
+      inflightHistoryLoads.delete(dedupeKey);
+    }
+  });
+
+  return loadPromise;
 }
 
 async function handleRequest(msg) {
@@ -976,12 +1024,14 @@ async function handleRequest(msg) {
         const mcpServers = Array.isArray(params.mcpServers)
           ? params.mcpServers
           : (cached?.mcpServers || []);
-        const res = await childRequest("session/load", {
-          ...params,
-          sessionId: nativeSid,
-          cwd,
-          mcpServers,
-        });
+        const res = await enqueueSessionLoad(nativeSid, () =>
+          childRequest("session/load", {
+            ...params,
+            sessionId: nativeSid,
+            cwd,
+            mcpServers,
+          }),
+        );
         cacheModelsIfPresent(res);
         sessionMeta.set(nativeSid, { cwd, mcpServers, model: cached?.model || null });
         sendResult(id, { ...res, sessionId: toPrefixedId(nativeSid) });

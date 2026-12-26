@@ -609,54 +609,73 @@ rl.on("line", (line) => {
 
   if (method === "session/load") {
     const sid = String(params.sessionId || "");
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello kiro" } },
-      },
-    });
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "checking workspace" } },
-      },
-    });
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: {
-          sessionUpdate: "tool_call",
-          toolCallId: "hist_tc_1",
-          title: "git status",
-          status: "completed",
-          content: "clean",
+    const delayMs = Number(process.env.FAKE_KIRO_LOAD_DELAY_MS || "0");
+    const emitAndReply = () => {
+      if (process.env.FAKE_KIRO_SINGLE_HISTORY_ITEM === "1") {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "delayed history item" } },
+          },
+        });
+      } else {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello kiro" } },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "checking workspace" } },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "hist_tc_1",
+              title: "git status",
+              status: "completed",
+              content: "clean",
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi from v3" } },
+          },
+        });
+      }
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          sessionId: sid,
+          cwd: params.cwd,
+          mcpServersCount: Array.isArray(params.mcpServers) ? params.mcpServers.length : -1,
+          configOptions: makeConfigOptions("claude-sonnet-4"),
         },
-      },
-    });
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi from v3" } },
-      },
-    });
-    send({
-      jsonrpc: "2.0",
-      id,
-      result: {
-        sessionId: sid,
-        cwd: params.cwd,
-        mcpServersCount: Array.isArray(params.mcpServers) ? params.mcpServers.length : -1,
-        configOptions: makeConfigOptions("claude-sonnet-4"),
-      },
-    });
+      });
+    };
+    if (Number.isFinite(delayMs) && delayMs > 0) {
+      setTimeout(emitAndReply, delayMs);
+    } else {
+      emitAndReply();
+    }
     return;
   }
 
@@ -1100,6 +1119,83 @@ rl.on("line", (line) => {
   }
   await runInteractiveKiroTests();
   console.log("PASS: kiro_cli 2-turn streaming, permission allow/deny, cancel & crash recovery tests");
+
+  // 4g. Concurrent agenthub/history for same session (coalescing & per-session serialization, zero leaked session/update)
+  async function runConcurrentKiroHistoryTests() {
+    const pluginDir = path.join(rootDir, "plugins/kiro-cli");
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        KIRO_BINARY: fakeKiroBin,
+        KIRO_WORKSPACE_TRUST: "trusted",
+        FAKE_KIRO_MODE: "v3",
+        FAKE_KIRO_LOAD_DELAY_MS: "60",
+        FAKE_KIRO_SINGLE_HISTORY_ITEM: "1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const leakedUpdates = [];
+    let nextId = 1;
+
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+        return;
+      }
+      if (msg.method === "session/update") {
+        leakedUpdates.push(msg.params);
+      }
+    });
+
+    const rpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      await rpc("initialize", { protocolVersion: 1 });
+
+      // Concurrent identical requests (same sessionId & same cwd) — coalesced in-flight load
+      const [sameA, sameB] = await Promise.all([
+        rpc("agenthub/history", { sessionId: "kiro_sess_v3_alpha", cwd: "/tmp/kiro-proj" }),
+        rpc("agenthub/history", { sessionId: "kiro_sess_v3_alpha", cwd: "/tmp/kiro-proj" }),
+      ]);
+      assert.equal(sameA.result?.items?.length, 1);
+      assert.equal(sameB.result?.items?.length, 1);
+      assert.equal(sameA.result.items[0].text, "delayed history item");
+      assert.equal(sameB.result.items[0].text, "delayed history item");
+      assert.equal(leakedUpdates.length, 0, "No replay notifications should leak as live session/update");
+
+      // Concurrent requests for same sessionId with different cwd — serialized per session
+      const [diffA, diffB] = await Promise.all([
+        rpc("agenthub/history", { sessionId: "kiro_sess_v3_alpha", cwd: "/tmp/kiro-proj-a" }),
+        rpc("agenthub/history", { sessionId: "kiro_sess_v3_alpha", cwd: "/tmp/kiro-proj-b" }),
+      ]);
+      assert.equal(diffA.result?.items?.length, 1);
+      assert.equal(diffB.result?.items?.length, 1);
+      assert.equal(diffA.result.items[0].text, "delayed history item");
+      assert.equal(diffB.result.items[0].text, "delayed history item");
+      assert.equal(leakedUpdates.length, 0, "No replay notifications should leak when loads serialize");
+    } finally {
+      child.kill();
+    }
+  }
+  await runConcurrentKiroHistoryTests();
+  console.log("PASS: kiro_cli concurrent agenthub/history isolation & zero-leak tests");
 
   // 5. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
