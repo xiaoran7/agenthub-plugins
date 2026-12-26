@@ -43,8 +43,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/ccusage/adapter.mjs",
-          "sha256": "6c7c26e447f97e93a38227ce30f1ee1e7c2ca93097f8ed026ba31b63244a6ced",
-          "size": 24628
+          "sha256": "34053af0f4d9fd9f13cf3560a3204169e1f56ded7195447d911004fbbbb9e5d4",
+          "size": 24992
         },
         {
           "path": "icon.svg",

@@ -568,21 +568,26 @@ function formatReportMarkdown(view, payload) {
     }
   });
 
-  const totalInput = readNumber(totals, ["inputTokens", "input_tokens"]) ?? sumInput;
-  const totalOutput = readNumber(totals, ["outputTokens", "output_tokens"]) ?? sumOutput;
+  const isBounded = orderedRows.length > rowLimit;
+  const effectiveTotals = isBounded ? null : totals;
+  const totalInput = readNumber(effectiveTotals, ["inputTokens", "input_tokens"]) ?? sumInput;
+  const totalOutput = readNumber(effectiveTotals, ["outputTokens", "output_tokens"]) ?? sumOutput;
+  const totalsCacheRead = readNumber(effectiveTotals, ["cacheReadTokens", "cache_read_tokens"]);
+  const totalsCacheCreate = readNumber(effectiveTotals, ["cacheCreationTokens", "cache_creation_tokens"]);
   const totalCache =
-    (readNumber(totals, ["cacheReadTokens", "cache_read_tokens"]) ?? 0) +
-    (readNumber(totals, ["cacheCreationTokens", "cache_creation_tokens"]) ?? 0) ||
-    sumCache;
-  const grandTotal = readNumber(totals, ["totalTokens", "total_tokens"]) ?? sumTotal;
-  const grandCost = readNumber(totals, ["totalCost", "total_cost", "costUSD", "cost"]) ?? sumCost;
+    totalsCacheRead !== null || totalsCacheCreate !== null
+      ? (totalsCacheRead ?? 0) + (totalsCacheCreate ?? 0)
+      : sumCache;
+  const grandTotal = readNumber(effectiveTotals, ["totalTokens", "total_tokens"]) ?? sumTotal;
+  const grandCost = readNumber(effectiveTotals, ["totalCost", "total_cost", "costUSD", "cost"]) ?? sumCost;
 
   lines.push("");
+  const totalsLabel = isBounded ? "Totals (shown rows)" : "Totals";
   lines.push(
-    `**Totals**: ${formatInt(grandTotal)} tokens (in: ${formatInt(totalInput)}, out: ${formatInt(totalOutput)}, cache: ${formatInt(totalCache)}) · **Cost**: ${formatCost(grandCost)}`,
+    `**${totalsLabel}**: ${formatInt(grandTotal)} tokens (in: ${formatInt(totalInput)}, out: ${formatInt(totalOutput)}, cache: ${formatInt(totalCache)}) · **Cost**: ${formatCost(grandCost)}`,
   );
 
-  if (orderedRows.length > rowLimit) {
+  if (isBounded) {
     lines.push("");
     lines.push(`_Showing ${rowLimit} of ${orderedRows.length} rows (output bounded)._`);
   }

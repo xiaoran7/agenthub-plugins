@@ -640,6 +640,15 @@ if (mode === "empty") {
   assert.ok(!v20SessText.includes("2026-12-01T08:00:00Z"), "Oldest high-cost session must be excluded after recent-activity sort/cap");
   assert.ok(!v20SessText.includes("2026-12-02T09:00:00Z"), "Second-oldest session must be excluded after recent-activity sort/cap");
   assert.match(v20SessText, /Showing 10 of 12 rows/);
+  assert.match(
+    v20SessText,
+    /\*\*Totals \(shown rows\)\*\*: 6,850 tokens \(in: 5,600, out: 1,200, cache: 50\) · \*\*Cost\*\*: \$16\.95/,
+    "Recent Sessions (>10 rows with payload.totals) must aggregate Totals from the 10 shown rows",
+  );
+  assert.ok(
+    !v20SessText.includes("28,850") && !v20SessText.includes("$35.44"),
+    "Recent Sessions must not display full-history payload.totals when capped to 10 rows",
+  );
   assert.ok(!v20SessText.includes("raw_secret_session_"), "Session IDs must remain anonymous");
   assert.ok(!v20SessText.includes("/Users/alice/secret"), "Session project paths must not leak");
   assert.ok(!v20SessText.includes("550e8400-e29b-41d4-a716-446655440000"), "UUIDs must be redacted");
