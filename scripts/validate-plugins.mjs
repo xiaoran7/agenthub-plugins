@@ -529,6 +529,11 @@ try {
       'const pendingCancel = new Map();',
       'const pendingPerms = new Map();',
       'let srvReqId = 100;',
+      'const initDelayMs = Number(process.env.FAKE_DSH_INIT_DELAY_MS || "0");',
+      'const rejectDupInit = process.env.FAKE_DSH_REJECT_DUPLICATE_INIT === "1";',
+      'const failFirstInit = process.env.FAKE_DSH_FAIL_FIRST_INIT === "1";',
+      'let initAttempt = 0;',
+      'let initAccepted = 0;',
       'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
       'rl.on("line", (line) => {',
       '  const trimmed = line.trim();',
@@ -551,7 +556,18 @@ try {
       '  }',
       '  const { id, method, params = {} } = msg;',
       '  if (method === "initialize") {',
-      '    write({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentInfo: { name: "dsh-acp", version: "0.4.0-rc.1" }, configOptions } });',
+      '    initAttempt += 1;',
+      '    logEvent({ type: "initialize", attempt: initAttempt });',
+      '    if (failFirstInit && initAttempt === 1) {',
+      '      const failInit = () => write({ jsonrpc: "2.0", id, error: { code: -32000, message: "transient initialize failure" } });',
+      '      if (initDelayMs > 0) setTimeout(failInit, initDelayMs); else failInit();',
+      '    } else if (rejectDupInit && initAccepted >= 1) {',
+      '      write({ jsonrpc: "2.0", id, error: { code: -32000, message: "duplicate initialize" } });',
+      '    } else {',
+      '      initAccepted += 1;',
+      '      const okInit = () => write({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentInfo: { name: "dsh-acp", version: "0.4.0-rc.1" }, configOptions } });',
+      '      if (initDelayMs > 0) setTimeout(okInit, initDelayMs); else okInit();',
+      '    }',
       '  } else if (method === "session/list") {',
       '    if (!params.cursor) {',
       '      write({ jsonrpc: "2.0", id, result: { sessions: [{ sessionId: "sess_dsh_1", cwd: "/tmp/dsh-proj-1", title: "First DSH", updatedAt: "2026-12-20T10:00:00Z" }], nextCursor: "page2" } });',
@@ -858,6 +874,72 @@ try {
     dshPermClient.close();
   }
   console.log("PASS: dsh_acp session/request_permission enrichment & fail-closed test");
+
+  // 5e. Cold-start concurrent discover deduplicates initialize & failed initialize is retryable
+  const concurrentInitLog = path.join(fakeDshDir, "fake-dsh-concurrent.jsonl");
+  const dshConcurrentClient = createInteractiveAdapter(dshPluginDir, {
+    ...dshBaseEnv,
+    FAKE_DSH_LOG: concurrentInitLog,
+    FAKE_DSH_INIT_DELAY_MS: "100",
+    FAKE_DSH_REJECT_DUPLICATE_INIT: "1",
+  });
+  try {
+    const [disc1, disc2] = await Promise.all([
+      dshConcurrentClient.rpc("agenthub/discover", {}),
+      dshConcurrentClient.rpc("agenthub/discover", {}),
+    ]);
+    assert.equal(disc1.error, undefined);
+    assert.equal(disc2.error, undefined);
+    assert.equal(disc1.result.sessions.length, 2);
+    assert.equal(disc2.result.sessions.length, 2);
+  } finally {
+    dshConcurrentClient.close();
+  }
+  const concurrentEvents = fs
+    .readFileSync(concurrentInitLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(concurrentEvents.filter((e) => e.type === "spawn").length, 1);
+  assert.equal(concurrentEvents.filter((e) => e.type === "initialize").length, 1);
+
+  const retryInitLog = path.join(fakeDshDir, "fake-dsh-retry.jsonl");
+  const dshRetryClient = createInteractiveAdapter(dshPluginDir, {
+    ...dshBaseEnv,
+    FAKE_DSH_LOG: retryInitLog,
+    FAKE_DSH_INIT_DELAY_MS: "50",
+    FAKE_DSH_FAIL_FIRST_INIT: "1",
+    FAKE_DSH_REJECT_DUPLICATE_INIT: "1",
+  });
+  try {
+    const [fail1, fail2] = await Promise.all([
+      dshRetryClient.rpc("agenthub/discover", {}),
+      dshRetryClient.rpc("agenthub/discover", {}),
+    ]);
+    assert.equal(fail1.error?.code, -32000);
+    assert.match(fail1.error?.message || "", /transient initialize failure/);
+    assert.equal(fail2.error?.code, -32000);
+    assert.match(fail2.error?.message || "", /transient initialize failure/);
+
+    const [ok1, ok2] = await Promise.all([
+      dshRetryClient.rpc("agenthub/discover", {}),
+      dshRetryClient.rpc("agenthub/discover", {}),
+    ]);
+    assert.equal(ok1.error, undefined);
+    assert.equal(ok2.error, undefined);
+    assert.equal(ok1.result.sessions.length, 2);
+    assert.equal(ok2.result.sessions.length, 2);
+  } finally {
+    dshRetryClient.close();
+  }
+  const retryEvents = fs
+    .readFileSync(retryInitLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(retryEvents.filter((e) => e.type === "spawn").length, 1);
+  assert.equal(retryEvents.filter((e) => e.type === "initialize").length, 2);
+  console.log("PASS: dsh_acp concurrent cold-start initialize deduplication & retry test");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }

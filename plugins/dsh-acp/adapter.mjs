@@ -182,6 +182,7 @@ function sendError(id, code, message) {
 
 let childProc = null;
 let childInitialized = false;
+let childInitPromise = null;
 let childNextId = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
@@ -413,14 +414,16 @@ function ensureDshChild() {
     throw new Error("dsh CLI 未找到，请安装 @deepseek-ai/dsh 或设置 DSH_BINARY");
   }
   const spec = resolveSpawnSpec(bin, buildDshAcpArgs());
-  childProc = spawn(spec.command, spec.args, {
+  const proc = spawn(spec.command, spec.args, {
     stdio: ["pipe", "pipe", "ignore"],
     env: buildDshChildEnv(),
     ...spec.options,
   });
+  childProc = proc;
   childInitialized = false;
+  childInitPromise = null;
 
-  const rl = readline.createInterface({ input: childProc.stdout, crlfDelay: Infinity });
+  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
@@ -461,18 +464,21 @@ function ensureDshChild() {
     }
   });
 
-  childProc.on("exit", () => {
+  proc.on("exit", () => {
     for (const [, p] of childPending.entries()) {
       p.reject(new Error("dsh_acp_exited"));
     }
     childPending.clear();
     hostPermissions.clear();
     activeSessions.clear();
-    childProc = null;
-    childInitialized = false;
+    if (childProc === proc) {
+      childProc = null;
+      childInitialized = false;
+      childInitPromise = null;
+    }
   });
 
-  return childProc;
+  return proc;
 }
 
 function childRequest(method, params) {
@@ -485,15 +491,36 @@ function childRequest(method, params) {
 }
 
 async function ensureChildInit() {
-  ensureDshChild();
+  const proc = ensureDshChild();
   if (childInitialized) return;
-  const initRes = await childRequest("initialize", {
+  if (childInitPromise) {
+    return childInitPromise;
+  }
+  const initPromise = childRequest("initialize", {
     protocolVersion: 1,
     clientInfo: { name: "AgentHub", version: "2.8.0" },
     clientCapabilities: {},
-  });
-  ingestConfigOptions(initRes?.configOptions);
-  childInitialized = true;
+  })
+    .then((initRes) => {
+      if (childProc !== proc) {
+        throw new Error("dsh_acp_exited");
+      }
+      ingestConfigOptions(initRes?.configOptions);
+      childInitialized = true;
+    })
+    .catch((err) => {
+      if (childProc === proc) {
+        childInitialized = false;
+      }
+      throw err;
+    })
+    .finally(() => {
+      if (childInitPromise === initPromise) {
+        childInitPromise = null;
+      }
+    });
+  childInitPromise = initPromise;
+  return initPromise;
 }
 
 function findConfigOptionId(configOptions, category, fallbackIds) {
