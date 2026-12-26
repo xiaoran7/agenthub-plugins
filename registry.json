@@ -117,6 +117,64 @@
       ]
     },
     {
+      "id": "openhands",
+      "name": "OpenHands",
+      "display_name": "OpenHands CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "OpenHands CLI ACP 适配插件，支持本地会话发现、历史读取、双向路径映射、确定性进程清理与原生 openhands acp 协议代理",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/openhands",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "openhands_",
+      "icon": "icon.svg",
+      "aliases": [
+        "openhands-cli",
+        "openhands_cli",
+        "oh"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "openhands"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/openhands/adapter.mjs",
+          "sha256": "96f4bb893b6aff1ecbc6aa001aaa3d1addf2b7edebc36ed929c15292e2d4b2ab",
+          "size": 38119
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/openhands/icon.svg",
+          "sha256": "464cbc51dcf30e9880573a3931df0e87477fc49009e98e7982e78e83ff972f2e",
+          "size": 758
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/openhands/plugin.json",
+          "sha256": "56ed7b4812f9f94ea84b4431c3a18d3e61c8694823d557c6161e2a13bfbdb0fc",
+          "size": 934
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",

@@ -13,6 +13,9 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
+| `openhands` | [OpenHands CLI](plugins/openhands) | `openhands_` | discover, launch, resume, models, history, approvals |
+
+> Note: Upstream `OpenHands-CLI` (`1.16.0`) is no longer actively maintained; see [`plugins/openhands/README.md`](plugins/openhands/README.md) for usage details, path-mapping configuration, and verified vs. untested scope.
 
 ## Plugin Manifest v1 (`plugin.json`)
 

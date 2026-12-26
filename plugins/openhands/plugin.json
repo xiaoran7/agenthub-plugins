@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "openhands",
+  "name": "OpenHands",
+  "display_name": "OpenHands CLI",
+  "version": "1.0.0",
+  "category": "agent",
+  "description": "OpenHands CLI ACP 适配插件，支持本地会话发现、历史读取、双向路径映射、确定性进程清理与原生 openhands acp 协议代理",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/openhands",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "openhands_",
+  "icon": "icon.svg",
+  "aliases": [
+    "openhands-cli",
+    "openhands_cli",
+    "oh"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "openhands"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "resume": true,
+    "models": true,
+    "history": true,
+    "approvals": true
+  }
+}
