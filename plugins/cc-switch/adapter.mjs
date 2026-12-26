@@ -296,8 +296,9 @@ function httpGetJsonNoOrigin(host, port, reqPath, timeoutMs = PROXY_TIMEOUT_MS) 
         });
         res.on("end", () => {
           const statusCode = Number(res.statusCode || 0);
+          const responded = statusCode > 0;
           if (overflow) {
-            finish({ ok: false, statusCode, data: null, error: "response_too_large" });
+            finish({ ok: false, responded, statusCode, data: null, error: "response_too_large" });
             return;
           }
           const bodyText = Buffer.concat(chunks).toString("utf8");
@@ -309,28 +310,29 @@ function httpGetJsonNoOrigin(host, port, reqPath, timeoutMs = PROXY_TIMEOUT_MS) 
           }
           finish({
             ok: statusCode >= 200 && statusCode < 300,
+            responded,
             statusCode,
             data: parsed,
             error: statusCode >= 200 && statusCode < 300 ? null : `http_${statusCode}`,
           });
         });
         res.on("error", () => {
-          finish({ ok: false, statusCode: 0, data: null, error: "response_error" });
+          finish({ ok: false, responded: false, statusCode: 0, data: null, error: "response_error" });
         });
       },
     );
 
     timer = setTimeout(() => {
       req.destroy();
-      finish({ ok: false, statusCode: 0, data: null, error: "timeout" });
+      finish({ ok: false, responded: false, statusCode: 0, data: null, error: "timeout" });
     }, timeoutMs);
 
     req.on("timeout", () => {
       req.destroy();
-      finish({ ok: false, statusCode: 0, data: null, error: "timeout" });
+      finish({ ok: false, responded: false, statusCode: 0, data: null, error: "timeout" });
     });
     req.on("error", () => {
-      finish({ ok: false, statusCode: 0, data: null, error: "connection_failed" });
+      finish({ ok: false, responded: false, statusCode: 0, data: null, error: "connection_failed" });
     });
     req.end();
   });
@@ -338,18 +340,47 @@ function httpGetJsonNoOrigin(host, port, reqPath, timeoutMs = PROXY_TIMEOUT_MS) 
 
 function sanitizeHealthPayload(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-  return {
-    status: typeof data.status === "string" ? data.status.slice(0, 64) : null,
-    timestamp:
-      typeof data.timestamp === "string" || typeof data.timestamp === "number"
-        ? data.timestamp
-        : null,
-  };
+  const status =
+    typeof data.status === "string" && data.status.trim().length > 0
+      ? data.status.trim().slice(0, 64)
+      : null;
+  const timestamp =
+    (typeof data.timestamp === "string" && data.timestamp.trim().length > 0) ||
+    (typeof data.timestamp === "number" && Number.isFinite(data.timestamp))
+      ? data.timestamp
+      : null;
+  if (status === null && timestamp === null) return null;
+  return { status, timestamp };
 }
 
 function sanitizeStatusPayload(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-  const activeTargets = Array.isArray(data.active_targets)
+  const running = typeof data.running === "boolean" ? data.running : null;
+  const port = typeof data.port === "number" && Number.isFinite(data.port) ? data.port : null;
+  const totalRequests =
+    typeof data.total_requests === "number" && Number.isFinite(data.total_requests)
+      ? data.total_requests
+      : null;
+  const successRequests =
+    typeof data.success_requests === "number" && Number.isFinite(data.success_requests)
+      ? data.success_requests
+      : null;
+  const failedRequests =
+    typeof data.failed_requests === "number" && Number.isFinite(data.failed_requests)
+      ? data.failed_requests
+      : null;
+  const hasActiveTargets = Array.isArray(data.active_targets);
+  if (
+    running === null &&
+    port === null &&
+    totalRequests === null &&
+    successRequests === null &&
+    failedRequests === null &&
+    !hasActiveTargets
+  ) {
+    return null;
+  }
+  const activeTargets = hasActiveTargets
     ? data.active_targets.slice(0, 32).map((t) => ({
         app_type: typeof t?.app_type === "string" ? t.app_type.slice(0, 64) : null,
         provider_id: typeof t?.provider_id === "string" ? t.provider_id.slice(0, 128) : null,
@@ -357,11 +388,11 @@ function sanitizeStatusPayload(data) {
       }))
     : [];
   return {
-    running: typeof data.running === "boolean" ? data.running : null,
-    port: typeof data.port === "number" ? data.port : null,
-    total_requests: typeof data.total_requests === "number" ? data.total_requests : null,
-    success_requests: typeof data.success_requests === "number" ? data.success_requests : null,
-    failed_requests: typeof data.failed_requests === "number" ? data.failed_requests : null,
+    running,
+    port,
+    total_requests: totalRequests,
+    success_requests: successRequests,
+    failed_requests: failedRequests,
     active_targets: activeTargets,
   };
 }
@@ -373,6 +404,7 @@ export async function probeLocalProxy(host, port, timeoutMs = PROXY_TIMEOUT_MS) 
     return {
       host: String(host || ""),
       port: Number.isFinite(numericPort) ? numericPort : null,
+      portReachable: false,
       reachable: false,
       skipped: true,
       reason: "non_loopback_address_rejected",
@@ -384,6 +416,7 @@ export async function probeLocalProxy(host, port, timeoutMs = PROXY_TIMEOUT_MS) 
     return {
       host: normalizedHost,
       port: null,
+      portReachable: false,
       reachable: false,
       skipped: true,
       reason: "invalid_port",
@@ -397,15 +430,24 @@ export async function probeLocalProxy(host, port, timeoutMs = PROXY_TIMEOUT_MS) 
     httpGetJsonNoOrigin(normalizedHost, numericPort, "/status", timeoutMs),
   ]);
 
-  const reachable = Boolean(healthRes.ok || statusRes.ok);
+  const health = healthRes.ok ? sanitizeHealthPayload(healthRes.data) : null;
+  const status = statusRes.ok ? sanitizeStatusPayload(statusRes.data) : null;
+  const portReachable = Boolean(healthRes.responded || statusRes.responded);
+  const reachable = Boolean(health !== null || status !== null);
+  const reason = reachable
+    ? null
+    : portReachable && (healthRes.ok || statusRes.ok)
+      ? "unrecognized_proxy_response"
+      : healthRes.error || statusRes.error || "unreachable";
   return {
     host: normalizedHost,
     port: numericPort,
+    portReachable,
     reachable,
     skipped: false,
-    reason: reachable ? null : healthRes.error || statusRes.error || "unreachable",
-    health: healthRes.ok ? sanitizeHealthPayload(healthRes.data) : null,
-    status: statusRes.ok ? sanitizeStatusPayload(statusRes.data) : null,
+    reason,
+    health,
+    status,
   };
 }
 
@@ -654,9 +696,13 @@ function formatDiagnosticReport(diag, targetAppType = null) {
     } else if (probe.reachable) {
       const running = probe.status?.running ?? "unknown";
       const totalReqs = probe.status?.total_requests ?? "n/a";
-      const healthStatus = probe.health?.status ?? "ok";
+      const healthStatus = probe.health?.status ?? "unknown";
       lines.push(
         `- ${probe.host}:${probe.port} reachable (health=${healthStatus}, running=${running}, total_requests=${totalReqs})`,
+      );
+    } else if (probe.portReachable) {
+      lines.push(
+        `- ${probe.host}:${probe.port} port reachable, unrecognized proxy (${probe.reason})`,
       );
     } else {
       lines.push(`- ${probe.host}:${probe.port} unreachable (${probe.reason})`);

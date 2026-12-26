@@ -672,9 +672,12 @@ try {
   );
 
   // 5e. Windows path handling & loopback host guard unit checks
-  const { resolveConfigDir: resolveCcConfigDir, isLoopbackHost: isCcLoopbackHost } = await import(
-    pathToFileURL(path.join(rootDir, "plugins/cc-switch/adapter.mjs")).href
-  );
+  const {
+    resolveConfigDir: resolveCcConfigDir,
+    isLoopbackHost: isCcLoopbackHost,
+    probeLocalProxy: probeCcLocalProxy,
+    collectDiagnostics: collectCcDiagnostics,
+  } = await import(pathToFileURL(path.join(rootDir, "plugins/cc-switch/adapter.mjs")).href);
   assert.equal(
     resolveCcConfigDir({ USERPROFILE: "C:\\Users\\Alice" }, "win32"),
     "C:\\Users\\Alice\\.cc-switch",
@@ -692,6 +695,158 @@ try {
   for (const badHost of ["0.0.0.0", "192.168.1.10", "example.com", "::", "127.0.0.2", ""]) {
     assert.equal(isCcLoopbackHost(badHost), false, `Expected non-loopback: ${badHost}`);
   }
+
+  // 5f. Proxy response discrimination fixtures: HTML, empty 204, unrelated JSON, and single-endpoint valid
+  async function withLoopbackServer(handler, fn) {
+    const server = http.createServer(handler);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      await fn(server.address().port);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  function createProxyOnlyConfigDir(name, port) {
+    const dir = path.join(tmpHome, name);
+    fs.mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(path.join(dir, "cc-switch.db"));
+    db.exec(`
+      PRAGMA user_version = 31;
+      CREATE TABLE proxy_config (
+        app_type TEXT PRIMARY KEY,
+        proxy_enabled INTEGER NOT NULL DEFAULT 0,
+        listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
+        listen_port INTEGER NOT NULL DEFAULT 15721,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        auto_failover_enabled INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO proxy_config VALUES ('claude', 1, '127.0.0.1', ${port}, 1, 0);
+    `);
+    db.close();
+    return dir;
+  }
+
+  // 200 + HTML on both /health and /status must not be misreported as a healthy proxy
+  await withLoopbackServer(
+    (_req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.end("<!doctype html><html><body>Other Local Service</body></html>");
+    },
+    async (port) => {
+      const probe = await probeCcLocalProxy("127.0.0.1", port);
+      assert.equal(probe.portReachable, true);
+      assert.equal(probe.reachable, false);
+      assert.equal(probe.health, null);
+      assert.equal(probe.status, null);
+      assert.equal(probe.reason, "unrecognized_proxy_response");
+
+      const htmlDir = createProxyOnlyConfigDir("cc-switch-html-proxy", port);
+      const diag = await collectCcDiagnostics({ CC_SWITCH_CONFIG_DIR: htmlDir });
+      assert.equal(diag.proxyReachable, false);
+      const [histRes] = await callAdapter(
+        path.join(rootDir, "plugins/cc-switch"),
+        { HOME: tmpHome, USERPROFILE: tmpHome, CC_SWITCH_CONFIG_DIR: htmlDir },
+        [["agenthub/history", { sessionId: "ccswitch_overview" }]],
+      );
+      assert.equal(histRes.items.length, 1);
+      assert.match(histRes.items[0].text, /port reachable, unrecognized proxy/);
+      assert.equal(histRes.items[0].text.includes("health=ok"), false);
+    },
+  );
+
+  // Empty 204 No Content on both endpoints
+  await withLoopbackServer(
+    (_req, res) => {
+      res.statusCode = 204;
+      res.end();
+    },
+    async (port) => {
+      const probe = await probeCcLocalProxy("127.0.0.1", port);
+      assert.equal(probe.portReachable, true);
+      assert.equal(probe.reachable, false);
+      assert.equal(probe.health, null);
+      assert.equal(probe.status, null);
+      assert.equal(probe.reason, "unrecognized_proxy_response");
+    },
+  );
+
+  // 200 + unrelated JSON on both endpoints
+  await withLoopbackServer(
+    (_req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ service: "unrelated-app", ok: true, version: "9.9.9" }));
+    },
+    async (port) => {
+      const probe = await probeCcLocalProxy("127.0.0.1", port);
+      assert.equal(probe.portReachable, true);
+      assert.equal(probe.reachable, false);
+      assert.equal(probe.health, null);
+      assert.equal(probe.status, null);
+      assert.equal(probe.reason, "unrecognized_proxy_response");
+    },
+  );
+
+  // Only /status valid (/health returns 200 HTML) -> confirmed proxy, health must be "unknown" (not "ok")
+  await withLoopbackServer(
+    (req, res) => {
+      if (req.url === "/status") {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ running: true, total_requests: 7 }));
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "text/html");
+      res.end("<html>not health json</html>");
+    },
+    async (port) => {
+      const probe = await probeCcLocalProxy("127.0.0.1", port);
+      assert.equal(probe.portReachable, true);
+      assert.equal(probe.reachable, true);
+      assert.equal(probe.reason, null);
+      assert.equal(probe.health, null);
+      assert.equal(probe.status?.running, true);
+      assert.equal(probe.status?.total_requests, 7);
+
+      const statusOnlyDir = createProxyOnlyConfigDir("cc-switch-status-only", port);
+      const [probeRes, histRes] = await callAdapter(
+        path.join(rootDir, "plugins/cc-switch"),
+        { HOME: tmpHome, USERPROFILE: tmpHome, CC_SWITCH_CONFIG_DIR: statusOnlyDir },
+        [
+          ["agenthub/probe", {}],
+          ["agenthub/history", { sessionId: "ccswitch_overview" }],
+        ],
+      );
+      assert.equal(probeRes.diagnostics.proxy_reachable, true);
+      assert.match(histRes.items[0].text, /health=unknown, running=true, total_requests=7/);
+      assert.equal(histRes.items[0].text.includes("health=ok"), false);
+    },
+  );
+
+  // Only /health valid (/status returns empty 204) -> confirmed proxy
+  await withLoopbackServer(
+    (req, res) => {
+      if (req.url === "/health") {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ status: "healthy", timestamp: "2026-12-26T12:00:00Z" }));
+        return;
+      }
+      res.statusCode = 204;
+      res.end();
+    },
+    async (port) => {
+      const probe = await probeCcLocalProxy("127.0.0.1", port);
+      assert.equal(probe.portReachable, true);
+      assert.equal(probe.reachable, true);
+      assert.equal(probe.reason, null);
+      assert.deepEqual(probe.health, { status: "healthy", timestamp: "2026-12-26T12:00:00Z" });
+      assert.equal(probe.status, null);
+    },
+  );
   console.log("PASS: cc_switch read-only tool plugin fixture tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
