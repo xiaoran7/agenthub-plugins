@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`cc_switch` (`plugins/cc-switch`)**: Added a zero-dependency, read-only `category: "tool"` diagnostic plugin for desktop CC Switch (`farion1231/cc-switch` `v4.0.63`, session prefix `ccswitch_`, strictly distinct from `kaitranntt/ccs`). Opens `cc-switch.db` read-only (`{ readOnly: true }` + `PRAGMA query_only = ON`) querying only non-secret metadata columns, parses `settings.json` through a strict non-secret allowlist, probes local loopback proxies (`127.0.0.1`, `::1`, `localhost`) via `GET /health` and `GET /status` without an `Origin` header (1500ms timeout), rejects unsupported agent methods with `-32601`, and adds isolated validation fixtures in `scripts/validate-plugins.mjs`.
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。

@@ -4,6 +4,64 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "cc_switch",
+      "name": "CC Switch",
+      "display_name": "CC Switch Desktop",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only diagnostic tool plugin for desktop CC Switch (farion1231/cc-switch): inspects non-secret SQLite metadata, allowlisted settings, and local loopback proxy health without exposing credentials or mutating state",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/cc-switch",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "ccswitch_",
+      "icon": "icon.svg",
+      "aliases": [
+        "cc-switch",
+        "ccswitch"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "cc-switch",
+          "cc-switch.exe"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/cc-switch/adapter.mjs",
+          "sha256": "44cba6b532154fe044998739de834c00e318e2ee63d46c5eb079d86220509cea",
+          "size": 25042
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/cc-switch/icon.svg",
+          "sha256": "c326d6baf034774c9d1da307b40d4a2328411328eb92734f2408092b31d4b07c",
+          "size": 524
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/cc-switch/plugin.json",
+          "sha256": "6611eb3872503656b71c423161f07ae16baed298e181d484ac44219da8499ed8",
+          "size": 1007
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
