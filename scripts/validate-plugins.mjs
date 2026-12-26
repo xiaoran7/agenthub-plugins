@@ -855,6 +855,110 @@ rl.on("line", (line) => {
   const unresolvableCmd = path.join(cjkShimDir, "plain.cmd");
   fs.writeFileSync(unresolvableCmd, "@echo off\r\nmybin.exe %*\r\n");
   assert.throws(() => resolveQoderSpawn(unresolvableCmd, ["--acp"], "win32"));
+
+  // 5f. Child stderr redaction & exit-reason differentiation regression test
+  const syntheticEmail = "synthetic.user@example.invalid";
+  const syntheticNote = "PRIVATE_LOCAL_NOTE_94821";
+  const crashCounterFile = path.join(tmpHome, "qoder-crash-count.txt");
+  const crashingQoderBin = path.join(tmpHome, "crashing-qodercli.mjs");
+  fs.writeFileSync(
+    crashingQoderBin,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    const countFile = process.env.QODER_CRASH_COUNTER;
+    const attempt = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8").trim()) + 1 : 1;
+    fs.writeFileSync(countFile, String(attempt));
+    process.stderr.write("diag email=${syntheticEmail} note=${syntheticNote}\\n");
+    if (attempt === 1) {
+      process.exit(1);
+    }
+    if (attempt === 2) {
+      process.exit(0);
+    }
+    process.kill(process.pid, "SIGTERM");
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const crashReqs = [
+    { jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: cjkWorkspace } },
+    { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: cjkWorkspace } },
+    ...(process.platform !== "win32"
+      ? [{ jsonrpc: "2.0", id: 3, method: "session/new", params: { cwd: cjkWorkspace } }]
+      : []),
+  ];
+  const crashAdapter = spawn(process.execPath, ["adapter.mjs"], {
+    cwd: path.join(rootDir, "plugins/qoder-cli"),
+    env: {
+      ...process.env,
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      QODER_BINARY: crashingQoderBin,
+      QODER_CRASH_COUNTER: crashCounterFile,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const cRl = readline.createInterface({ input: crashAdapter.stdout, crlfDelay: Infinity });
+    const cPending = new Map();
+    cRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && cPending.has(msg.id)) {
+        const p = cPending.get(msg.id);
+        cPending.delete(msg.id);
+        p.resolve(msg);
+      }
+    });
+    const sendCrashReq = (req) =>
+      new Promise((resolve) => {
+        cPending.set(req.id, { resolve });
+        crashAdapter.stdin.write(JSON.stringify(req) + "\n");
+      });
+
+    const exit1Resp = await sendCrashReq(crashReqs[0]);
+    assert.equal(exit1Resp.error?.code, -32000);
+    assert.match(exit1Resp.error?.message || "", /qoder_acp_exited \(code=1\)/);
+    assert.match(exit1Resp.error?.message || "", /qodercli --acp/i);
+    assert.ok(!JSON.stringify(exit1Resp).includes(syntheticEmail), "stderr synthetic email must not leak into JSON-RPC error");
+    assert.ok(!JSON.stringify(exit1Resp).includes(syntheticNote), "stderr synthetic private note must not leak into JSON-RPC error");
+
+    const exit0Resp = await sendCrashReq(crashReqs[1]);
+    assert.equal(exit0Resp.error?.code, -32000);
+    assert.match(exit0Resp.error?.message || "", /qoder_acp_closed \(code=0\)/);
+    assert.notEqual(exit0Resp.error?.message, exit1Resp.error?.message);
+    assert.ok(!JSON.stringify(exit0Resp).includes(syntheticEmail));
+    assert.ok(!JSON.stringify(exit0Resp).includes(syntheticNote));
+
+    if (process.platform !== "win32") {
+      const sigTermResp = await sendCrashReq(crashReqs[2]);
+      assert.equal(sigTermResp.error?.code, -32000);
+      assert.match(sigTermResp.error?.message || "", /qoder_acp_terminated \(signal=SIGTERM\)/);
+      assert.notEqual(sigTermResp.error?.message, exit1Resp.error?.message);
+      assert.notEqual(sigTermResp.error?.message, exit0Resp.error?.message);
+      assert.ok(!JSON.stringify(sigTermResp).includes(syntheticEmail));
+      assert.ok(!JSON.stringify(sigTermResp).includes(syntheticNote));
+    }
+  } finally {
+    crashAdapter.kill();
+  }
   console.log("PASS: qoder_cli ACP plugin fixture, lifecycle & Windows shim tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

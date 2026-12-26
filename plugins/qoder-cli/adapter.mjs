@@ -576,9 +576,32 @@ let childProc = null;
 let childInitialized = false;
 let childInitPromise = null;
 let childNextId = 1;
-let childStderrTail = "";
 const childPending = new Map();
 const hostPermissions = new Map();
+
+export function formatChildExitError(code, signal) {
+  if (signal) {
+    return `qoder_acp_terminated (signal=${signal}). Qoder CLI terminated by signal; retry the request or run 'qodercli --acp' locally to inspect diagnostics.`;
+  }
+  if (typeof code === "number" && code !== 0) {
+    return `qoder_acp_exited (code=${code}). Check Qoder CLI installation and authentication, or run 'qodercli --acp' locally to inspect diagnostics.`;
+  }
+  if (code === 0) {
+    return "qoder_acp_closed (code=0). Qoder CLI exited before completing the request; retry or inspect local Qoder CLI logs.";
+  }
+  return "qoder_acp_exited (code=unknown). Check Qoder CLI installation or run 'qodercli --acp' locally to inspect diagnostics.";
+}
+
+export function formatChildSpawnError(err) {
+  const errCode = err && typeof err === "object" && typeof err.code === "string" ? err.code : "";
+  if (errCode === "ENOENT") {
+    return `qoder_acp_spawn_error (code=ENOENT). ${MISSING_BINARY_ERROR}`;
+  }
+  if (errCode === "EACCES" || errCode === "EPERM") {
+    return `qoder_acp_spawn_error (code=${errCode}). Ensure the Qoder CLI binary has execute permissions or set QODER_BINARY.`;
+  }
+  return `qoder_acp_spawn_error (code=${errCode || "unknown"}). Failed to start Qoder CLI; verify QODER_BINARY or reinstall '@qoder-ai/qodercli'.`;
+}
 
 function resetChildState(reason) {
   const err = new Error(reason);
@@ -590,7 +613,6 @@ function resetChildState(reason) {
   childProc = null;
   childInitialized = false;
   childInitPromise = null;
-  childStderrTail = "";
 }
 
 function ensureQoderChild() {
@@ -602,7 +624,6 @@ function ensureQoderChild() {
     throw new Error(MISSING_BINARY_ERROR);
   }
   const spec = resolveSpawnSpec(bin, ["--acp"]);
-  childStderrTail = "";
   const proc = spawn(spec.command, spec.args, {
     stdio: ["pipe", "pipe", "pipe"],
     ...spec.options,
@@ -611,10 +632,8 @@ function ensureQoderChild() {
   childInitialized = false;
   childInitPromise = null;
 
-  proc.stderr?.on("data", (chunk) => {
-    const text = chunk.toString("utf8");
-    childStderrTail = (childStderrTail + text).slice(-4096);
-  });
+  // Drain stderr without echoing raw diagnostics into host JSON-RPC errors.
+  proc.stderr?.resume();
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
@@ -655,15 +674,13 @@ function ensureQoderChild() {
 
   proc.on("error", (err) => {
     if (childProc === proc) {
-      resetChildState(err instanceof Error ? err.message : String(err));
+      resetChildState(formatChildSpawnError(err));
     }
   });
 
   proc.on("exit", (code, signal) => {
     if (childProc === proc) {
-      const detail = childStderrTail.trim();
-      const suffix = detail ? `: ${detail}` : "";
-      resetChildState(`qoder_acp_exited (code=${code}, signal=${signal})${suffix}`);
+      resetChildState(formatChildExitError(code, signal));
     }
   });
 
