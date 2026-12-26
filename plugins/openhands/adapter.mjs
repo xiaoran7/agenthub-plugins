@@ -697,6 +697,8 @@ function sendError(id, code, message) {
 let childProc = null;
 let childRl = null;
 let childInitialized = false;
+let childInitPromise = null;
+let childInitProc = null;
 let childNextId = 1;
 let permSeq = 0;
 let shutdownPromise = null;
@@ -740,6 +742,8 @@ async function shutdownChild(reason = "openhands_shutdown", { exitCode = null } 
     childProc = null;
     childRl = null;
     childInitialized = false;
+    childInitPromise = null;
+    childInitProc = null;
 
     if (rl) {
       try {
@@ -855,14 +859,17 @@ function ensureOpenHandsChild() {
     throw new Error("openhands CLI not found in OPENHANDS_BINARY, ~/.local/bin, or PATH");
   }
   const spec = resolveSpawnSpec(bin, ["acp"]);
-  childProc = spawn(spec.command, spec.args, {
+  const proc = spawn(spec.command, spec.args, {
     stdio: ["pipe", "pipe", "ignore"],
     ...spec.options,
   });
-  childProc.stdin.on("error", () => {});
+  childProc = proc;
+  proc.stdin.on("error", () => {});
   childInitialized = false;
+  childInitPromise = null;
+  childInitProc = null;
 
-  const rl = readline.createInterface({ input: childProc.stdout, crlfDelay: Infinity });
+  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   childRl = rl;
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -913,21 +920,27 @@ function ensureOpenHandsChild() {
     }
   });
 
-  childProc.on("exit", () => {
-    rejectAllPending("openhands_acp_exited");
-    if (childRl) {
-      try {
-        childRl.close();
-      } catch {
-        // ignore
+  proc.on("exit", () => {
+    if (childProc === proc) {
+      rejectAllPending("openhands_acp_exited");
+      if (childRl === rl) {
+        try {
+          childRl.close();
+        } catch {
+          // ignore
+        }
+        childRl = null;
       }
-      childRl = null;
+      childProc = null;
+      childInitialized = false;
     }
-    childProc = null;
-    childInitialized = false;
+    if (childInitProc === proc) {
+      childInitPromise = null;
+      childInitProc = null;
+    }
   });
 
-  return childProc;
+  return proc;
 }
 
 function childRequest(method, params) {
@@ -946,14 +959,38 @@ function childNotify(method, params) {
 }
 
 async function ensureChildInit() {
-  ensureOpenHandsChild();
-  if (childInitialized) return;
-  await childRequest("initialize", {
-    protocolVersion: PROTOCOL_VERSION,
-    clientInfo: { name: "AgentHub", version: "2.8.0" },
-    clientCapabilities: {},
-  });
-  childInitialized = true;
+  const proc = ensureOpenHandsChild();
+  if (childInitialized && childInitProc === proc) return;
+  if (childInitPromise && childInitProc === proc) {
+    return childInitPromise;
+  }
+  childInitProc = proc;
+  const initPromise = (async () => {
+    try {
+      await childRequest("initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        clientInfo: { name: "AgentHub", version: "2.8.0" },
+        clientCapabilities: {},
+      });
+      if (childProc === proc) {
+        childInitialized = true;
+      }
+    } catch (err) {
+      if (childProc === proc) {
+        childInitialized = false;
+      }
+      if (childInitProc === proc) {
+        childInitProc = null;
+      }
+      throw err;
+    } finally {
+      if (childInitPromise === initPromise) {
+        childInitPromise = null;
+      }
+    }
+  })();
+  childInitPromise = initPromise;
+  return initPromise;
 }
 
 function requireValidUuid(sessionId) {

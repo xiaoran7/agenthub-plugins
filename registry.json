@@ -157,8 +157,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/openhands/adapter.mjs",
-          "sha256": "96f4bb893b6aff1ecbc6aa001aaa3d1addf2b7edebc36ed929c15292e2d4b2ab",
-          "size": 38119
+          "sha256": "63807f1d35c17d5b615e898ea6e6d322a020bf598ad36bd6e2c5bc4898932a9b",
+          "size": 39064
         },
         {
           "path": "icon.svg",

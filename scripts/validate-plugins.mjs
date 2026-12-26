@@ -540,6 +540,7 @@ try {
   // 4d. Fake openhands CLI (`--version` and `acp`) for live stdio protocol, streaming, cancel & EOF reclamation
   const fakeOhBin = path.join(tmpHome, "fake-openhands");
   const fakeOhPidFile = path.join(tmpHome, "fake-oh.pid");
+  const fakeOhInitCountFile = path.join(tmpHome, "fake-oh-init-count.txt");
   const fakeOhScript = `#!/usr/bin/env node
 import fs from "node:fs";
 import readline from "node:readline";
@@ -563,6 +564,14 @@ if (process.env.FAKE_IGNORE_SIGTERM === "1") {
 }
 
 const SESSION_UUID = "22222222-3333-4444-8555-666666666666";
+const initDelayMs = Number(process.env.FAKE_INIT_DELAY_MS || "0");
+const rejectDupInit = process.env.FAKE_REJECT_DUP_INIT === "1";
+const failFirstInit = process.env.FAKE_FAIL_FIRST_INIT === "1";
+const multiSession = process.env.FAKE_MULTI_SESSION === "1";
+let initCount = 0;
+let initSucceeded = false;
+let initInFlight = false;
+let sessionSeq = 0;
 let turnCount = 0;
 let pendingTurn2 = null;
 let pendingPerm = null;
@@ -612,11 +621,33 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "initialize") {
+    initCount += 1;
+    if (process.env.FAKE_INIT_COUNT_FILE) {
+      fs.writeFileSync(process.env.FAKE_INIT_COUNT_FILE, String(initCount), "utf8");
+    }
     if (msg.params?.protocolVersion !== 1) {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Expected integer protocolVersion 1" } });
       return;
     }
-    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    if (rejectDupInit && (initSucceeded || initInFlight)) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "duplicate initialize" } });
+      return;
+    }
+    initInFlight = true;
+    const finishInit = () => {
+      initInFlight = false;
+      if (failFirstInit && initCount === 1) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient initialize failure" } });
+        return;
+      }
+      initSucceeded = true;
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    };
+    if (initDelayMs > 0) {
+      setTimeout(finishInit, initDelayMs);
+    } else {
+      finishInit();
+    }
     return;
   }
 
@@ -625,7 +656,11 @@ rl.on("line", (line) => {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Expected sandbox cwd /workspace" } });
       return;
     }
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: SESSION_UUID } });
+    sessionSeq += 1;
+    const sid = multiSession
+      ? \`22222222-3333-4444-8555-\${String(sessionSeq).padStart(12, "0")}\`
+      : SESSION_UUID;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid } });
     return;
   }
 
@@ -862,7 +897,85 @@ setInterval(() => {}, 1000);
   stubborn.child.stdin.end();
   await adapterExit2;
   assert.throws(() => process.kill(fakePid2, 0), { code: "ESRCH" });
-  console.log("PASS: openhands ACP plugin fixture, path-mapping, streaming, cancel & cleanup tests");
+
+  // Concurrent cold-start session/new must deduplicate initialize handshake per child instance
+  if (fs.existsSync(fakeOhPidFile)) fs.unlinkSync(fakeOhPidFile);
+  if (fs.existsSync(fakeOhInitCountFile)) fs.unlinkSync(fakeOhInitCountFile);
+  const concurrent = await runOpenHandsLiveSession({
+    FAKE_INIT_DELAY_MS: "150",
+    FAKE_REJECT_DUP_INIT: "1",
+    FAKE_MULTI_SESSION: "1",
+    FAKE_INIT_COUNT_FILE: fakeOhInitCountFile,
+  });
+  const [concNew1, concNew2] = await Promise.all([
+    concurrent.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] }),
+    concurrent.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] }),
+  ]);
+  assert.equal(concNew1.error, undefined, `Unexpected error on concurrent session/new #1: ${JSON.stringify(concNew1)}`);
+  assert.equal(concNew2.error, undefined, `Unexpected error on concurrent session/new #2: ${JSON.stringify(concNew2)}`);
+  assert.ok(concNew1.result?.sessionId?.startsWith("openhands_"));
+  assert.ok(concNew2.result?.sessionId?.startsWith("openhands_"));
+  assert.notEqual(concNew1.result.sessionId, concNew2.result.sessionId);
+  assert.equal(Number(fs.readFileSync(fakeOhInitCountFile, "utf8").trim()), 1);
+
+  // Killing the child resets init state so the next session/new spawns and handshakes a fresh child once
+  const concPid1 = Number(fs.readFileSync(fakeOhPidFile, "utf8").trim());
+  assert.ok(Number.isInteger(concPid1) && concPid1 > 0);
+  process.kill(concPid1, "SIGKILL");
+  for (let i = 0; i < 40; i += 1) {
+    try {
+      process.kill(concPid1, 0);
+      await new Promise((r) => setTimeout(r, 10));
+    } catch {
+      break;
+    }
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  const concAfterCrash = await concurrent.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] });
+  assert.equal(concAfterCrash.error, undefined, `Unexpected error after child exit: ${JSON.stringify(concAfterCrash)}`);
+  assert.ok(concAfterCrash.result?.sessionId?.startsWith("openhands_"));
+  const concPid2 = Number(fs.readFileSync(fakeOhPidFile, "utf8").trim());
+  assert.notEqual(concPid2, concPid1);
+  assert.equal(Number(fs.readFileSync(fakeOhInitCountFile, "utf8").trim()), 1);
+  const adapterExit3 = new Promise((resolve) => concurrent.child.once("exit", resolve));
+  concurrent.child.stdin.end();
+  await adapterExit3;
+  assert.throws(() => process.kill(concPid2, 0), { code: "ESRCH" });
+
+  // Failed cold-start initialize clears shared Promise so subsequent concurrent requests can retry cleanly
+  if (fs.existsSync(fakeOhPidFile)) fs.unlinkSync(fakeOhPidFile);
+  if (fs.existsSync(fakeOhInitCountFile)) fs.unlinkSync(fakeOhInitCountFile);
+  const retryable = await runOpenHandsLiveSession({
+    FAKE_INIT_DELAY_MS: "50",
+    FAKE_FAIL_FIRST_INIT: "1",
+    FAKE_REJECT_DUP_INIT: "1",
+    FAKE_MULTI_SESSION: "1",
+    FAKE_INIT_COUNT_FILE: fakeOhInitCountFile,
+  });
+  const [failNew1, failNew2] = await Promise.all([
+    retryable.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] }),
+    retryable.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] }),
+  ]);
+  assert.equal(failNew1.error?.code, -32000);
+  assert.equal(failNew2.error?.code, -32000);
+  assert.equal(Number(fs.readFileSync(fakeOhInitCountFile, "utf8").trim()), 1);
+
+  const [retryNew1, retryNew2] = await Promise.all([
+    retryable.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] }),
+    retryable.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] }),
+  ]);
+  assert.equal(retryNew1.error, undefined, `Unexpected error on retry session/new #1: ${JSON.stringify(retryNew1)}`);
+  assert.equal(retryNew2.error, undefined, `Unexpected error on retry session/new #2: ${JSON.stringify(retryNew2)}`);
+  assert.ok(retryNew1.result?.sessionId?.startsWith("openhands_"));
+  assert.ok(retryNew2.result?.sessionId?.startsWith("openhands_"));
+  assert.notEqual(retryNew1.result.sessionId, retryNew2.result.sessionId);
+  assert.equal(Number(fs.readFileSync(fakeOhInitCountFile, "utf8").trim()), 2);
+  const retryPid = Number(fs.readFileSync(fakeOhPidFile, "utf8").trim());
+  const adapterExit4 = new Promise((resolve) => retryable.child.once("exit", resolve));
+  retryable.child.stdin.end();
+  await adapterExit4;
+  assert.throws(() => process.kill(retryPid, 0), { code: "ESRCH" });
+  console.log("PASS: openhands ACP plugin fixture, path-mapping, streaming, cancel, concurrent init & cleanup tests");
 
   // 5. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
