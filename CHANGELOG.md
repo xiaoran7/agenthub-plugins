@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`mistral_vibe` (`plugins/mistral-vibe`)**：新增零依赖 Mistral Vibe ACP 插件（面向 `mistralai/mistral-vibe` `v3.2.9` 原生 `vibe-acp` 协议服务），支持 `VIBE_ACP_BIN`/`PATH`/`~/.local/bin`/`~/.vibe/bin` 二进制探测与 Windows `.cmd`/`.exe` shim 解析、`protocolVersion`（对外 `"1.0"` / 对子进程整数 `1`）转换、`vibe_` 会话前缀映射与 `-32602` 非法 ID 拦截、`$VIBE_HOME/config.toml` 模型解析与 `session/set_config_option` 动态切模、双向 `session/request_permission` 审批与 `session/cancel`、确定性子进程回收（`SIGTERM` 1500 ms 后升级 `SIGKILL`/`taskkill`），以及带 `realpath` 边界防护的 `$VIBE_HOME/logs/session/` 本地会话发现与历史回放，并在 `scripts/validate-plugins.mjs` 补齐合成测试套件。
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。

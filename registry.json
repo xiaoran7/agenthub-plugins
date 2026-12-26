@@ -117,6 +117,63 @@
       ]
     },
     {
+      "id": "mistral_vibe",
+      "name": "Mistral Vibe",
+      "display_name": "Mistral Vibe",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Mistral Vibe ACP 适配插件，支持本地会话发现、历史读取与 vibe-acp 原生协议代理",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/mistral-vibe",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "vibe_",
+      "icon": "icon.svg",
+      "aliases": [
+        "vibe",
+        "mistral-vibe"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "vibe-acp"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/mistral-vibe/adapter.mjs",
+          "sha256": "43f5c808c427cbc32988f955165bea6dc6e88c617d1838e5672b351696d97ead",
+          "size": 31572
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/mistral-vibe/icon.svg",
+          "sha256": "79ceb05116091f3c8c493b35c410474090d0ab9a2448f35c066b80e946d14419",
+          "size": 845
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/mistral-vibe/plugin.json",
+          "sha256": "6cf2dba0c8b50f844b22fd58f833ef5f068a419c66fad389284490c879b86170",
+          "size": 865
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",
