@@ -4,6 +4,66 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "factory_droid",
+      "name": "Factory Droid",
+      "display_name": "Factory Droid",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Factory Droid ACP 适配插件，通过官方 stream-jsonrpc (1.509.0) 协议驱动 droid exec，支持只读默认策略、多轮流式对话、取消中断、模型列表与双向审批",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/factory-droid",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "droid_",
+      "icon": "icon.svg",
+      "aliases": [
+        "droid",
+        "factory"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": false,
+        "approvals": true,
+        "images": false,
+        "cancel": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "transport": "acp_stdio",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "droid"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/factory-droid/adapter.mjs",
+          "sha256": "40f2a8f17db12f1e05e883ea77d29f87b6ea89bf631b0ad387aa84d5a0f9140a",
+          "size": 32780
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/factory-droid/icon.svg",
+          "sha256": "374698569898d48c6319dca64202f8fcf3634c82282ea5d578606491263f4bbd",
+          "size": 371
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/factory-droid/plugin.json",
+          "sha256": "6d8a840b2922e40af017fbf3b2a50b721a3a6dd2d22f1078b18b78ccb23af2b5",
+          "size": 1021
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
