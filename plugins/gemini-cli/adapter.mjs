@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -7,6 +8,12 @@ import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-gemini-cli-acp";
 const PLUGIN_VERSION = "1.0.1";
+const TRANSCRIPT_IO_CONCURRENCY = 16;
+
+// Lightweight summary cache keyed by file path -> { mtimeMs, size, summary } (no messages retained).
+const transcriptSummaryCache = new Map();
+// Index from native sessionId -> transcript file path for O(1) history lookups.
+const sessionPathIndex = new Map();
 
 function homeDir() {
   return process.env.GEMINI_CLI_HOME || process.env.USERPROFILE || process.env.HOME || os.homedir();
@@ -112,28 +119,73 @@ function readJsonSafe(filePath) {
   }
 }
 
-function parseProjectCwd(projectDir) {
-  const rootFile = path.join(projectDir, ".project_root");
-  if (fs.existsSync(rootFile)) {
-    try {
-      const txt = fs.readFileSync(rootFile, "utf8").trim();
-      if (txt) return txt;
-    } catch {
-      // ignore
-    }
+async function readJsonSafeAsync(filePath) {
+  try {
+    return JSON.parse(await fsp.readFile(filePath, "utf8"));
+  } catch {
+    return null;
   }
-  const projectsJson = readJsonSafe(path.join(geminiRoot(), "projects.json"));
-  const hash = path.basename(projectDir);
+}
+
+async function runWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function isTranscriptFileName(name) {
+  return name.startsWith("session-") && (name.endsWith(".json") || name.endsWith(".jsonl"));
+}
+
+async function loadProjectsHashToPathMap() {
+  const map = new Map();
+  const projectsJson = await readJsonSafeAsync(path.join(geminiRoot(), "projects.json"));
   if (projectsJson?.projects && typeof projectsJson.projects === "object") {
     for (const [p, h] of Object.entries(projectsJson.projects)) {
-      if (h === hash) return p;
+      if (typeof h === "string" && !map.has(h)) {
+        map.set(h, p);
+      }
     }
   }
+  return map;
+}
+
+async function parseProjectCwd(projectDir, getProjectsMap) {
+  const rootFile = path.join(projectDir, ".project_root");
+  try {
+    const txt = (await fsp.readFile(rootFile, "utf8")).trim();
+    if (txt) return txt;
+  } catch {
+    // fall through to projects.json lookup
+  }
+  const projectsMap =
+    typeof getProjectsMap === "function"
+      ? await getProjectsMap()
+      : getProjectsMap instanceof Map
+        ? getProjectsMap
+        : await loadProjectsHashToPathMap();
+  const hash = path.basename(projectDir);
+  const mapped = projectsMap.get(hash);
+  if (mapped) return mapped;
   return homeDir();
 }
 
-function parseChatFile(filePath) {
-  const raw = fs.readFileSync(filePath, "utf8");
+async function parseChatFile(filePath) {
+  let raw;
+  try {
+    raw = await fsp.readFile(filePath, "utf8");
+  } catch {
+    return null;
+  }
   let sessionId = path.basename(filePath, path.extname(filePath));
   let messages = [];
   if (filePath.endsWith(".jsonl")) {
@@ -146,6 +198,7 @@ function parseChatFile(filePath) {
       } catch {
         continue;
       }
+      if (!val || typeof val !== "object") continue;
       if (val.sessionId) sessionId = String(val.sessionId);
       const arr = val.messages || val.$set?.messages;
       if (Array.isArray(arr)) messages.push(...arr);
@@ -154,6 +207,7 @@ function parseChatFile(filePath) {
   } else {
     try {
       const val = JSON.parse(raw);
+      if (!val || typeof val !== "object") return null;
       if (val.sessionId) sessionId = String(val.sessionId);
       if (Array.isArray(val.messages)) messages = val.messages;
     } catch {
@@ -177,107 +231,292 @@ function extractText(content) {
   return "";
 }
 
-function discoverSessions() {
-  const tmpRoot = path.join(geminiRoot(), "tmp");
-  if (!fs.existsSync(tmpRoot) || !fs.statSync(tmpRoot).isDirectory()) return [];
+function summarizeChat(parsed, mtimeMs) {
+  if (!parsed || !parsed.sessionId) return null;
+  let title = null;
+  let model = null;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedTokens = 0;
+  let requests = 0;
+  let lastMs = Math.floor(mtimeMs || 0);
 
-  const seen = new Map();
-  for (const proj of fs.readdirSync(tmpRoot, { withFileTypes: true })) {
-    if (!proj.isDirectory()) continue;
-    const projDir = path.join(tmpRoot, proj.name);
-    const chatsDir = path.join(projDir, "chats");
-    if (!fs.existsSync(chatsDir) || !fs.statSync(chatsDir).isDirectory()) continue;
-    const cwd = parseProjectCwd(projDir);
-    for (const file of fs.readdirSync(chatsDir, { withFileTypes: true })) {
-      if (!file.isFile()) continue;
-      if (!file.name.startsWith("session-") || (!file.name.endsWith(".json") && !file.name.endsWith(".jsonl"))) {
-        continue;
-      }
-      const fullPath = path.join(chatsDir, file.name);
-      const parsed = parseChatFile(fullPath);
-      if (!parsed || !parsed.sessionId) continue;
-
-      let title = null;
-      let model = null;
-      let inputTokens = 0;
-      let outputTokens = 0;
-      let cachedTokens = 0;
-      let requests = 0;
-      let lastMs = Math.floor(fs.statSync(fullPath).mtimeMs || 0);
-
-      for (const m of parsed.messages) {
-        const ts = m.timestamp ? Date.parse(m.timestamp) : 0;
-        if (Number.isFinite(ts) && ts > lastMs) lastMs = ts;
-        if (m.type === "user" && !title) {
-          const t = extractText(m.content).trim();
-          if (t) title = t.slice(0, 120);
-        }
-        if (m.type === "gemini") {
-          if (m.model) model = String(m.model);
-          if (m.tokens && typeof m.tokens === "object") {
-            requests += 1;
-            const rawIn = Number(m.tokens.input || 0);
-            const cached = Number(m.tokens.cached || 0);
-            const out = Number(m.tokens.output || 0) + Number(m.tokens.thoughts || 0);
-            inputTokens += Math.max(0, rawIn - cached);
-            cachedTokens += cached;
-            outputTokens += out;
-          }
-        }
-      }
-      const prefixed = toPrefixedId(parsed.sessionId);
-      const existing = seen.get(prefixed);
-      if (!existing || lastMs >= (existing.last_activity_at_ms || 0)) {
-        seen.set(prefixed, {
-          id: prefixed,
-          cwd,
-          title,
-          model,
-          prompt_tokens: inputTokens,
-          completion_tokens: outputTokens,
-          total_tokens: inputTokens + outputTokens,
-          cache_read_tokens: cachedTokens,
-          context_used_tokens: inputTokens + cachedTokens,
-          context_window_tokens: 1_000_000,
-          request_count: Math.max(1, requests),
-          last_activity_at_ms: lastMs,
-          resumable: Boolean(discoverGeminiBinary()),
-          status: { type: "idle" },
-        });
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  for (const m of messages) {
+    if (!m || typeof m !== "object") continue;
+    const ts = m.timestamp ? Date.parse(m.timestamp) : 0;
+    if (Number.isFinite(ts) && ts > lastMs) lastMs = ts;
+    if (m.type === "user" && !title) {
+      const t = extractText(m.content).trim();
+      if (t) title = t.slice(0, 120);
+    }
+    if (m.type === "gemini") {
+      if (m.model) model = String(m.model);
+      if (m.tokens && typeof m.tokens === "object") {
+        requests += 1;
+        const rawIn = Number(m.tokens.input || 0);
+        const cached = Number(m.tokens.cached || 0);
+        const out = Number(m.tokens.output || 0) + Number(m.tokens.thoughts || 0);
+        inputTokens += Math.max(0, rawIn - cached);
+        cachedTokens += cached;
+        outputTokens += out;
       }
     }
   }
+
+  return {
+    sessionId: parsed.sessionId,
+    title,
+    model,
+    prompt_tokens: inputTokens,
+    completion_tokens: outputTokens,
+    total_tokens: inputTokens + outputTokens,
+    cache_read_tokens: cachedTokens,
+    context_used_tokens: inputTokens + cachedTokens,
+    request_count: Math.max(1, requests),
+    last_activity_at_ms: lastMs,
+  };
+}
+
+export async function discoverSessions() {
+  const resumable = Boolean(discoverGeminiBinary());
+  const tmpRoot = path.join(geminiRoot(), "tmp");
+  let projEntries;
+  try {
+    projEntries = await fsp.readdir(tmpRoot, { withFileTypes: true });
+  } catch {
+    transcriptSummaryCache.clear();
+    sessionPathIndex.clear();
+    return [];
+  }
+
+  let projectsMapPromise = null;
+  const getProjectsMap = () => {
+    if (!projectsMapPromise) {
+      projectsMapPromise = loadProjectsHashToPathMap();
+    }
+    return projectsMapPromise;
+  };
+
+  const projDirs = projEntries.filter((proj) => proj.isDirectory()).map((proj) => path.join(tmpRoot, proj.name));
+  const perProjectTasks = await runWithConcurrency(projDirs, TRANSCRIPT_IO_CONCURRENCY, async (projDir) => {
+    const chatsDir = path.join(projDir, "chats");
+    let chatEntries;
+    try {
+      chatEntries = await fsp.readdir(chatsDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const transcriptFiles = chatEntries
+      .filter((file) => file.isFile() && isTranscriptFileName(file.name))
+      .map((file) => path.join(chatsDir, file.name));
+    if (transcriptFiles.length === 0) return [];
+    const cwd = await parseProjectCwd(projDir, getProjectsMap);
+    return transcriptFiles.map((fullPath) => ({ fullPath, cwd }));
+  });
+
+  const fileTasks = perProjectTasks.flat();
+  const seenPaths = new Set();
+
+  const scanned = await runWithConcurrency(fileTasks, TRANSCRIPT_IO_CONCURRENCY, async ({ fullPath, cwd }) => {
+    let stat;
+    try {
+      stat = await fsp.stat(fullPath);
+    } catch {
+      return null;
+    }
+    seenPaths.add(fullPath);
+    const cached = transcriptSummaryCache.get(fullPath);
+    let summary;
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      summary = cached.summary;
+    } else {
+      try {
+        const parsed = await parseChatFile(fullPath);
+        summary = summarizeChat(parsed, stat.mtimeMs);
+      } catch {
+        summary = null;
+      }
+      if (summary) {
+        transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+      } else {
+        transcriptSummaryCache.delete(fullPath);
+      }
+    }
+    if (!summary) return null;
+    return { fullPath, cwd, summary };
+  });
+
+  const seen = new Map();
+  const winningPaths = new Map();
+  for (const entry of scanned) {
+    if (!entry) continue;
+    const { fullPath, cwd, summary } = entry;
+    const prefixed = toPrefixedId(summary.sessionId);
+    const existing = seen.get(prefixed);
+    if (!existing || summary.last_activity_at_ms >= (existing.last_activity_at_ms || 0)) {
+      seen.set(prefixed, {
+        id: prefixed,
+        cwd,
+        title: summary.title,
+        model: summary.model,
+        prompt_tokens: summary.prompt_tokens,
+        completion_tokens: summary.completion_tokens,
+        total_tokens: summary.total_tokens,
+        cache_read_tokens: summary.cache_read_tokens,
+        context_used_tokens: summary.context_used_tokens,
+        context_window_tokens: 1_000_000,
+        request_count: summary.request_count,
+        last_activity_at_ms: summary.last_activity_at_ms,
+        resumable,
+        status: { type: "idle" },
+      });
+      winningPaths.set(summary.sessionId, fullPath);
+    }
+  }
+
+  for (const cachedPath of transcriptSummaryCache.keys()) {
+    if (!seenPaths.has(cachedPath)) {
+      transcriptSummaryCache.delete(cachedPath);
+    }
+  }
+  for (const [sid, indexedPath] of sessionPathIndex.entries()) {
+    if (!seenPaths.has(indexedPath)) {
+      sessionPathIndex.delete(sid);
+    }
+  }
+  for (const [sid, winningPath] of winningPaths.entries()) {
+    sessionPathIndex.set(sid, winningPath);
+  }
+
   return Array.from(seen.values()).sort((a, b) => (b.last_activity_at_ms || 0) - (a.last_activity_at_ms || 0));
 }
 
-function loadHistory(sessionId) {
+export async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
-  const tmpRoot = path.join(geminiRoot(), "tmp");
-  if (!fs.existsSync(tmpRoot)) return [];
+  if (!nativeId) return [];
 
   let target = null;
-  for (const proj of fs.readdirSync(tmpRoot, { withFileTypes: true })) {
-    if (!proj.isDirectory()) continue;
-    const chatsDir = path.join(tmpRoot, proj.name, "chats");
-    if (!fs.existsSync(chatsDir)) continue;
-    for (const file of fs.readdirSync(chatsDir, { withFileTypes: true })) {
-      if (!file.isFile()) continue;
-      if (!file.name.startsWith("session-") || (!file.name.endsWith(".json") && !file.name.endsWith(".jsonl"))) {
-        continue;
+  const indexedPath = sessionPathIndex.get(nativeId);
+  if (indexedPath) {
+    let stat = null;
+    try {
+      stat = await fsp.stat(indexedPath);
+    } catch {
+      transcriptSummaryCache.delete(indexedPath);
+    }
+    if (stat) {
+      let parsed = null;
+      let summary = null;
+      try {
+        parsed = await parseChatFile(indexedPath);
+      } catch {
+        parsed = null;
       }
-      const parsed = parseChatFile(path.join(chatsDir, file.name));
+      try {
+        summary = summarizeChat(parsed, stat.mtimeMs);
+      } catch {
+        summary = null;
+      }
+      if (summary) {
+        transcriptSummaryCache.set(indexedPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+      } else {
+        transcriptSummaryCache.delete(indexedPath);
+      }
       if (parsed && parsed.sessionId === nativeId) {
         target = parsed;
-        break;
+      } else if (summary?.sessionId) {
+        sessionPathIndex.set(summary.sessionId, indexedPath);
       }
     }
-    if (target) break;
+    if (!target && sessionPathIndex.get(nativeId) === indexedPath) {
+      sessionPathIndex.delete(nativeId);
+    }
+  }
+
+  if (!target) {
+    const tmpRoot = path.join(geminiRoot(), "tmp");
+    let projEntries = [];
+    try {
+      projEntries = await fsp.readdir(tmpRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const projDirs = projEntries.filter((proj) => proj.isDirectory()).map((proj) => path.join(tmpRoot, proj.name));
+    const perProjectFiles = await runWithConcurrency(projDirs, TRANSCRIPT_IO_CONCURRENCY, async (projDir) => {
+      const chatsDir = path.join(projDir, "chats");
+      let chatEntries;
+      try {
+        chatEntries = await fsp.readdir(chatsDir, { withFileTypes: true });
+      } catch {
+        return [];
+      }
+      return chatEntries
+        .filter((file) => file.isFile() && isTranscriptFileName(file.name))
+        .map((file) => path.join(chatsDir, file.name));
+    });
+
+    const candidatePaths = perProjectFiles.flat();
+    let nextIndex = 0;
+    const workerCount = Math.min(TRANSCRIPT_IO_CONCURRENCY, candidatePaths.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!target && nextIndex < candidatePaths.length) {
+        const fullPath = candidatePaths[nextIndex++];
+        if (fullPath === indexedPath) continue;
+        let stat;
+        try {
+          stat = await fsp.stat(fullPath);
+        } catch {
+          transcriptSummaryCache.delete(fullPath);
+          continue;
+        }
+        const cached = transcriptSummaryCache.get(fullPath);
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+          if (cached.summary?.sessionId !== nativeId) {
+            continue;
+          }
+          const parsed = await parseChatFile(fullPath);
+          if (!target && parsed && parsed.sessionId === nativeId) {
+            target = parsed;
+            sessionPathIndex.set(nativeId, fullPath);
+          }
+          continue;
+        }
+        let parsed = null;
+        let summary = null;
+        try {
+          parsed = await parseChatFile(fullPath);
+        } catch {
+          parsed = null;
+        }
+        try {
+          summary = summarizeChat(parsed, stat.mtimeMs);
+        } catch {
+          summary = null;
+        }
+        if (summary) {
+          transcriptSummaryCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+          if (summary.sessionId) {
+            sessionPathIndex.set(summary.sessionId, fullPath);
+          }
+        } else {
+          transcriptSummaryCache.delete(fullPath);
+        }
+        if (!target && parsed && parsed.sessionId === nativeId) {
+          target = parsed;
+          sessionPathIndex.set(nativeId, fullPath);
+        }
+      }
+    });
+    await Promise.all(workers);
   }
   if (!target) return [];
 
   const items = [];
   let idx = 0;
-  for (const m of target.messages) {
+  const targetMessages = Array.isArray(target.messages) ? target.messages : [];
+  for (const m of targetMessages) {
+    if (!m || typeof m !== "object") continue;
     if (m.type === "user") {
       const text = extractText(m.content).trim();
       if (text) {
@@ -476,7 +715,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/discover": {
-        sendResult(id, { sessions: discoverSessions() });
+        sendResult(id, { sessions: await discoverSessions() });
         break;
       }
       case "agenthub/models": {
@@ -484,7 +723,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/history": {
-        sendResult(id, { items: loadHistory(String(params.sessionId || "")) });
+        sendResult(id, { items: await loadHistory(String(params.sessionId || "")) });
         break;
       }
       case "session/new": {
