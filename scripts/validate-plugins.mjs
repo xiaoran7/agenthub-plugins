@@ -431,12 +431,20 @@ const ignoreIdx = args.indexOf("--ignore");
 const ignoreArg = ignoreIdx >= 0 ? args[ignoreIdx + 1] || "" : "";
 const tokens = process.env.MOCK_REPOMIX_TOKENS || "1200";
 const dirName = path.basename(process.cwd());
-process.stdout.write([
+const prefixBytes = Number.parseInt(process.env.MOCK_REPOMIX_PREFIX_BYTES || "0", 10);
+const lines = [];
+if (Number.isFinite(prefixBytes) && prefixBytes > 0) {
+  lines.push("P".repeat(prefixBytes));
+}
+lines.push(
   "Repomix Token Count Tree (" + dirName + ")",
   "Ignore: " + ignoreArg,
   "├── src/index.js (42 tokens)",
-  "Total Tokens: " + tokens,
-].join("\\n") + "\\n");
+);
+if (process.env.MOCK_REPOMIX_OMIT_TOTAL !== "1") {
+  lines.push("Total Tokens: " + tokens);
+}
+process.stdout.write(lines.join("\\n") + "\\n");
 `,
   );
   let mockRepomixBin;
@@ -576,6 +584,65 @@ process.stdout.write([
   assert.equal(rTokenOver.error?.code, -32000);
   assert.match(rTokenOver.error?.message || "", /Token budget exceeded/i);
 
+  // 4c-ii. Prefix + trailing Total Tokens: 500 under budget=20:
+  //        maxStdout=600 -> exceeded; maxStdout=100 (truncated) -> unverified; missing total -> unverified
+  const [rPrefixExceeded] = await callAdapterRaw(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: repoA,
+      REPOMIX_TOKEN_BUDGET: "20",
+      REPOMIX_MAX_STDOUT_BYTES: "600",
+      MOCK_REPOMIX_PREFIX_BYTES: "300",
+      MOCK_REPOMIX_TOKENS: "500",
+    },
+    [["agenthub/history", { cwd: repoA }]],
+  );
+  assert.equal(rPrefixExceeded.result, undefined);
+  assert.equal(rPrefixExceeded.error?.code, -32000);
+  assert.match(rPrefixExceeded.error?.message || "", /Token budget exceeded: 500 tokens > REPOMIX_TOKEN_BUDGET=20/);
+
+  const [rPrefixTruncated] = await callAdapterRaw(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: repoA,
+      REPOMIX_TOKEN_BUDGET: "20",
+      REPOMIX_MAX_STDOUT_BYTES: "100",
+      MOCK_REPOMIX_PREFIX_BYTES: "300",
+      MOCK_REPOMIX_TOKENS: "500",
+    },
+    [["agenthub/history", { cwd: repoA }]],
+  );
+  assert.equal(rPrefixTruncated.result, undefined);
+  assert.equal(rPrefixTruncated.error?.code, -32000);
+  assert.match(rPrefixTruncated.error?.message || "", /Token budget unverified/i);
+  assert.match(rPrefixTruncated.error?.message || "", /REPOMIX_MAX_STDOUT_BYTES=100/);
+  assert.ok(!(rPrefixTruncated.error?.message || "").includes("(OK)"));
+
+  const [rMissingTotal] = await callAdapterRaw(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: repoA,
+      REPOMIX_TOKEN_BUDGET: "20",
+      REPOMIX_MAX_STDOUT_BYTES: "600",
+      MOCK_REPOMIX_OMIT_TOTAL: "1",
+    },
+    [["agenthub/history", { cwd: repoA }]],
+  );
+  assert.equal(rMissingTotal.result, undefined);
+  assert.equal(rMissingTotal.error?.code, -32000);
+  assert.match(rMissingTotal.error?.message || "", /Token budget unverified/i);
+  assert.match(rMissingTotal.error?.message || "", /missing parseable total token count/i);
+  assert.ok(!(rMissingTotal.error?.message || "").includes("(OK)"));
+
   // 4d. Stderr secret redaction
   const [rSecretErr] = await callAdapterRaw(
     repomixPluginDir,
@@ -639,6 +706,7 @@ process.stdout.write([
     ],
   );
   assert.equal(rHistRound1.items.length, 2);
+  assert.match(rHistRound1.items[0].text, /Token Budget: 1200 \/ 64000 \(OK\)/);
   assert.match(rHistRound1.items[0].text, /Excluded Sensitive Files \(4\)/);
   assert.match(rHistRound1.items[0].text, /\.env/);
   assert.ok(!rHistRound1.items[0].text.includes("SUPER_SECRET_ENV_VALUE"));
@@ -714,8 +782,47 @@ process.stdout.write([
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  const { resolveSpawnSpec: resolveRepomixSpawn } = await import(
+  const {
+    resolveSpawnSpec: resolveRepomixSpawn,
+    evaluateTokenBudget: evaluateRepomixBudget,
+  } = await import(
     pathToFileURL(path.join(rootDir, "plugins/repomix/adapter.mjs")).href
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Total Tokens: 15\n",
+      stdoutTruncated: false,
+      tokenBudget: 20,
+      maxStdoutBytes: 600,
+    }).status,
+    "verified",
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Total Tokens: 500\n",
+      stdoutTruncated: false,
+      tokenBudget: 20,
+      maxStdoutBytes: 600,
+    }).status,
+    "exceeded",
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Total Tokens: 5",
+      stdoutTruncated: true,
+      tokenBudget: 20,
+      maxStdoutBytes: 100,
+    }).status,
+    "unverified",
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Repomix Token Count Tree\n├── src/index.js (10 tokens)\n",
+      stdoutTruncated: false,
+      tokenBudget: 20,
+      maxStdoutBytes: 600,
+    }).status,
+    "unverified",
   );
   for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveRepomixSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");

@@ -508,6 +508,36 @@ function parseTotalTokens(stdoutText) {
   return null;
 }
 
+export function evaluateTokenBudget({ stdout, stdoutTruncated, tokenBudget, maxStdoutBytes }) {
+  if (stdoutTruncated) {
+    return {
+      status: "unverified",
+      tokens: null,
+      reason: `Token budget unverified: preview stdout truncated at REPOMIX_MAX_STDOUT_BYTES=${maxStdoutBytes} (budget=${tokenBudget})`,
+    };
+  }
+  const parsedTokens = parseTotalTokens(stdout);
+  if (parsedTokens === null) {
+    return {
+      status: "unverified",
+      tokens: null,
+      reason: `Token budget unverified: Repomix output missing parseable total token count (budget=${tokenBudget})`,
+    };
+  }
+  if (parsedTokens > tokenBudget) {
+    return {
+      status: "exceeded",
+      tokens: parsedTokens,
+      reason: `Token budget exceeded: ${parsedTokens} tokens > REPOMIX_TOKEN_BUDGET=${tokenBudget}`,
+    };
+  }
+  return {
+    status: "verified",
+    tokens: parsedTokens,
+    reason: null,
+  };
+}
+
 function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs }) {
   const spawnSpec = resolveSpawnSpec(binary, args);
   return new Promise((resolve, reject) => {
@@ -551,8 +581,10 @@ function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs })
 
     child.stdout.on("data", (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
       if (stdoutBytes >= maxStdoutBytes) {
         stdoutTruncated = true;
+        killChild();
         return;
       }
       const remaining = maxStdoutBytes - stdoutBytes;
@@ -654,11 +686,16 @@ async function runHistoryPreview(params) {
     timeoutMs,
   });
 
-  const parsedTokens = parseTotalTokens(outcome.stdout);
-  if (parsedTokens !== null && parsedTokens > tokenBudget) {
+  const budgetCheck = evaluateTokenBudget({
+    stdout: outcome.stdout,
+    stdoutTruncated: outcome.stdoutTruncated,
+    tokenBudget,
+    maxStdoutBytes,
+  });
+  if (budgetCheck.status !== "verified") {
     throw {
       code: -32000,
-      message: `Token budget exceeded: ${parsedTokens} tokens > REPOMIX_TOKEN_BUDGET=${tokenBudget}`,
+      message: budgetCheck.reason,
     };
   }
 
@@ -667,7 +704,7 @@ async function runHistoryPreview(params) {
     `Directory: ${target.realPath}`,
     `Mode: local --no-files --token-count-tree (Secretlint enabled)`,
     `Scanned Files: ${preflight.includedFiles} included (${preflight.totalBytes} bytes)`,
-    `Token Budget: ${parsedTokens !== null ? `${parsedTokens} / ${tokenBudget}` : `<= ${tokenBudget}`} (OK)`,
+    `Token Budget: ${budgetCheck.tokens} / ${tokenBudget} (OK)`,
     `Max File Bytes: ${maxFileBytes}`,
     `Ignore Patterns: ${ignorePatterns.join(", ")}`,
     `Excluded Sensitive Files (${preflight.excludedSensitiveFiles.length}): ${
@@ -680,9 +717,7 @@ async function runHistoryPreview(params) {
     );
   }
 
-  const previewText = outcome.stdoutTruncated
-    ? `${outcome.stdout.trimEnd()}\n\n[output truncated at ${maxStdoutBytes} bytes]`
-    : outcome.stdout.trim() || "(empty repomix preview output)";
+  const previewText = outcome.stdout.trim() || "(empty repomix preview output)";
 
   return [
     {

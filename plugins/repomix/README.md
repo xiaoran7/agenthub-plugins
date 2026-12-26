@@ -42,6 +42,7 @@ Read-only AgentHub tool plugin (`category: "tool"`) that previews explicitly all
 - **Forbidden CLI flags never passed**: The adapter never passes `--no-gitignore`, `--no-dot-ignore`, `--no-default-patterns`, `--no-security-check`, `--remote`, `--copy`, or `--watch`.
 - **Sensitive file exclusions**: Always passes `--ignore` containing `.env*`, `*.pem`, `*.key`, `*id_rsa*`, `*.p12`, `*.pfx` (plus any valid `REPOMIX_EXTRA_IGNORE` globs).
 - **Secret redaction**: Secretlint remains enabled and any secret-like tokens or private key blocks surfaced in CLI stderr are redacted before returning errors.
+- **Fail-closed token budget verification**: Previews distinguish `verified`, `exceeded`, and `unverified` token budgets; both `exceeded` (`total > REPOMIX_TOKEN_BUDGET`) and `unverified` (stdout truncated at `REPOMIX_MAX_STDOUT_BYTES` or missing a parseable total token summary line) are rejected with `-32000` instead of reporting `OK`.
 - **No network or file exfiltration**: Preview mode always sets `--no-files`, captures bounded stdout (`<= 256 KiB`), and runs strictly on local directories.
 
 ## Verified vs. Unverified Boundaries
