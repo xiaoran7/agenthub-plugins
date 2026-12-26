@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`qoder_cli` (`plugins/qoder-cli`)**: Added zero-dependency Qoder CLI ACP plugin (`schema_version: 1`, prefix `qoder_`, targeting upstream `@qoder-ai/qodercli@1.2.6`) with integer `protocolVersion: 1` stdio ACP bridging (`session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/request_permission`, `session/update`), fast offline `agenthub/probe`/`agenthub/discover`/`agenthub/history` over local JSONL transcripts with real `cwd` extraction, title precedence, and `realpathSync` traversal protection, plus Windows `.cmd` npm shim resolution without `shell: true`. Extended `scripts/validate-plugins.mjs` with isolated fake-CLI, missing-CLI, two-turn streaming, cancellation, traversal, and space-and-CJK Windows shim tests.
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。

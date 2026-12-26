@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -397,6 +397,465 @@ try {
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
   console.log("PASS: Windows .cmd npm shim resolver tests");
+
+  // 5. Qoder CLI plugin tests (isolated fake CLI, missing CLI, offline history, security, Windows shim)
+  const qoderEntry = registry.plugins.find((p) => p.id === "qoder_cli");
+  assert.ok(qoderEntry, "qoder_cli must be registered in registry.json");
+  assert.equal(qoderEntry.session_prefix, "qoder_");
+  assert.equal(qoderEntry.capabilities?.discover, true);
+  assert.equal(qoderEntry.capabilities?.history, true);
+  assert.equal(qoderEntry.capabilities?.launch, true);
+  assert.equal(qoderEntry.capabilities?.resume, true);
+  assert.equal(qoderEntry.capabilities?.approvals, true);
+  assert.equal(qoderEntry.capabilities?.models, false);
+  const allPrefixes = registry.plugins.map((p) => p.session_prefix);
+  assert.equal(new Set(allPrefixes).size, allPrefixes.length, "session_prefix values must be unique");
+
+  const {
+    discoverQoderBinary,
+    resolveQoderConfigDir,
+    resolveSpawnSpec: resolveQoderSpawn,
+  } = await import(pathToFileURL(path.join(rootDir, "plugins/qoder-cli/adapter.mjs")).href);
+
+  // 5a. Config root precedence & binary preference (qodercli > qoder)
+  assert.equal(
+    resolveQoderConfigDir({ QODER_CONFIG_DIR: "/custom/qoder", QODER_CLI_HOME: "/cli-home", HOME: "/home/u" }),
+    path.resolve("/custom/qoder"),
+  );
+  assert.equal(
+    resolveQoderConfigDir({ QODER_CLI_HOME: "/cli-home", HOME: "/home/u" }),
+    path.join(path.resolve("/cli-home"), ".qoder"),
+  );
+  assert.equal(
+    resolveQoderConfigDir({ HOME: "/home/u" }),
+    path.join("/home/u", ".qoder"),
+  );
+
+  const binPrefDir = path.join(tmpHome, "qoder-bin-pref");
+  fs.mkdirSync(binPrefDir, { recursive: true });
+  const qoderFallbackBin = path.join(binPrefDir, "qoder");
+  const qoderCliPreferredBin = path.join(binPrefDir, "qodercli");
+  fs.writeFileSync(qoderFallbackBin, "#!/bin/sh\necho fallback\n");
+  assert.equal(
+    discoverQoderBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: binPrefDir }, "linux"),
+    qoderFallbackBin,
+  );
+  fs.writeFileSync(qoderCliPreferredBin, "#!/bin/sh\necho preferred\n");
+  assert.equal(
+    discoverQoderBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: binPrefDir }, "linux"),
+    qoderCliPreferredBin,
+  );
+
+  // 5b. Missing CLI probe & session/new error handling
+  const emptyHome = path.join(tmpHome, "qoder-empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  const missingCliResps = await callAdapterRaw(
+    path.join(rootDir, "plugins/qoder-cli"),
+    { HOME: emptyHome, USERPROFILE: emptyHome, PATH: "", QODER_BINARY: "" },
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["agenthub/probe", {}],
+      ["session/new", { cwd: emptyHome }],
+    ],
+  );
+  assert.equal(missingCliResps[0].result?.protocolVersion, 1);
+  assert.equal(missingCliResps[1].result?.available, false);
+  assert.equal(missingCliResps[1].result?.binary_path, null);
+  assert.match(String(missingCliResps[1].result?.error || ""), /@qoder-ai\/qodercli/);
+  assert.equal(missingCliResps[2].error?.code, -32000);
+  assert.match(String(missingCliResps[2].error?.message || ""), /@qoder-ai\/qodercli/);
+
+  // 5c. Offline discover & history with space-and-CJK cwd, title precedence, and traversal rejection
+  const qoderConfigDir = path.join(tmpHome, "qoder-cfg");
+  const cjkWorkspace = path.join(tmpHome, "测试 项目", "my workspace");
+  fs.mkdirSync(cjkWorkspace, { recursive: true });
+  const qoderProjDir = path.join(qoderConfigDir, "projects", "-tmp-------my-workspace");
+  fs.mkdirSync(qoderProjDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_custom.jsonl"),
+    [
+      JSON.stringify({
+        type: "user",
+        sessionId: "qsess_custom",
+        cwd: cjkWorkspace,
+        timestamp: "2026-12-26T10:00:00.000Z",
+        message: { role: "user", content: "first user prompt" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        sessionId: "qsess_custom",
+        cwd: cjkWorkspace,
+        timestamp: "2026-12-26T10:00:05.000Z",
+        message: {
+          role: "assistant",
+          model: "qoder-pro",
+          usage: { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 10 },
+          content: [
+            { type: "thinking", thinking: "checking files" },
+            { type: "tool_use", id: "tu_1", name: "read_file", input: { path: "README.md" } },
+            { type: "text", text: "Done inspecting." },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        sessionId: "qsess_custom",
+        cwd: cjkWorkspace,
+        timestamp: "2026-12-26T10:00:06.000Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu_1", content: "file content ok" }],
+        },
+      }),
+      JSON.stringify({ type: "summary", summary: "Summary Title" }),
+      JSON.stringify({ type: "last-prompt", lastPrompt: "Last Prompt Title" }),
+      JSON.stringify({ type: "ai-title", aiTitle: "AI Title" }),
+      JSON.stringify({ type: "custom-title", customTitle: "Custom Title" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_ai.jsonl"),
+    [
+      JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T09:00:00.000Z", content: "u2" }),
+      JSON.stringify({ summary: "Summary 2", lastPrompt: "Last 2", aiTitle: "AI 2" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_last.jsonl"),
+    [
+      JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T08:00:00.000Z", content: "u3" }),
+      JSON.stringify({ summary: "Summary 3", lastPrompt: "Last 3" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_summary.jsonl"),
+    [
+      JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T07:00:00.000Z", content: "u4" }),
+      JSON.stringify({ summary: "Summary 4" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_first.jsonl"),
+    JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T06:00:00.000Z", content: "First User Fallback" }) + "\n",
+  );
+
+  // Outside canary file + symlink escape attempt
+  const qoderOutsideFile = path.join(tmpHome, "outside-qoder.jsonl");
+  fs.writeFileSync(
+    qoderOutsideFile,
+    JSON.stringify({ type: "user", cwd: "/canary/outside", content: "CANARY_QODER_ESCAPE" }) + "\n",
+  );
+  const qoderSymlinkFile = path.join(qoderProjDir, "sym_escape.jsonl");
+  let qoderSymlinkCreated = false;
+  try {
+    fs.symlinkSync(qoderOutsideFile, qoderSymlinkFile);
+    qoderSymlinkCreated = true;
+  } catch {
+    // Symlinks may require elevated privileges on Windows
+  }
+
+  const qoderOfflineReqs = [
+    ["agenthub/discover", {}],
+    ["agenthub/history", { sessionId: "qoder_qsess_custom" }],
+    ["agenthub/history", { sessionId: "qoder_../../../outside-qoder" }],
+    ["agenthub/history", { sessionId: "../outside-qoder" }],
+    ["agenthub/history", { sessionId: "qoder_-flag" }],
+    ["session/load", { sessionId: "qoder_../../../outside-qoder" }],
+    ["session/prompt", { sessionId: "qoder_-flag", prompt: [{ type: "text", text: "hi" }] }],
+  ];
+  if (qoderSymlinkCreated) {
+    qoderOfflineReqs.push(["agenthub/history", { sessionId: "qoder_sym_escape" }]);
+  }
+  const qoderOfflineResps = await callAdapterRaw(
+    path.join(rootDir, "plugins/qoder-cli"),
+    { HOME: emptyHome, USERPROFILE: emptyHome, PATH: "", QODER_CONFIG_DIR: qoderConfigDir },
+    qoderOfflineReqs,
+  );
+  const qDiscSessions = qoderOfflineResps[0].result?.sessions || [];
+  assert.equal(qDiscSessions.length, 5);
+  assert.equal(qDiscSessions.some((s) => s.id === "qoder_sym_escape"), false);
+  const byId = new Map(qDiscSessions.map((s) => [s.id, s]));
+  assert.equal(byId.get("qoder_qsess_custom")?.cwd, cjkWorkspace);
+  assert.equal(byId.get("qoder_qsess_custom")?.title, "Custom Title");
+  assert.equal(byId.get("qoder_qsess_custom")?.model, "qoder-pro");
+  assert.equal(byId.get("qoder_qsess_custom")?.total_tokens, 140);
+  assert.equal(byId.get("qoder_qsess_ai")?.title, "AI 2");
+  assert.equal(byId.get("qoder_qsess_last")?.title, "Last 3");
+  assert.equal(byId.get("qoder_qsess_summary")?.title, "Summary 4");
+  assert.equal(byId.get("qoder_qsess_first")?.title, "First User Fallback");
+
+  const qHistItems = qoderOfflineResps[1].result?.items || [];
+  assert.deepEqual(
+    qHistItems.map((i) => i.type),
+    ["userMessage", "thinking", "commandExecution", "agentMessage"],
+  );
+  assert.equal(qHistItems[0].text, "first user prompt");
+  assert.equal(qHistItems[1].text, "checking files");
+  assert.equal(qHistItems[2].command, "read_file");
+  assert.equal(qHistItems[2].output, "file content ok");
+  assert.equal(qHistItems[3].text, "Done inspecting.");
+  assert.deepEqual(qoderOfflineResps[2].result?.items, []);
+  assert.deepEqual(qoderOfflineResps[3].result?.items, []);
+  assert.deepEqual(qoderOfflineResps[4].result?.items, []);
+  assert.equal(qoderOfflineResps[5].error?.code, -32602);
+  assert.equal(qoderOfflineResps[6].error?.code, -32602);
+  if (qoderSymlinkCreated) {
+    assert.deepEqual(qoderOfflineResps[7].result?.items, []);
+  }
+
+  // 5d. Isolated fake CLI ACP lifecycle: integer protocolVersion 1, two-turn streaming, approvals, resume, cancel
+  const fakeQoderBin = path.join(tmpHome, "fake-qodercli.mjs");
+  fs.writeFileSync(
+    fakeQoderBin,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+
+if (process.argv.includes("--version")) {
+  process.stdout.write("1.2.6-fake\\n");
+  process.exit(0);
+}
+if (!process.argv.includes("--acp")) {
+  process.stderr.write("expected --acp\\n");
+  process.exit(2);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let initialized = false;
+let turnCount = 0;
+let pendingPerm = null;
+let pendingCancelPrompt = null;
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    if (pendingPerm && msg.id === pendingPerm.permId) {
+      const done = pendingPerm;
+      pendingPerm = null;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: done.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "turn1 approved:" + String(msg.result?.outcome?.outcome || "ok") },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: done.promptReqId, result: { stopReason: "end_turn" } });
+    }
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    if (typeof msg.params?.protocolVersion !== "number" || !Number.isInteger(msg.params.protocolVersion) || msg.params.protocolVersion !== 1) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "protocolVersion must be integer 1" } });
+      return;
+    }
+    initialized = true;
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+
+  if (!initialized) {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "not initialized" } });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "native_sess_1", cwd: msg.params?.cwd || "" } });
+    return;
+  }
+
+  if (msg.method === "session/load") {
+    if (String(msg.params?.sessionId || "").startsWith("qoder_")) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "expected unprefixed native sessionId" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, cwd: msg.params.cwd } });
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    if (String(msg.params?.sessionId || "").startsWith("qoder_")) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "expected unprefixed native sessionId" } });
+      return;
+    }
+    turnCount += 1;
+    const sid = msg.params.sessionId;
+    if (turnCount === 1) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking turn 1" } } },
+      });
+      pendingPerm = { permId: "child_perm_1", promptReqId: msg.id, sessionId: sid };
+      send({
+        jsonrpc: "2.0",
+        id: "child_perm_1",
+        method: "session/request_permission",
+        params: { sessionId: sid, toolCall: { toolCallId: "tc1", title: "run check" } },
+      });
+      return;
+    }
+    if (turnCount === 2) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn2 streamed reply" } } },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    pendingCancelPrompt = { promptReqId: msg.id, sessionId: sid };
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "turn3_waiting_cancel" } } },
+    });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    if (pendingCancelPrompt && msg.params?.sessionId === pendingCancelPrompt.sessionId) {
+      const done = pendingCancelPrompt;
+      pendingCancelPrompt = null;
+      send({ jsonrpc: "2.0", id: done.promptReqId, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  // Interactive client for fake Qoder CLI lifecycle verification
+  const qAdapter = spawn(process.execPath, ["adapter.mjs"], {
+    cwd: path.join(rootDir, "plugins/qoder-cli"),
+    env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome, QODER_BINARY: fakeQoderBin },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const qRl = readline.createInterface({ input: qAdapter.stdout, crlfDelay: Infinity });
+    const qPending = new Map();
+    const qUpdates = [];
+    const qPermRequests = [];
+    let qNextId = 1;
+    let onTurn3Started = null;
+
+    qRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && qPending.has(msg.id)) {
+        const p = qPending.get(msg.id);
+        qPending.delete(msg.id);
+        p.resolve(msg);
+      } else if (msg.method === "session/update") {
+        qUpdates.push(msg.params);
+        if (msg.params?.update?.content?.text === "turn3_waiting_cancel" && onTurn3Started) {
+          const cb = onTurn3Started;
+          onTurn3Started = null;
+          cb();
+        }
+      } else if (msg.method === "session/request_permission") {
+        qPermRequests.push(msg);
+        qAdapter.stdin.write(
+          JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } }) + "\n",
+        );
+      }
+    });
+
+    const qRpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = qNextId++;
+        qPending.set(id, { resolve });
+        qAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const qProbeResp = await qRpc("agenthub/probe", {});
+    assert.equal(qProbeResp.result?.available, true);
+    assert.equal(qProbeResp.result?.version, "1.2.6-fake");
+
+    const qNewResp = await qRpc("session/new", { cwd: cjkWorkspace });
+    assert.equal(qNewResp.result?.sessionId, "qoder_native_sess_1");
+    assert.equal(qNewResp.result?.cwd, cjkWorkspace);
+
+    const qTurn1 = await qRpc("session/prompt", {
+      sessionId: "qoder_native_sess_1",
+      prompt: [{ type: "text", text: "hello turn 1" }],
+    });
+    assert.equal(qTurn1.result?.stopReason, "end_turn");
+    assert.equal(qPermRequests.length, 1);
+    assert.equal(qPermRequests[0].params?.sessionId, "qoder_native_sess_1");
+
+    const qTurn2 = await qRpc("session/prompt", {
+      sessionId: "qoder_native_sess_1",
+      prompt: [{ type: "text", text: "hello turn 2" }],
+    });
+    assert.equal(qTurn2.result?.stopReason, "end_turn");
+    assert.ok(qUpdates.some((u) => u.sessionId === "qoder_native_sess_1" && u.update?.content?.text === "turn1 approved:selected"));
+    assert.ok(qUpdates.some((u) => u.sessionId === "qoder_native_sess_1" && u.update?.content?.text === "turn2 streamed reply"));
+
+    const qLoadResp = await qRpc("session/load", { sessionId: "qoder_native_sess_1", cwd: cjkWorkspace });
+    assert.equal(qLoadResp.result?.sessionId, "qoder_native_sess_1");
+
+    const turn3StartedPromise = new Promise((resolve) => {
+      onTurn3Started = resolve;
+    });
+    const turn3Promise = qRpc("session/prompt", {
+      sessionId: "qoder_native_sess_1",
+      prompt: [{ type: "text", text: "long running turn 3" }],
+    });
+    await turn3StartedPromise;
+    qAdapter.stdin.write(
+      JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "qoder_native_sess_1" } }) + "\n",
+    );
+    const qTurn3 = await turn3Promise;
+    assert.equal(qTurn3.result?.stopReason, "cancelled");
+  } finally {
+    qAdapter.kill();
+  }
+
+  // 5e. Windows .cmd npm shim resolution & execution in a space-and-CJK path (without shell: true)
+  const cjkShimDir = path.join(tmpHome, "测试 目录", "npm shims");
+  const qoderShimTargetDir = path.join(cjkShimDir, "node_modules", "@qoder-ai", "qodercli", "bundle");
+  fs.mkdirSync(qoderShimTargetDir, { recursive: true });
+  const qoderJsTarget = path.join(qoderShimTargetDir, "qodercli.js");
+  fs.writeFileSync(
+    qoderJsTarget,
+    'process.stdout.write(JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + "\\n");\n',
+  );
+  const qoderCmdShim = path.join(cjkShimDir, "qodercli.cmd");
+  fs.writeFileSync(
+    qoderCmdShim,
+    '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@qoder-ai\\qodercli\\bundle\\qodercli.js" %*\r\n',
+  );
+  const resolvedQoder = resolveQoderSpawn(qoderCmdShim, ["--acp", "参数 空格"], "win32");
+  assert.equal(resolvedQoder.command, process.execPath);
+  assert.deepEqual(resolvedQoder.args, [qoderJsTarget, "--acp", "参数 空格"]);
+  assert.equal(resolvedQoder.options.windowsHide, true);
+  assert.equal(resolvedQoder.options.shell, undefined);
+
+  const shimExec = spawnSync(resolvedQoder.command, resolvedQoder.args, {
+    cwd: cjkWorkspace,
+    encoding: "utf8",
+    ...resolvedQoder.options,
+  });
+  assert.equal(shimExec.status, 0);
+  const shimOut = JSON.parse(shimExec.stdout.trim());
+  assert.equal(fs.realpathSync(shimOut.cwd), fs.realpathSync(cjkWorkspace));
+  assert.deepEqual(shimOut.args, ["--acp", "参数 空格"]);
+
+  const unresolvableCmd = path.join(cjkShimDir, "plain.cmd");
+  fs.writeFileSync(unresolvableCmd, "@echo off\r\nmybin.exe %*\r\n");
+  assert.throws(() => resolveQoderSpawn(unresolvableCmd, ["--acp"], "win32"));
+  console.log("PASS: qoder_cli ACP plugin fixture, lifecycle & Windows shim tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }
