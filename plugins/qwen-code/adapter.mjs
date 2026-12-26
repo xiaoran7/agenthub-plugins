@@ -625,10 +625,10 @@ function sendError(id, code, message, data) {
 }
 
 let childProc = null;
-let childInitialized = false;
 let childNextId = 1;
 let permSeq = 0;
 const childPending = new Map();
+const childInitPromises = new WeakMap();
 const hostPermissions = new Map();
 const sessionModels = new Map();
 
@@ -648,13 +648,13 @@ function ensureQwenChild() {
     throw createMissingCliError();
   }
   const spec = resolveSpawnSpec(bin, ["--acp"]);
-  childProc = spawn(spec.command, spec.args, {
+  const proc = spawn(spec.command, spec.args, {
     stdio: ["pipe", "pipe", "ignore"],
     ...spec.options,
   });
-  childInitialized = false;
+  childProc = proc;
 
-  attachUtf8LineReader(childProc.stdout, (line) => {
+  attachUtf8LineReader(proc.stdout, (line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -697,38 +697,58 @@ function ensureQwenChild() {
     }
   });
 
-  childProc.on("exit", () => {
+  const cleanupChild = (reason) => {
+    childInitPromises.delete(proc);
+    if (childProc !== proc) return;
     for (const [, p] of childPending.entries()) {
-      p.reject(new Error("qwen_acp_exited"));
+      p.reject(new Error(reason));
     }
     childPending.clear();
     hostPermissions.clear();
     sessionModels.clear();
     childProc = null;
-    childInitialized = false;
-  });
+  };
 
-  return childProc;
+  proc.on("exit", () => cleanupChild("qwen_acp_exited"));
+  proc.on("error", (err) => cleanupChild(err?.message || "qwen_acp_error"));
+
+  return proc;
 }
 
-function childRequest(method, params) {
-  const proc = ensureQwenChild();
+function childRequestForProc(proc, method, params) {
   const id = childNextId++;
   return new Promise((resolve, reject) => {
     childPending.set(String(id), { resolve, reject });
-    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    try {
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    } catch (err) {
+      childPending.delete(String(id));
+      reject(err);
+    }
   });
 }
 
+function childRequest(method, params) {
+  return childRequestForProc(ensureQwenChild(), method, params);
+}
+
 async function ensureChildInit() {
-  ensureQwenChild();
-  if (childInitialized) return;
-  await childRequest("initialize", {
-    protocolVersion: "1.0",
-    clientInfo: { name: "AgentHub", version: "2.8.0" },
-    clientCapabilities: {},
-  });
-  childInitialized = true;
+  const proc = ensureQwenChild();
+  let initPromise = childInitPromises.get(proc);
+  if (!initPromise) {
+    initPromise = childRequestForProc(proc, "initialize", {
+      protocolVersion: "1.0",
+      clientInfo: { name: "AgentHub", version: "2.8.0" },
+      clientCapabilities: {},
+    }).catch((err) => {
+      if (childInitPromises.get(proc) === initPromise) {
+        childInitPromises.delete(proc);
+      }
+      throw err;
+    });
+    childInitPromises.set(proc, initPromise);
+  }
+  await initPromise;
 }
 
 async function applySessionModel(nativeId, modelId, extraParams = {}) {

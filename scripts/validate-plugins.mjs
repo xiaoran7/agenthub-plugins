@@ -931,6 +931,169 @@ function handleLine(line) {
   } finally {
     qwenChild.kill();
   }
+
+  // Concurrent cold-start initialize deduplication & failure retry regression tests
+  const createConcurrencyFixture = (fileName, failFirstInit) => {
+    const fixturePath = path.join(tmpHome, fileName);
+    const script = `#!${process.execPath}
+import { StringDecoder } from "node:string_decoder";
+const args = process.argv.slice(2);
+if (!args.includes("--acp")) process.exit(2);
+
+let initCount = 0;
+let initSuccessCount = 0;
+let sessionSeq = 0;
+const failFirst = ${failFirstInit ? "true" : "false"};
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+const decoder = new StringDecoder("utf8");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += decoder.write(chunk);
+  let idx = buf.indexOf("\\n");
+  while (idx !== -1) {
+    let line = buf.slice(0, idx);
+    if (line.endsWith("\\r")) line = line.slice(0, -1);
+    buf = buf.slice(idx + 1);
+    const t = line.trim();
+    if (t.startsWith("{")) {
+      const msg = JSON.parse(t);
+      if (msg.method === "initialize") {
+        initCount += 1;
+        if (failFirst && initCount === 1) {
+          setTimeout(() => {
+            send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient_init_failure" } });
+          }, 50);
+        } else if (initSuccessCount >= 1) {
+          send({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "duplicate initialize" } });
+        } else {
+          const attempt = initCount;
+          setTimeout(() => {
+            if (initSuccessCount >= 1) {
+              send({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "duplicate initialize" } });
+              return;
+            }
+            initSuccessCount += 1;
+            send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: "1.0", agentInfo: { name: "fake-qwen-concurrent", version: "0.32.0" }, attempt },
+            });
+          }, 150);
+        }
+      } else if (msg.method === "session/new") {
+        sessionSeq += 1;
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: "conc_" + sessionSeq,
+            initCount,
+            initSuccessCount,
+          },
+        });
+      }
+    }
+    idx = buf.indexOf("\\n");
+  }
+});
+`;
+    fs.writeFileSync(fixturePath, script, { mode: 0o755 });
+    return fixturePath;
+  };
+
+  const spawnQwenAdapter = (binaryPath) => {
+    const child = spawn(process.execPath, qwenManifest.runtime.args, {
+      cwd: qwenPluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        QWEN_BINARY: binaryPath,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const pending = new Map();
+    let nextId = 1;
+    const dec = new StringDecoder("utf8");
+    let outBuf = "";
+    child.stdout.on("data", (chunk) => {
+      outBuf += dec.write(chunk);
+      let nl = outBuf.indexOf("\n");
+      while (nl !== -1) {
+        let line = outBuf.slice(0, nl);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        outBuf = outBuf.slice(nl + 1);
+        const t = line.trim();
+        if (t.startsWith("{")) {
+          const msg = JSON.parse(t);
+          if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+            const p = pending.get(msg.id);
+            pending.delete(msg.id);
+            p.resolve(msg);
+          }
+        }
+        nl = outBuf.indexOf("\n");
+      }
+    });
+    const rpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+    return { child, rpc };
+  };
+
+  // 4a. Concurrent cold-start session/new sends initialize only once and returns distinct sessionIds
+  const concBin = createConcurrencyFixture("fake-qwen-concurrent.mjs", false);
+  const concHarness = spawnQwenAdapter(concBin);
+  try {
+    const [resA, resB] = await Promise.all([
+      concHarness.rpc("session/new", { cwd: "/tmp/qwen-conc-a", mcpServers: [] }),
+      concHarness.rpc("session/new", { cwd: "/tmp/qwen-conc-b", mcpServers: [] }),
+    ]);
+    assert.equal(resA.error, undefined, `Expected no error on first concurrent session/new: ${JSON.stringify(resA.error)}`);
+    assert.equal(resB.error, undefined, `Expected no error on second concurrent session/new: ${JSON.stringify(resB.error)}`);
+    assert.ok(resA.result?.sessionId?.startsWith("qwen_conc_"));
+    assert.ok(resB.result?.sessionId?.startsWith("qwen_conc_"));
+    assert.notEqual(resA.result.sessionId, resB.result.sessionId);
+    assert.equal(resA.result.initCount, 1);
+    assert.equal(resB.result.initCount, 1);
+  } finally {
+    concHarness.child.kill();
+  }
+
+  // 4b. Failed initialize clears cached Promise so subsequent concurrent retry succeeds
+  const retryBin = createConcurrencyFixture("fake-qwen-init-retry.mjs", true);
+  const retryHarness = spawnQwenAdapter(retryBin);
+  try {
+    const [failA, failB] = await Promise.all([
+      retryHarness.rpc("session/new", { cwd: "/tmp/qwen-retry-a", mcpServers: [] }),
+      retryHarness.rpc("session/new", { cwd: "/tmp/qwen-retry-b", mcpServers: [] }),
+    ]);
+    assert.equal(failA.error?.message, "transient_init_failure");
+    assert.equal(failB.error?.message, "transient_init_failure");
+
+    const [okA, okB] = await Promise.all([
+      retryHarness.rpc("session/new", { cwd: "/tmp/qwen-retry-c", mcpServers: [] }),
+      retryHarness.rpc("session/new", { cwd: "/tmp/qwen-retry-d", mcpServers: [] }),
+    ]);
+    assert.equal(okA.error, undefined, `Expected retry session/new A to succeed: ${JSON.stringify(okA.error)}`);
+    assert.equal(okB.error, undefined, `Expected retry session/new B to succeed: ${JSON.stringify(okB.error)}`);
+    assert.ok(okA.result?.sessionId?.startsWith("qwen_conc_"));
+    assert.ok(okB.result?.sessionId?.startsWith("qwen_conc_"));
+    assert.notEqual(okA.result.sessionId, okB.result.sessionId);
+    assert.equal(okA.result.initCount, 2);
+    assert.equal(okB.result.initCount, 2);
+    assert.equal(okA.result.initSuccessCount, 1);
+    assert.equal(okB.result.initSuccessCount, 1);
+  } finally {
+    retryHarness.child.kill();
+  }
   console.log("PASS: qwen_code ACP plugin fixture & fake-CLI tests");
 
   // 5. Version bump and Windows npm .cmd shim resolution checks
