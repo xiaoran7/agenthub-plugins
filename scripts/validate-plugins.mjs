@@ -383,7 +383,10 @@ try {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+  const { resolveSpawnSpec: resolveGooseSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/goose/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveGooseSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -397,6 +400,641 @@ try {
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
   console.log("PASS: Windows .cmd npm shim resolver tests");
+
+  // 5. Goose native ACP plugin isolated fake-CLI tests
+  const gooseEntry = registry.plugins.find((p) => p.id === "goose");
+  assert.equal(gooseEntry?.session_prefix, "goose_");
+  assert.ok(gooseEntry?.session_prefixes?.includes("goose_"));
+  const prefixes = registry.plugins.map((p) => p.session_prefix);
+  assert.equal(new Set(prefixes).size, prefixes.length, "Duplicate session_prefix in registry.json");
+
+  // 5a. Missing CLI probe & graceful metadata fallbacks
+  const missingBinPath = path.join(tmpHome, "nonexistent-goose-bin");
+  const [gMissingInit, gMissingProbe, gMissingDisc, gMissingModels, gMissingHist] =
+    await callAdapter(
+      path.join(rootDir, "plugins/goose"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", GOOSE_BINARY: missingBinPath },
+      [
+        ["initialize", { protocolVersion: 1 }],
+        ["agenthub/probe", {}],
+        ["agenthub/discover", {}],
+        ["agenthub/models", {}],
+        ["agenthub/history", { sessionId: "goose_sess_1" }],
+      ],
+    );
+  assert.equal(gMissingInit.protocolVersion, 1);
+  assert.equal(gMissingProbe.available, false);
+  assert.equal(gMissingProbe.binary_path, null);
+  assert.deepEqual(gMissingDisc.sessions, []);
+  assert.deepEqual(gMissingModels.models, []);
+  assert.deepEqual(gMissingHist.items, []);
+  console.log("PASS: goose missing CLI probe & fallback test");
+
+  // 5b. Create isolated fake goose CLI (implements --version and `acp` stdio server)
+  const fakeGooseScript = path.join(tmpHome, "fake-goose.mjs");
+  fs.writeFileSync(
+    fakeGooseScript,
+    `import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("goose 1.64.0-fake\\n");
+  process.exit(0);
+}
+if (args[0] !== "acp") {
+  process.stderr.write("Expected acp subcommand\\n");
+  process.exit(2);
+}
+
+const out = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+let nextSession = 1;
+let nextPermId = 100;
+const sessions = new Map();
+const pendingPerms = new Map();
+const activeTurns = new Map();
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    const p = pendingPerms.get(String(msg.id));
+    if (p) {
+      pendingPerms.delete(String(msg.id));
+      p.resolve(msg.result);
+    }
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    const sid = String(msg.params?.sessionId || "");
+    const turn = activeTurns.get(sid);
+    if (turn) {
+      turn.cancelled = true;
+      if (turn.timer) clearTimeout(turn.timer);
+      if (!turn.waitingPermission) {
+        activeTurns.delete(sid);
+        out({ jsonrpc: "2.0", id: turn.reqId, result: { stopReason: "cancelled" } });
+      }
+    }
+    return;
+  }
+
+  const { id, method, params = {} } = msg;
+  if (method === "initialize") {
+    if (params.protocolVersion !== 1) {
+      out({ jsonrpc: "2.0", id, error: { code: -32602, message: "Expected integer protocolVersion 1" } });
+      return;
+    }
+    out({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "goose", version: "1.64.0-fake" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+
+  if (method === "session/new") {
+    const sid = "native_s" + nextSession++;
+    const rec = {
+      sessionId: sid,
+      cwd: params.cwd || ".",
+      title: "Fake Goose Session " + sid,
+      updatedAt: "2026-12-17T12:00:00.000Z",
+      enabledExtensions: params._meta?.enabledExtensions,
+      mcpServers: params.mcpServers,
+      mode: "auto",
+      model: "claude-sonnet-4",
+    };
+    sessions.set(sid, rec);
+    out({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: sid,
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            currentValue: "claude-sonnet-4",
+            options: [
+              { value: "claude-sonnet-4", name: "Claude Sonnet 4" },
+              { value: "gpt-4.1", name: "GPT-4.1" },
+            ],
+          },
+        ],
+        _meta: {
+          receivedEnabledExtensions: params._meta?.enabledExtensions,
+          receivedMcpServers: params.mcpServers,
+        },
+      },
+    });
+    return;
+  }
+
+  if (method === "session/list") {
+    out({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessions: Array.from(sessions.values()).map((s) => ({
+          sessionId: s.sessionId,
+          cwd: s.cwd,
+          title: s.title,
+          updatedAt: s.updatedAt,
+          _meta: { model: s.model },
+        })),
+      },
+    });
+    return;
+  }
+
+  if (method === "session/load") {
+    const sid = String(params.sessionId || "");
+    if (!Array.isArray(params.mcpServers) || params.mcpServers.length !== 0) {
+      out({ jsonrpc: "2.0", id, error: { code: -32602, message: "Expected empty mcpServers on session/load" } });
+      return;
+    }
+    out({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "history user prompt" } },
+      },
+    });
+    out({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } },
+      },
+    });
+    out({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "history reply" } },
+      },
+    });
+    out({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: sid,
+        configOptions: [
+          { id: "model", category: "model", currentValue: "claude-sonnet-4", options: [{ value: "claude-sonnet-4", name: "Claude Sonnet 4" }] },
+        ],
+        _meta: { receivedMcpServers: params.mcpServers },
+      },
+    });
+    return;
+  }
+
+  if (method === "session/set_mode") {
+    out({ jsonrpc: "2.0", id, result: { modeId: params.modeId } });
+    return;
+  }
+
+  if (method === "session/set_config_option") {
+    out({ jsonrpc: "2.0", id, result: { configId: params.configId, value: params.value } });
+    return;
+  }
+
+  if (method === "session/prompt") {
+    const sid = String(params.sessionId || "");
+    const text = String(params.prompt?.[0]?.text || "");
+
+    if (text === "crash") {
+      process.exit(1);
+    }
+
+    if (text === "stream_cancel") {
+      out({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial stream..." } },
+        },
+      });
+      const turn = { reqId: id, cancelled: false, waitingPermission: false, timer: null };
+      turn.timer = setTimeout(() => {
+        if (!turn.cancelled) {
+          activeTurns.delete(sid);
+          out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+        }
+      }, 4000);
+      activeTurns.set(sid, turn);
+      return;
+    }
+
+    if (text === "need_perm" || text === "perm_cancel") {
+      const permId = nextPermId++;
+      const turn = { reqId: id, cancelled: false, waitingPermission: true, timer: null };
+      activeTurns.set(sid, turn);
+      new Promise((resolve) => {
+        pendingPerms.set(String(permId), { resolve });
+      }).then((permResult) => {
+        activeTurns.delete(sid);
+        const outcome = permResult?.outcome?.outcome;
+        const optionId = permResult?.outcome?.optionId || "";
+        if (outcome === "cancelled" || turn.cancelled) {
+          out({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+          return;
+        }
+        const status = optionId.startsWith("allow") ? "completed" : "rejected";
+        out({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc_1",
+              title: "shell",
+              status,
+              content: { type: "text", text: "decision:" + optionId },
+            },
+          },
+        });
+        out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      });
+      out({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: {
+          sessionId: sid,
+          toolCall: { toolCallId: "tc_1", title: "shell", kind: "execute" },
+          options: [
+            { optionId: "allow_always", name: "Allow Always", kind: "allow_always" },
+            { optionId: "allow_once", name: "Allow Once", kind: "allow_once" },
+            { optionId: "reject_once", name: "Reject Once", kind: "reject_once" },
+            { optionId: "reject_always", name: "Reject Always", kind: "reject_always" },
+          ],
+        },
+      });
+      return;
+    }
+
+    out({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thought:" + text } },
+      },
+    });
+    out({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "echo:" + text } },
+      },
+    });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+    return;
+  }
+
+  out({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method " + method } });
+});
+`,
+  );
+
+  let fakeGooseBin;
+  if (process.platform === "win32") {
+    fakeGooseBin = path.join(tmpHome, "goose.cmd");
+    fs.writeFileSync(
+      fakeGooseBin,
+      `@echo off\r\n"${process.execPath}" "${fakeGooseScript}" %*\r\n`,
+    );
+  } else {
+    fakeGooseBin = path.join(tmpHome, "goose");
+    fs.writeFileSync(
+      fakeGooseBin,
+      `#!/bin/sh\nexec "${process.execPath}" "${fakeGooseScript}" "$@"\n`,
+    );
+    fs.chmodSync(fakeGooseBin, 0o755);
+  }
+
+  function startInteractiveAdapter(pluginDir, envOverrides) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: { ...process.env, ...envOverrides },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const notifications = [];
+    const incomingRequests = [];
+    const notifWaiters = [];
+    const reqWaiters = [];
+    let nextId = 1;
+
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined) {
+        const p = pending.get(msg.id);
+        if (p) {
+          pending.delete(msg.id);
+          p.resolve(msg);
+        }
+        return;
+      }
+      if (msg.id !== undefined && msg.method) {
+        incomingRequests.push(msg);
+        while (reqWaiters.length > 0) {
+          const w = reqWaiters.shift();
+          w(msg);
+        }
+        return;
+      }
+      if (msg.method) {
+        notifications.push(msg);
+        for (let i = notifWaiters.length - 1; i >= 0; i -= 1) {
+          if (notifWaiters[i].pred(msg)) {
+            const w = notifWaiters.splice(i, 1)[0];
+            w.resolve(msg);
+          }
+        }
+      }
+    });
+
+    const rpcRaw = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`RPC timed out: ${method}`));
+        }, 5000);
+        pending.set(id, {
+          resolve: (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          },
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const rpc = async (method, params = {}) => {
+      const msg = await rpcRaw(method, params);
+      if (msg.error) throw new Error(msg.error.message);
+      return msg.result;
+    };
+
+    const notify = (method, params = {}) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    };
+
+    const respond = (id, result) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+    };
+
+    const waitNotification = (pred) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for notification")), 4000);
+        notifWaiters.push({
+          pred,
+          resolve: (m) => {
+            clearTimeout(timer);
+            resolve(m);
+          },
+        });
+      });
+
+    const waitIncomingRequest = () =>
+      new Promise((resolve, reject) => {
+        if (incomingRequests.length > 0) {
+          resolve(incomingRequests.shift());
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for incoming request")), 4000);
+        reqWaiters.push((m) => {
+          clearTimeout(timer);
+          incomingRequests.shift();
+          resolve(m);
+        });
+      });
+
+    const close = () => {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    };
+
+    return { rpc, rpcRaw, notify, respond, notifications, waitNotification, waitIncomingRequest, close };
+  }
+
+  const gooseDir = path.join(rootDir, "plugins/goose");
+  const gooseSession = startInteractiveAdapter(gooseDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    GOOSE_BINARY: fakeGooseBin,
+  });
+
+  try {
+    // Initialize with "1.0"
+    const initRes = await gooseSession.rpc("initialize", { protocolVersion: "1.0" });
+    assert.equal(initRes.protocolVersion, "1.0");
+    assert.equal(initRes.capabilities.approvals, true);
+
+    // Valid CLI probe
+    const probeRes = await gooseSession.rpc("agenthub/probe", {});
+    assert.equal(probeRes.available, true);
+    assert.equal(probeRes.binary_path, fakeGooseBin);
+    assert.equal(probeRes.version, "goose 1.64.0-fake");
+
+    // session/new asserts _meta.enabledExtensions === [] and mcpServers === []
+    const newRes = await gooseSession.rpc("session/new", { cwd: tmpHome });
+    assert.ok(newRes.sessionId.startsWith("goose_"), `Expected goose_ prefix, got ${newRes.sessionId}`);
+    assert.deepEqual(newRes._meta?.receivedEnabledExtensions, []);
+    assert.deepEqual(newRes._meta?.receivedMcpServers, []);
+    const sid = newRes.sessionId;
+
+    // Two-round streaming session/prompt
+    gooseSession.notifications.length = 0;
+    const round1 = await gooseSession.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "round-1" }],
+    });
+    assert.equal(round1.stopReason, "end_turn");
+    const round2 = await gooseSession.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "round-2" }],
+    });
+    assert.equal(round2.stopReason, "end_turn");
+    const streamedTexts = gooseSession.notifications
+      .filter((n) => n.method === "session/update" && n.params?.update?.sessionUpdate === "agent_message_chunk")
+      .map((n) => ({ sid: n.params.sessionId, text: n.params.update.content.text }));
+    assert.deepEqual(streamedTexts, [
+      { sid, text: "echo:round-1" },
+      { sid, text: "echo:round-2" },
+    ]);
+
+    // Bidirectional session/request_permission: allow_once
+    gooseSession.notifications.length = 0;
+    const allowPromptPromise = gooseSession.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need_perm" }],
+    });
+    const permReqAllow = await gooseSession.waitIncomingRequest();
+    assert.equal(permReqAllow.method, "session/request_permission");
+    assert.equal(permReqAllow.params.sessionId, sid);
+    assert.deepEqual(
+      permReqAllow.params.options.map((o) => o.optionId),
+      ["allow_always", "allow_once", "reject_once", "reject_always"],
+    );
+    gooseSession.respond(permReqAllow.id, {
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    const allowRes = await allowPromptPromise;
+    assert.equal(allowRes.stopReason, "end_turn");
+    assert.ok(
+      gooseSession.notifications.some(
+        (n) =>
+          n.method === "session/update" &&
+          n.params?.update?.status === "completed" &&
+          n.params?.update?.content?.text === "decision:allow_once",
+      ),
+    );
+
+    // Bidirectional session/request_permission: reject_once
+    gooseSession.notifications.length = 0;
+    const rejectPromptPromise = gooseSession.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need_perm" }],
+    });
+    const permReqReject = await gooseSession.waitIncomingRequest();
+    assert.equal(permReqReject.method, "session/request_permission");
+    gooseSession.respond(permReqReject.id, {
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    const rejectRes = await rejectPromptPromise;
+    assert.equal(rejectRes.stopReason, "end_turn");
+    assert.ok(
+      gooseSession.notifications.some(
+        (n) =>
+          n.method === "session/update" &&
+          n.params?.update?.status === "rejected" &&
+          n.params?.update?.content?.text === "decision:reject_once",
+      ),
+    );
+
+    // session/cancel during streaming -> stopReason: "cancelled" + recovery turn
+    const partialPromise = gooseSession.waitNotification(
+      (n) => n.method === "session/update" && n.params?.update?.content?.text === "partial stream...",
+    );
+    const streamCancelPromise = gooseSession.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "stream_cancel" }],
+    });
+    await partialPromise;
+    gooseSession.notify("session/cancel", { sessionId: sid });
+    const streamCancelRes = await streamCancelPromise;
+    assert.equal(streamCancelRes.stopReason, "cancelled");
+    const afterStreamRecovery = await gooseSession.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "recovered-after-stream" }],
+    });
+    assert.equal(afterStreamRecovery.stopReason, "end_turn");
+
+    // session/cancel during pending permission -> cancels waiter, converges, recovery turn succeeds
+    const permCancelPromise = gooseSession.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "perm_cancel" }],
+    });
+    const permReqCancel = await gooseSession.waitIncomingRequest();
+    assert.equal(permReqCancel.method, "session/request_permission");
+    gooseSession.notify("session/cancel", { sessionId: sid });
+    const permCancelRes = await permCancelPromise;
+    assert.equal(permCancelRes.stopReason, "cancelled");
+    const afterPermRecovery = await gooseSession.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "recovered-after-perm" }],
+    });
+    assert.equal(afterPermRecovery.stopReason, "end_turn");
+
+    // session/load, session/set_mode, session/set_config_option
+    const loadRes = await gooseSession.rpc("session/load", {
+      sessionId: sid,
+      cwd: tmpHome,
+      mcpServers: [{ name: "should-be-stripped" }],
+    });
+    assert.equal(loadRes.sessionId, sid);
+    assert.deepEqual(loadRes._meta?.receivedMcpServers, []);
+    const modeRes = await gooseSession.rpc("session/set_mode", { sessionId: sid, modeId: "approve" });
+    assert.equal(modeRes.modeId, "approve");
+    const cfgRes = await gooseSession.rpc("session/set_config_option", {
+      sessionId: sid,
+      configId: "model",
+      value: "gpt-4.1",
+    });
+    assert.equal(cfgRes.value, "gpt-4.1");
+
+    // agenthub/discover, agenthub/models, agenthub/history
+    const discRes = await gooseSession.rpc("agenthub/discover", {});
+    assert.ok(discRes.sessions.some((s) => s.id === sid));
+    const modelsRes = await gooseSession.rpc("agenthub/models", {});
+    assert.ok(modelsRes.models.some((m) => m.id === "claude-sonnet-4"));
+    assert.ok(modelsRes.models.some((m) => m.id === "gpt-4.1"));
+    gooseSession.notifications.length = 0;
+    const histRes = await gooseSession.rpc("agenthub/history", { sessionId: sid, cwd: tmpHome });
+    assert.equal(histRes.items.length, 3);
+    assert.equal(histRes.items[0].type, "userMessage");
+    assert.equal(histRes.items[0].text, "history user prompt");
+    assert.equal(histRes.items[1].type, "thinking");
+    assert.equal(histRes.items[2].type, "agentMessage");
+    assert.equal(gooseSession.notifications.length, 0, "agenthub/history must not leak session/update");
+
+    // Unexpected child exit clears busy state and allows clean respawn
+    const crashResp = await gooseSession.rpcRaw("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "crash" }],
+    });
+    assert.equal(crashResp.error?.code, -32000);
+    const respawnNew = await gooseSession.rpc("session/new", { cwd: tmpHome });
+    assert.ok(respawnNew.sessionId.startsWith("goose_"));
+    const respawnPrompt = await gooseSession.rpc("session/prompt", {
+      sessionId: respawnNew.sessionId,
+      prompt: [{ type: "text", text: "after-crash" }],
+    });
+    assert.equal(respawnPrompt.stopReason, "end_turn");
+  } finally {
+    gooseSession.close();
+  }
+
+  // 5c. Explicit opt-in via GOOSE_ACP_ENABLED_EXTENSIONS
+  const [, optInNew] = await callAdapter(
+    gooseDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      GOOSE_BINARY: fakeGooseBin,
+      GOOSE_ACP_ENABLED_EXTENSIONS: "developer, memory",
+    },
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["session/new", { cwd: tmpHome }],
+    ],
+  );
+  assert.deepEqual(optInNew._meta?.receivedEnabledExtensions, ["developer", "memory"]);
+  console.log("PASS: goose native ACP fake-CLI end-to-end test");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }

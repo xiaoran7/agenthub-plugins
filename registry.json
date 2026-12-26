@@ -60,6 +60,67 @@
       ]
     },
     {
+      "id": "goose",
+      "name": "Goose",
+      "display_name": "Goose Agent",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Goose 原生 ACP 适配插件，默认禁用外部扩展，支持会话发现、历史回放、模型列表、双向审批与中断收敛",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/goose",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "goose_",
+      "session_prefixes": [
+        "goose_"
+      ],
+      "icon": "icon.svg",
+      "aliases": [
+        "goose-acp",
+        "goose_acp"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "goose",
+          "goose-acp"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/goose/adapter.mjs",
+          "sha256": "2c73800c6208eefe4e003cc2d815e34578a7e3a1c3e51b2001be201f1d9a7902",
+          "size": 29213
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/goose/icon.svg",
+          "sha256": "a8e4943894efe53efaf6366dbe5cf1a4de2bb60a8557e7ede868e54bcc9b0b07",
+          "size": 487
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/goose/plugin.json",
+          "sha256": "d3b28e4ca532af0d5dc17e8e1d1ed114207ff161ee967f858e5876d12fa0cfac",
+          "size": 939
+        }
+      ]
+    },
+    {
       "id": "grok_build",
       "name": "Grok",
       "display_name": "xAI Grok Build",
