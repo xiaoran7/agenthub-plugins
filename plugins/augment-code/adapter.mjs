@@ -564,6 +564,7 @@ function sendError(id, code, message) {
 }
 
 const sessionProcesses = new Map();
+const sessionCwds = new Map();
 const allProcesses = new Set();
 const hostPermissions = new Map();
 
@@ -737,8 +738,12 @@ function bindSessionToProcess(nativeId, ctx) {
   const previous = sessionProcesses.get(nativeId);
   if (previous && previous !== ctx) {
     previous.sessionIds.delete(nativeId);
+    if (previous.sessionIds.size === 0 && previous.pending.size === 0) {
+      previous.kill();
+    }
   }
   sessionProcesses.set(nativeId, ctx);
+  sessionCwds.set(nativeId, ctx.cwd);
   ctx.sessionIds.add(nativeId);
 }
 
@@ -829,19 +834,21 @@ async function handleRequest(msg) {
           break;
         }
         const resolvedCwd = path.resolve(
-          String(params?.cwd || findSessionCwd(nativeId) || process.cwd()),
+          String(
+            params?.cwd || sessionCwds.get(nativeId) || findSessionCwd(nativeId) || process.cwd(),
+          ),
         );
-        let ctx = sessionProcesses.get(nativeId);
-        if (!ctx || !ctx.isAlive() || ctx.cwd !== resolvedCwd) {
-          ctx = await createInitializedProcess(resolvedCwd);
-        }
+        const existingCtx = sessionProcesses.get(nativeId);
+        const needsNewProcess =
+          !existingCtx || !existingCtx.isAlive() || existingCtx.cwd !== resolvedCwd;
+        const ctx = needsNewProcess ? await createInitializedProcess(resolvedCwd) : existingCtx;
         try {
           const nextParams = { ...params, sessionId: nativeId, cwd: ctx.cwd };
           const res = await ctx.request("session/load", nextParams);
           bindSessionToProcess(nativeId, ctx);
           sendResult(id, { ...res, sessionId: toPrefixedId(nativeId) });
         } catch (err) {
-          if (ctx.sessionIds.size === 0) ctx.kill();
+          if (needsNewProcess && ctx.sessionIds.size === 0) ctx.kill();
           throw err;
         }
         break;
@@ -855,9 +862,24 @@ async function handleRequest(msg) {
         let ctx = sessionProcesses.get(nativeId);
         const requestedCwd = params?.cwd ? path.resolve(String(params.cwd)) : null;
         if (!ctx || !ctx.isAlive() || (requestedCwd && ctx.cwd !== requestedCwd)) {
-          const fallbackCwd = requestedCwd || findSessionCwd(nativeId) || process.cwd();
-          ctx = await createInitializedProcess(fallbackCwd);
-          bindSessionToProcess(nativeId, ctx);
+          const fallbackCwd =
+            requestedCwd ||
+            sessionCwds.get(nativeId) ||
+            findSessionCwd(nativeId) ||
+            process.cwd();
+          const nextCtx = await createInitializedProcess(fallbackCwd);
+          try {
+            await nextCtx.request("session/load", {
+              sessionId: nativeId,
+              cwd: nextCtx.cwd,
+              mcpServers: Array.isArray(params?.mcpServers) ? params.mcpServers : [],
+            });
+          } catch (err) {
+            if (nextCtx.sessionIds.size === 0) nextCtx.kill();
+            throw err;
+          }
+          bindSessionToProcess(nativeId, nextCtx);
+          ctx = nextCtx;
         }
         const nextParams = { ...params, sessionId: nativeId };
         const res = await ctx.request("session/prompt", nextParams);
@@ -879,6 +901,7 @@ function shutdownChildren() {
   }
   allProcesses.clear();
   sessionProcesses.clear();
+  sessionCwds.clear();
   hostPermissions.clear();
 }
 

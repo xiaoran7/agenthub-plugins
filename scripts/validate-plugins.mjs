@@ -586,6 +586,7 @@ if (!workspaceRoot || !hasNoDiscover || !hasNoCloud) {
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const pendingPerm = new Map();
 const pendingPrompts = new Map();
+const loadedSessions = new Set();
 let permCounter = 1;
 let sessionSeq = 1;
 let turnCount = 0;
@@ -648,12 +649,23 @@ rl.on("line", async (line) => {
 
   if (msg.method === "session/new") {
     const sid = "native_" + process.pid + "_" + (sessionSeq++);
+    loadedSessions.add(sid);
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid } });
     return;
   }
 
   if (msg.method === "session/load") {
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params?.sessionId || "", cwd: workspaceRoot } });
+    const sid = String(msg.params?.sessionId || "");
+    if (workspaceRoot.endsWith("repo-fail-load")) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32000, message: "session load failed in workspace (pid=" + process.pid + ")" },
+      });
+      return;
+    }
+    if (sid) loadedSessions.add(sid);
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid, cwd: workspaceRoot } });
     return;
   }
 
@@ -670,7 +682,18 @@ rl.on("line", async (line) => {
 
   if (msg.method === "session/prompt") {
     const sid = String(msg.params?.sessionId || "");
+    if (!loadedSessions.has(sid)) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32000, message: "session not loaded" },
+      });
+      return;
+    }
     const text = (msg.params?.prompt || []).map((p) => p?.text || "").join("\\n");
+    if (text.includes("TRIGGER_EXIT")) {
+      process.exit(1);
+    }
     turnCount += 1;
 
     if (text.includes("TRIGGER_CANCEL")) {
@@ -998,6 +1021,88 @@ rl.on("line", async (line) => {
       "Indexing rejection must not mutate global Augment settings",
     );
     console.log("PASS: augment_code no-auto-index-upload safeguard test");
+
+    // Augment Test 6: session/prompt reload on cwd switch, child exit, and load failure preservation
+    const waitForPidExit = async (pid, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+        } catch (err) {
+          if (err && err.code === "ESRCH") return true;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return false;
+    };
+
+    const repoFailLoad = path.join(tmpHome, "repo-fail-load");
+    fs.mkdirSync(repoFailLoad, { recursive: true });
+
+    // 6a. Failed session/load during cwd switch must kill new child and preserve healthy repoA binding
+    const failedSwitch = await augSess.rpcRaw("session/prompt", {
+      sessionId: newA.sessionId,
+      cwd: repoFailLoad,
+      prompt: [{ type: "text", text: "switch to failing workspace" }],
+    });
+    assert.ok(failedSwitch.error, "Expected error when session/load fails in target workspace");
+    const failedPidMatch = /pid=(\d+)/.exec(failedSwitch.error.message || "");
+    assert.ok(failedPidMatch, `Expected pid in load error, got: ${failedSwitch.error.message}`);
+    const failedPid = Number(failedPidMatch[1]);
+    assert.notEqual(failedPid, turn1.pid);
+    assert.equal(
+      await waitForPidExit(failedPid),
+      true,
+      "Newly spawned child must be killed when session/load fails",
+    );
+
+    const preservedTurn = await augSess.rpc("session/prompt", {
+      sessionId: newA.sessionId,
+      prompt: [{ type: "text", text: "still bound to repo A" }],
+    });
+    assert.equal(preservedTurn.stopReason, "end_turn");
+    assert.equal(preservedTurn.workspaceRoot, path.resolve(repoA));
+    assert.equal(
+      preservedTurn.pid,
+      turn1.pid,
+      "Healthy repoA binding must remain intact after failed reload",
+    );
+
+    // 6b. Workspace switch (repoA -> repoB) must call session/load before prompting on new child
+    const switchedTurn = await augSess.rpc("session/prompt", {
+      sessionId: newA.sessionId,
+      cwd: repoB,
+      prompt: [{ type: "text", text: "prompt after switching to repo B" }],
+    });
+    assert.equal(switchedTurn.stopReason, "end_turn");
+    assert.equal(switchedTurn.workspaceRoot, path.resolve(repoB));
+    assert.notEqual(switchedTurn.pid, turn1.pid, "Switching cwd must spawn a new child process");
+    assert.equal(
+      await waitForPidExit(turn1.pid),
+      true,
+      "Previous idle child process should exit once session rebinds",
+    );
+
+    // 6c. Child process exit must respawn and call session/load before next prompt
+    const crashResp = await augSess.rpcRaw("session/prompt", {
+      sessionId: newA.sessionId,
+      prompt: [{ type: "text", text: "TRIGGER_EXIT" }],
+    });
+    assert.ok(crashResp.error, "Expected error when upstream child exits mid-prompt");
+    assert.match(crashResp.error.message, /auggie_acp_exited/);
+
+    const reloadedAfterExit = await augSess.rpc("session/prompt", {
+      sessionId: newA.sessionId,
+      prompt: [{ type: "text", text: "prompt after child exit" }],
+    });
+    assert.equal(reloadedAfterExit.stopReason, "end_turn");
+    assert.equal(reloadedAfterExit.workspaceRoot, path.resolve(repoB));
+    assert.notEqual(
+      reloadedAfterExit.pid,
+      switchedTurn.pid,
+      "Prompt after child exit must reload session on a fresh child PID",
+    );
+    console.log("PASS: augment_code session reload (cwd switch, child exit & load failure) tests");
   } finally {
     augSess.close();
   }
