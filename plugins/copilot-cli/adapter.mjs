@@ -187,19 +187,35 @@ function createRpcError(code, message, data) {
   return err;
 }
 
-let childProc = null;
-let childInitialized = false;
-let childAcpArgs = ["--acp", "--stdio"];
-let childStderr = "";
+let activeChild = null;
+let initPromise = null;
 let childNextId = 1;
-const childPending = new Map();
-const hostPermissions = new Map();
 const sessionMap = new Map();
 
-function resetChildState() {
-  childProc = null;
-  childInitialized = false;
-  childStderr = "";
+function isInstanceAlive(instance) {
+  return Boolean(instance && instance.proc && !instance.proc.killed && instance.proc.exitCode === null);
+}
+
+function isInstanceReady(instance) {
+  return Boolean(isInstanceAlive(instance) && instance.initialized);
+}
+
+function detachChildInstance(instance) {
+  if (activeChild === instance) {
+    activeChild = null;
+  }
+  if (instance) {
+    instance.initialized = false;
+    instance.permissions.clear();
+  }
+}
+
+function rejectInstancePending(instance, err) {
+  if (!instance) return;
+  for (const [, p] of instance.pending.entries()) {
+    p.reject(err);
+  }
+  instance.pending.clear();
 }
 
 function killChildProcess(proc) {
@@ -219,19 +235,32 @@ function spawnCopilotChild(bin, acpArgs) {
     ...spec.options,
   });
 
-  childProc = proc;
-  childInitialized = false;
-  childAcpArgs = [...acpArgs];
-  childStderr = "";
+  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+  const instance = {
+    proc,
+    rl,
+    acpArgs: [...acpArgs],
+    initialized: false,
+    stderr: "",
+    pending: new Map(),
+    permissions: new Map(),
+  };
+
+  activeChild = instance;
+
+  if (proc.stdin) {
+    proc.stdin.on("error", () => {
+      // ignore broken pipe errors when child exits early
+    });
+  }
 
   if (proc.stderr) {
     proc.stderr.setEncoding("utf8");
     proc.stderr.on("data", (chunk) => {
-      childStderr = appendBounded(childStderr, chunk);
+      instance.stderr = appendBounded(instance.stderr, chunk);
     });
   }
 
-  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
@@ -244,9 +273,9 @@ function spawnCopilotChild(bin, acpArgs) {
 
     const hasId = msg.id !== undefined && msg.id !== null;
     if (hasId && msg.method === undefined) {
-      const p = childPending.get(String(msg.id));
+      const p = instance.pending.get(String(msg.id));
       if (p) {
-        childPending.delete(String(msg.id));
+        instance.pending.delete(String(msg.id));
         if (msg.error) {
           p.reject(createRpcError(msg.error.code, msg.error.message, msg.error.data));
         } else {
@@ -256,6 +285,8 @@ function spawnCopilotChild(bin, acpArgs) {
       return;
     }
 
+    if (activeChild !== instance) return;
+
     if (msg.method === "session/update" && msg.params?.sessionId) {
       msg.params.sessionId = toPrefixedId(msg.params.sessionId);
       writeOut(msg);
@@ -264,7 +295,7 @@ function spawnCopilotChild(bin, acpArgs) {
 
     if (msg.method === "session/request_permission" && hasId) {
       const hostReqId = `copilotperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      hostPermissions.set(hostReqId, msg.id);
+      instance.permissions.set(hostReqId, msg.id);
       const nextParams = msg.params ? { ...msg.params } : {};
       if (nextParams.sessionId) {
         nextParams.sessionId = toPrefixedId(nextParams.sessionId);
@@ -274,33 +305,37 @@ function spawnCopilotChild(bin, acpArgs) {
   });
 
   proc.on("error", (err) => {
-    for (const [, p] of childPending.entries()) {
-      p.reject(createRpcError(-32000, `Failed to start GitHub Copilot CLI: ${err.message}`));
-    }
-    childPending.clear();
-    if (childProc === proc) {
-      resetChildState();
-    }
+    rejectInstancePending(
+      instance,
+      createRpcError(-32000, `Failed to start GitHub Copilot CLI: ${err.message}`),
+    );
+    detachChildInstance(instance);
   });
 
   proc.on("exit", (code, signal) => {
-    const detail = childStderr.trim();
+    const detail = instance.stderr.trim();
     const exitSummary = detail
       ? `copilot_acp_exited (code=${code ?? "null"}, signal=${signal ?? "null"}): ${detail}`
       : `copilot_acp_exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
-    for (const [, p] of childPending.entries()) {
-      p.reject(createRpcError(-32000, exitSummary));
-    }
-    childPending.clear();
-    if (childProc === proc) {
-      resetChildState();
+    rejectInstancePending(instance, createRpcError(-32000, exitSummary));
+    detachChildInstance(instance);
+  });
+
+  proc.on("close", () => {
+    try {
+      rl.close();
+    } catch {
+      // ignore
     }
   });
 
-  return proc;
+  return instance;
 }
 
-function childRequest(proc, method, params, timeoutMs = 0) {
+function childRequest(instance, method, params, timeoutMs = 0) {
+  if (!isInstanceAlive(instance)) {
+    return Promise.reject(createRpcError(-32000, "copilot_acp_not_running"));
+  }
   const id = childNextId++;
   return new Promise((resolve, reject) => {
     let timer = null;
@@ -315,67 +350,86 @@ function childRequest(proc, method, params, timeoutMs = 0) {
 
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
-        childPending.delete(String(id));
+        instance.pending.delete(String(id));
         wrappedReject(createRpcError(-32000, `Timed out waiting for Copilot CLI response to ${method}`));
       }, timeoutMs);
     }
 
-    childPending.set(String(id), { resolve: wrappedResolve, reject: wrappedReject });
+    instance.pending.set(String(id), { resolve: wrappedResolve, reject: wrappedReject });
     try {
-      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      instance.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     } catch (err) {
-      childPending.delete(String(id));
+      instance.pending.delete(String(id));
       wrappedReject(createRpcError(-32000, err instanceof Error ? err.message : String(err)));
     }
   });
 }
 
 async function ensureChildInit() {
-  if (childProc && !childProc.killed && childProc.exitCode === null && childInitialized) {
-    return childProc;
+  if (isInstanceReady(activeChild)) {
+    return activeChild;
   }
 
-  const bin = discoverCopilotBinary();
-  if (!bin) {
-    throw createRpcError(-32000, missingBinaryDiagnostic());
+  if (initPromise) {
+    return initPromise;
   }
 
-  const initParams = {
-    protocolVersion: ACP_PROTOCOL_VERSION,
-    clientInfo: { name: "AgentHub", version: "2.8.0" },
-    clientCapabilities: {},
-  };
-
-  const candidates = [
-    ["--acp", "--stdio"],
-    ["--acp"],
-  ];
-
-  let lastErr = null;
-  for (let i = 0; i < candidates.length; i += 1) {
-    const acpArgs = candidates[i];
-    if (childProc) {
-      killChildProcess(childProc);
-      resetChildState();
+  const currentInit = (async () => {
+    const bin = discoverCopilotBinary();
+    if (!bin) {
+      throw createRpcError(-32000, missingBinaryDiagnostic());
     }
-    const proc = spawnCopilotChild(bin, acpArgs);
-    try {
-      await childRequest(proc, "initialize", initParams, 5000);
-      childInitialized = true;
-      return proc;
-    } catch (err) {
-      lastErr = err;
-      const stderrSnapshot = childStderr;
-      killChildProcess(proc);
-      resetChildState();
-      const canFallback = i === 0 && isStdioFlagRejected(stderrSnapshot, err?.message);
-      if (!canFallback) {
-        throw err;
+
+    const initParams = {
+      protocolVersion: ACP_PROTOCOL_VERSION,
+      clientInfo: { name: "AgentHub", version: "2.8.0" },
+      clientCapabilities: {},
+    };
+
+    const candidates = [
+      ["--acp", "--stdio"],
+      ["--acp"],
+    ];
+
+    let lastErr = null;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const acpArgs = candidates[i];
+      if (activeChild) {
+        const stale = activeChild;
+        detachChildInstance(stale);
+        killChildProcess(stale.proc);
+      }
+      const instance = spawnCopilotChild(bin, acpArgs);
+      try {
+        await childRequest(instance, "initialize", initParams, 5000);
+        if (!isInstanceAlive(instance) || activeChild !== instance) {
+          throw createRpcError(-32000, "copilot_acp_exited during initialize");
+        }
+        instance.initialized = true;
+        return instance;
+      } catch (err) {
+        lastErr = err;
+        const stderrSnapshot = instance.stderr;
+        detachChildInstance(instance);
+        killChildProcess(instance.proc);
+        const canFallback = i === 0 && isStdioFlagRejected(stderrSnapshot, err?.message);
+        if (!canFallback) {
+          throw err;
+        }
       }
     }
-  }
 
-  throw lastErr || createRpcError(-32000, "Failed to initialize GitHub Copilot CLI ACP server");
+    throw lastErr || createRpcError(-32000, "Failed to initialize GitHub Copilot CLI ACP server");
+  })();
+
+  initPromise = currentInit;
+  try {
+    return await currentInit;
+  } finally {
+    if (initPromise === currentInit) {
+      initPromise = null;
+    }
+  }
 }
 
 async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
@@ -565,12 +619,12 @@ async function runProbe() {
 }
 
 function forwardCancel(params = {}) {
-  if (!childProc || childProc.killed || childProc.exitCode !== null) return;
+  if (!isInstanceAlive(activeChild)) return;
   const rawSid = String(params.sessionId || "");
   const nativeId = sessionMap.get(rawSid) || toNativeId(rawSid);
   const nextParams = { ...params, sessionId: nativeId };
   try {
-    childProc.stdin.write(
+    activeChild.proc.stdin.write(
       JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
     );
   } catch {
@@ -596,8 +650,8 @@ async function handleRequest(msg) {
         break;
       }
       case "session/new": {
-        const proc = await ensureChildInit();
-        const res = await childRequest(proc, "session/new", params);
+        const instance = await ensureChildInit();
+        const res = await childRequest(instance, "session/new", params);
         const nativeSid = res?.sessionId ? String(res.sessionId) : "";
         const prefixedSid = nativeSid ? toPrefixedId(nativeSid) : "";
         if (prefixedSid && nativeSid) {
@@ -607,14 +661,14 @@ async function handleRequest(msg) {
         break;
       }
       case "session/prompt": {
-        const proc = await ensureChildInit();
+        const instance = await ensureChildInit();
         const rawSid = String(params.sessionId || "");
         const nativeSid = sessionMap.get(rawSid) || toNativeId(rawSid);
         if (rawSid && nativeSid) {
           sessionMap.set(toPrefixedId(nativeSid), nativeSid);
         }
         const nextParams = { ...params, sessionId: nativeSid };
-        const res = await childRequest(proc, "session/prompt", nextParams);
+        const res = await childRequest(instance, "session/prompt", nextParams);
         sendResult(id, res ?? {});
         break;
       }
@@ -657,21 +711,16 @@ if (isMain) {
     const hasId = msg.id !== undefined && msg.id !== null;
     if (hasId && msg.method === undefined) {
       const hostKey = String(msg.id);
-      if (hostPermissions.has(hostKey)) {
-        const childReqId = hostPermissions.get(hostKey);
-        hostPermissions.delete(hostKey);
-        if (
-          childReqId !== undefined &&
-          childReqId !== null &&
-          childProc &&
-          !childProc.killed &&
-          childProc.exitCode === null
-        ) {
+      const child = activeChild;
+      if (child && child.permissions.has(hostKey)) {
+        const childReqId = child.permissions.get(hostKey);
+        child.permissions.delete(hostKey);
+        if (childReqId !== undefined && childReqId !== null && isInstanceAlive(child)) {
           const reply =
             msg.error !== undefined
               ? { jsonrpc: "2.0", id: childReqId, error: msg.error }
               : { jsonrpc: "2.0", id: childReqId, result: msg.result };
-          childProc.stdin.write(JSON.stringify(reply) + "\n");
+          child.proc.stdin.write(JSON.stringify(reply) + "\n");
         }
       }
       return;
@@ -688,7 +737,7 @@ if (isMain) {
   });
 
   rl.on("close", () => {
-    killChildProcess(childProc);
+    killChildProcess(activeChild?.proc);
     process.exit(0);
   });
 }

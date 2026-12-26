@@ -868,6 +868,215 @@ rl.on("line", (line) => {
   );
   assert.equal(cLegacyProbe.available, true);
   assert.deepEqual(cLegacyProbe.acp_args, ["--acp"]);
+
+  // 5f. Concurrent cold-start session/new calls share one initialization and get distinct sessionIds
+  const fakeConcurrentInitBin = writeFakeCopilotCli(
+    "fake-copilot-concurrent-init",
+    `
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    }, 150);
+    return;
+  }
+  if (msg.method === "session/new") {
+    seq += 1;
+    process.stdout.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { sessionId: "native_conc_" + seq, pid: process.pid },
+      }) + "\\n",
+    );
+  }
+});
+`,
+  );
+  const concurrentSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeConcurrentInitBin }),
+  );
+  try {
+    const [concRes1, concRes2] = await Promise.all([
+      concurrentSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+      concurrentSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+    ]);
+    assert.equal(concRes1.error, undefined);
+    assert.equal(concRes2.error, undefined);
+    assert.match(String(concRes1.result?.sessionId || ""), /^copilot_native_conc_/);
+    assert.match(String(concRes2.result?.sessionId || ""), /^copilot_native_conc_/);
+    assert.notEqual(concRes1.result.sessionId, concRes2.result.sessionId);
+    assert.equal(concRes1.result.pid, concRes2.result.pid);
+  } finally {
+    concurrentSession.close();
+  }
+
+  // 5g. First-round initialization failure cleans up initPromise so subsequent retry succeeds
+  const retryAttemptFile = path.join(copilotHome, "retry-attempt-count.txt");
+  const fakeRetryInitBin = writeFakeCopilotCli(
+    "fake-copilot-retry-init",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const stateFile = ${JSON.stringify(retryAttemptFile)};
+const attempt = fs.existsSync(stateFile) ? Number(fs.readFileSync(stateFile, "utf8")) + 1 : 1;
+fs.writeFileSync(stateFile, String(attempt), "utf8");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    if (attempt === 1) {
+      setTimeout(() => {
+        process.stdout.write(
+          JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient startup failure" } }) + "\\n",
+        );
+      }, 60);
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { sessionId: "native_retry_ok", attempt, pid: process.pid },
+      }) + "\\n",
+    );
+  }
+});
+`,
+  );
+  const retrySession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeRetryInitBin }),
+  );
+  try {
+    const [fail1, fail2] = await Promise.all([
+      retrySession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+      retrySession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+    ]);
+    assert.equal(fail1.error?.code, -32000);
+    assert.match(String(fail1.error?.message || ""), /transient startup failure/i);
+    assert.equal(fail2.error?.code, -32000);
+    assert.match(String(fail2.error?.message || ""), /transient startup failure/i);
+
+    const retryOk = await retrySession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] });
+    assert.equal(retryOk.error, undefined);
+    assert.equal(retryOk.result?.sessionId, "copilot_native_retry_ok");
+    assert.equal(retryOk.result?.attempt, 2);
+  } finally {
+    retrySession.close();
+  }
+
+  // 5h. Late exit from an older child process does not disrupt the active replacement child
+  const lateExitMarkerFile = path.join(copilotHome, "late-exit-marker.txt");
+  const fakeLateExitBin = writeFakeCopilotCli(
+    "fake-copilot-late-exit",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+const markerFile = ${JSON.stringify(lateExitMarkerFile)};
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+if (args.includes("--stdio")) {
+  process.on("SIGTERM", () => {
+    setTimeout(() => {
+      fs.writeFileSync(markerFile, "exited", "utf8");
+      process.exit(1);
+    }, 180);
+  });
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      process.stderr.write("error: unknown option '--stdio'\\n");
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "unknown option '--stdio'" } }) + "\\n",
+      );
+    }
+  });
+} else {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+      }, 40);
+      return;
+    }
+    if (msg.method === "session/new") {
+      setTimeout(() => {
+        process.stdout.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "native_late_exit_1", pid: process.pid },
+          }) + "\\n",
+        );
+      }, 260);
+      return;
+    }
+    if (msg.method === "session/prompt") {
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { stopReason: "end_turn", pid: process.pid },
+        }) + "\\n",
+      );
+    }
+  });
+}
+`,
+  );
+  const lateExitSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeLateExitBin }),
+  );
+  try {
+    const [lateNew1, lateNew2] = await Promise.all([
+      lateExitSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+      lateExitSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+    ]);
+    assert.equal(lateNew1.error, undefined);
+    assert.equal(lateNew2.error, undefined);
+    assert.equal(lateNew1.result?.sessionId, "copilot_native_late_exit_1");
+    assert.equal(lateNew2.result?.sessionId, "copilot_native_late_exit_1");
+    assert.equal(lateNew1.result?.pid, lateNew2.result?.pid);
+    if (process.platform !== "win32") {
+      assert.equal(fs.existsSync(lateExitMarkerFile), true);
+    }
+    const latePrompt = await lateExitSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_late_exit_1",
+      prompt: [{ type: "text", text: "after-old-exit" }],
+    });
+    assert.equal(latePrompt.error, undefined);
+    assert.equal(latePrompt.result?.stopReason, "end_turn");
+    assert.equal(latePrompt.result?.pid, lateNew1.result?.pid);
+  } finally {
+    lateExitSession.close();
+  }
   console.log("PASS: copilot_cli ACP plugin isolated fake-CLI tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
