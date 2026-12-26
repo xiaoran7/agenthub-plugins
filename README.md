@@ -21,7 +21,7 @@ The `ccusage` plugin (`plugins/ccusage`) wraps upstream [`ccusage/ccusage`](http
 
 - **Capabilities**: `discover: true`, `history: true`, `launch: false`, `resume: false`, `models: false`, `approvals: false`. Interactive chat methods (`session/new`, `session/load`, `session/prompt`) are explicitly rejected.
 - **Static bounded views**: `agenthub/discover` returns four read-only report views (`ccusage_daily_7d`, `ccusage_weekly_4w`, `ccusage_monthly_3m`, `ccusage_sessions_10`) with `resumable: false` without spawning `ccusage`.
-- **Offline & privacy-safe execution**: `agenthub/history` runs `ccusage <subcommand> --last <N> --json --offline` on demand with `DO_NOT_TRACK=1`, `CCUSAGE_TELEMETRY_DISABLED=1`, `LOG_LEVEL=0`, and `NO_COLOR=1`, caps stdout at 256 KiB, enforces a 4.5s timeout, supports `session/cancel`, and redacts local home directories, file paths, and raw session IDs.
+- **Offline & privacy-safe execution**: `agenthub/history` runs `ccusage daily|weekly|monthly --last <N> --json --offline` for date-windowed views and `ccusage session --json --offline` (sorted by most recent activity and capped at 10 rows) for sessions, with `DO_NOT_TRACK=1`, `CCUSAGE_TELEMETRY_DISABLED=1`, `LOG_LEVEL=0`, and `NO_COLOR=1`, caps stdout at 256 KiB, enforces a 4.5s timeout, supports `session/cancel`, and redacts local home directories, file paths, and raw session IDs.
 - **Environment overrides**: Set `CCUSAGE_BINARY` to point directly to a `ccusage` executable or `.cmd` shim when it is not on `PATH` or standard user binary directories.
 
 ## Plugin Manifest v1 (`plugin.json`)

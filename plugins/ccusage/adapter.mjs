@@ -21,7 +21,7 @@ const REPORT_VIEWS = Object.freeze([
     subcommand: "daily",
     last: 7,
     dataKeys: ["daily", "days"],
-    periodKeys: ["date", "day"],
+    periodKeys: ["period", "date", "day"],
   }),
   Object.freeze({
     id: "ccusage_weekly_4w",
@@ -29,7 +29,7 @@ const REPORT_VIEWS = Object.freeze([
     subcommand: "weekly",
     last: 4,
     dataKeys: ["weekly", "weeks"],
-    periodKeys: ["week", "weekStart", "date"],
+    periodKeys: ["period", "week", "weekStart", "date"],
   }),
   Object.freeze({
     id: "ccusage_monthly_3m",
@@ -37,13 +37,14 @@ const REPORT_VIEWS = Object.freeze([
     subcommand: "monthly",
     last: 3,
     dataKeys: ["monthly", "months"],
-    periodKeys: ["month", "date"],
+    periodKeys: ["period", "month", "date"],
   }),
   Object.freeze({
     id: "ccusage_sessions_10",
     title: "Recent Sessions (Last 10)",
     subcommand: "session",
-    last: 10,
+    last: null,
+    maxRows: 10,
     dataKeys: ["sessions", "session"],
     periodKeys: ["lastActivity", "last_activity", "date"],
     isSessionView: true,
@@ -367,7 +368,12 @@ function formatCost(n) {
 
 function extractModels(row) {
   if (!row || typeof row !== "object") return [];
-  const raw = row.modelsUsed ?? row.models_used ?? row.models;
+  const raw =
+    row.modelsUsed ??
+    row.models_used ??
+    row.models ??
+    row.modelBreakdowns ??
+    row.model_breakdowns;
   if (Array.isArray(raw)) {
     return raw
       .map((item) => {
@@ -384,6 +390,62 @@ function extractModels(row) {
     return [row.model.trim()];
   }
   return [];
+}
+
+function readFirstNonEmptyString(obj, keys) {
+  if (!obj || typeof obj !== "object") return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function extractSessionActivity(row, view) {
+  if (!row || typeof row !== "object") return null;
+  const fromMetadata = readFirstNonEmptyString(row.metadata, view.periodKeys);
+  if (fromMetadata) return fromMetadata;
+  return readFirstNonEmptyString(row, view.periodKeys);
+}
+
+function parseActivityTimestamp(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+function sortSessionRowsByRecentActivity(rows, view) {
+  return rows
+    .map((row, index) => {
+      const activity = extractSessionActivity(row, view);
+      return {
+        row,
+        index,
+        activity: activity || "",
+        timestamp: parseActivityTimestamp(activity),
+      };
+    })
+    .sort((a, b) => {
+      if (a.timestamp !== b.timestamp) {
+        return b.timestamp - a.timestamp;
+      }
+      if (a.activity !== b.activity) {
+        return b.activity.localeCompare(a.activity);
+      }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.row);
+}
+
+function buildCommandArgs(view) {
+  const args = [view.subcommand];
+  if (typeof view.last === "number" && view.last > 0) {
+    args.push("--last", String(view.last));
+  }
+  args.push("--json", "--offline");
+  return args;
 }
 
 function extractRows(payload, view) {
@@ -422,7 +484,9 @@ function formatReportMarkdown(view, payload) {
   }
 
   const lines = [`## ${view.title}`, ""];
-  const boundedRows = rows.slice(0, MAX_ROWS);
+  const orderedRows = view.isSessionView ? sortSessionRowsByRecentActivity(rows, view) : rows;
+  const rowLimit = typeof view.maxRows === "number" && view.maxRows > 0 ? view.maxRows : MAX_ROWS;
+  const boundedRows = orderedRows.slice(0, rowLimit);
 
   if (view.isSessionView) {
     lines.push("| Session | Last Activity | Input | Output | Cache | Total Tokens | Cost | Models |");
@@ -456,25 +520,15 @@ function formatReportMarkdown(view, payload) {
     sumCost += cost;
 
     if (view.isSessionView) {
-      let activity = "-";
-      for (const k of view.periodKeys) {
-        if (row && typeof row[k] === "string" && row[k].trim()) {
-          activity = row[k].trim().slice(0, 32);
-          break;
-        }
-      }
+      const rawActivity = extractSessionActivity(row, view);
+      const activity = rawActivity ? rawActivity.slice(0, 32) : "-";
       // Never emit raw sessionId or projectPath to avoid leaking local identifiers/paths.
       lines.push(
         `| Session #${index + 1} | ${activity} | ${formatInt(input)} | ${formatInt(output)} | ${formatInt(cache)} | ${formatInt(total)} | ${formatCost(cost)} | ${modelCell} |`,
       );
     } else {
-      let period = `Row #${index + 1}`;
-      for (const k of view.periodKeys) {
-        if (row && typeof row[k] === "string" && row[k].trim()) {
-          period = row[k].trim().slice(0, 32);
-          break;
-        }
-      }
+      const rawPeriod = readFirstNonEmptyString(row, view.periodKeys);
+      const period = rawPeriod ? rawPeriod.slice(0, 32) : `Row #${index + 1}`;
       lines.push(
         `| ${period} | ${formatInt(input)} | ${formatInt(output)} | ${formatInt(cache)} | ${formatInt(total)} | ${formatCost(cost)} | ${modelCell} |`,
       );
@@ -495,9 +549,9 @@ function formatReportMarkdown(view, payload) {
     `**Totals**: ${formatInt(grandTotal)} tokens (in: ${formatInt(totalInput)}, out: ${formatInt(totalOutput)}, cache: ${formatInt(totalCache)}) · **Cost**: ${formatCost(grandCost)}`,
   );
 
-  if (rows.length > MAX_ROWS) {
+  if (orderedRows.length > rowLimit) {
     lines.push("");
-    lines.push(`_Showing ${MAX_ROWS} of ${rows.length} rows (output bounded)._`);
+    lines.push(`_Showing ${rowLimit} of ${orderedRows.length} rows (output bounded)._`);
   }
 
   return sanitizeText(lines.join("\n"));
@@ -582,7 +636,7 @@ async function loadHistory(sessionId) {
     );
   }
 
-  const args = [view.subcommand, "--last", String(view.last), "--json", "--offline"];
+  const args = buildCommandArgs(view);
   const res = await runCcusageCommand(bin, args, {
     sessionId: view.id,
     timeoutMs: HISTORY_TIMEOUT_MS,

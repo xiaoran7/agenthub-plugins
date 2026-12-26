@@ -420,7 +420,57 @@ if (mode === "empty") {
   }, 15000);
 } else {
   const sub = args[0];
-  if (sub === "daily") {
+  if (sub === "session" && args.includes("--last")) {
+    process.stderr.write("error: unknown option '--last' for command 'session'\\n");
+    process.exit(1);
+  }
+  if (mode === "v20_unified") {
+    if (sub === "daily") {
+      process.stdout.write(JSON.stringify({
+        data: [
+          { period: "2026-12-26", inputTokens: 1200, outputTokens: 300, cacheReadTokens: 100, cacheCreationTokens: 50, totalTokens: 1650, totalCost: 0.0425, modelsUsed: ["claude-sonnet-4"] },
+        ],
+        totals: { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 100, cacheCreationTokens: 50, totalTokens: 1650, totalCost: 0.0425 },
+      }));
+    } else if (sub === "weekly") {
+      process.stdout.write(JSON.stringify({
+        data: [
+          { period: "2026-W52", inputTokens: 5000, outputTokens: 1500, cacheReadTokens: 400, cacheCreationTokens: 100, totalTokens: 7000, totalCost: 0.185, modelsUsed: ["gpt-5"] },
+        ],
+        totals: { inputTokens: 5000, outputTokens: 1500, cacheReadTokens: 400, cacheCreationTokens: 100, totalTokens: 7000, totalCost: 0.185 },
+      }));
+    } else if (sub === "monthly") {
+      process.stdout.write(JSON.stringify({
+        data: [
+          { period: "2026-12", inputTokens: 20000, outputTokens: 8000, cacheReadTokens: 2000, cacheCreationTokens: 500, totalTokens: 30500, totalCost: 1.25, modelsUsed: ["gemini-2.5-pro"] },
+        ],
+        totals: { inputTokens: 20000, outputTokens: 8000, cacheReadTokens: 2000, cacheCreationTokens: 500, totalTokens: 30500, totalCost: 1.25 },
+      }));
+    } else if (sub === "session") {
+      // Returned in default cost-descending order; adapter must sort by metadata.lastActivity desc and cap at 10.
+      const rows = [
+        { period: "raw_secret_session_oldest_high_cost", metadata: { lastActivity: "2026-12-01T08:00:00Z", projectPath: "/Users/alice/secret-oldest" }, inputTokens: 9000, outputTokens: 3000, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 12000, totalCost: 9.99, modelsUsed: ["claude-opus-4"] },
+        { period: "raw_secret_session_second_oldest", metadata: { lastActivity: "2026-12-02T09:00:00Z", projectPath: "/Users/alice/secret-second-oldest" }, inputTokens: 8000, outputTokens: 2000, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 10000, totalCost: 8.5, modelsUsed: ["claude-opus-4"] },
+        { period: "raw_secret_session_mid_05", metadata: { lastActivity: "2026-12-15T10:00:00Z", projectPath: "/Users/alice/secret-p5" }, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 600, totalCost: 3.1, modelsUsed: ["claude-sonnet-4"] },
+        { period: "raw_secret_session_mid_06", metadata: { lastActivity: "2026-12-16T10:00:00Z", projectPath: "/Users/alice/secret-p6" }, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 600, totalCost: 2.9, modelsUsed: ["claude-sonnet-4"] },
+        { period: "raw_secret_session_mid_07", metadata: { lastActivity: "2026-12-17T10:00:00Z", projectPath: "/Users/alice/secret-p7" }, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 600, totalCost: 2.5, modelsUsed: ["claude-sonnet-4"] },
+        { period: "raw_secret_session_mid_08", metadata: { lastActivity: "2026-12-18T10:00:00Z", projectPath: "/Users/alice/secret-p8" }, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 600, totalCost: 2.2, modelsUsed: ["claude-sonnet-4"] },
+        { period: "raw_secret_session_mid_09", metadata: { lastActivity: "2026-12-19T10:00:00Z", projectPath: "/Users/alice/secret-p9" }, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 600, totalCost: 1.9, modelsUsed: ["claude-sonnet-4"] },
+        { period: "raw_secret_session_mid_10", metadata: { lastActivity: "2026-12-20T10:00:00Z", projectPath: "/Users/alice/secret-p10" }, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 600, totalCost: 1.6, modelsUsed: ["claude-sonnet-4"] },
+        { period: "raw_secret_session_mid_11", metadata: { lastActivity: "2026-12-21T10:00:00Z", projectPath: "/Users/alice/secret-p11" }, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 600, totalCost: 1.3, modelsUsed: ["claude-sonnet-4"] },
+        { period: "raw_secret_session_mid_12", metadata: { lastActivity: "2026-12-22T10:00:00Z", projectPath: "/Users/alice/secret-p12" }, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 600, totalCost: 1.0, modelsUsed: ["claude-sonnet-4"] },
+        { period: "raw_secret_session_second_newest", metadata: { lastActivity: "2026-12-25T12:00:00Z", projectPath: "/Users/alice/secret-second-newest" }, inputTokens: 700, outputTokens: 200, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 900, totalCost: 0.4, modelsUsed: ["claude-sonnet-4"] },
+        { period: "raw_secret_session_newest_low_cost", metadata: { lastActivity: "2026-12-26T15:30:00Z", projectPath: "/Users/alice/secret-project" }, inputTokens: 900, outputTokens: 200, cacheReadTokens: 50, cacheCreationTokens: 0, totalTokens: 1150, totalCost: 0.05, modelsUsed: ["claude-sonnet-4", "550e8400-e29b-41d4-a716-446655440000"] },
+      ];
+      process.stdout.write(JSON.stringify({
+        data: rows,
+        totals: { inputTokens: 22600, outputTokens: 6200, cacheReadTokens: 50, cacheCreationTokens: 0, totalTokens: 28850, totalCost: 35.44 },
+      }));
+    } else {
+      process.stderr.write("unknown subcommand " + process.env.HOME + "/secret\\n");
+      process.exit(1);
+    }
+  } else if (sub === "daily") {
     process.stdout.write(JSON.stringify({
       daily: [
         { date: "2026-12-26", inputTokens: 1200, outputTokens: 300, cacheReadTokens: 100, cacheCreationTokens: 50, totalTokens: 1650, totalCost: 0.0425, modelsUsed: ["claude-sonnet-4"] },
@@ -542,7 +592,42 @@ if (mode === "empty") {
   assert.deepEqual(invocations[1].args, ["daily", "--last", "7", "--json", "--offline"]);
   assert.deepEqual(invocations[2].args, ["weekly", "--last", "4", "--json", "--offline"]);
   assert.deepEqual(invocations[3].args, ["monthly", "--last", "3", "--json", "--offline"]);
-  assert.deepEqual(invocations[4].args, ["session", "--last", "10", "--json", "--offline"]);
+  assert.deepEqual(invocations[4].args, ["session", "--json", "--offline"]);
+
+  // 4b2. ccusage v20.1.4 unified JSON contract (period + metadata.lastActivity) & session recent-activity sort/cap
+  const [ccV20Daily, ccV20Weekly, ccV20Monthly, ccV20Sessions] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CCUSAGE_BINARY: ccFakeBin,
+      FAKE_CCUSAGE_MODE: "v20_unified",
+    },
+    [
+      ["agenthub/history", { sessionId: "ccusage_daily_7d" }],
+      ["agenthub/history", { sessionId: "ccusage_weekly_4w" }],
+      ["agenthub/history", { sessionId: "ccusage_monthly_3m" }],
+      ["agenthub/history", { sessionId: "ccusage_sessions_10" }],
+    ],
+  );
+  assert.match(ccV20Daily.items[0].text, /\| 2026-12-26 \|/);
+  assert.ok(!ccV20Daily.items[0].text.includes("Row #1"), "Unified daily row must display period, not Row #1");
+  assert.match(ccV20Weekly.items[0].text, /\| 2026-W52 \|/);
+  assert.ok(!ccV20Weekly.items[0].text.includes("Row #1"), "Unified weekly row must display period, not Row #1");
+  assert.match(ccV20Monthly.items[0].text, /\| 2026-12 \|/);
+  assert.ok(!ccV20Monthly.items[0].text.includes("Row #1"), "Unified monthly row must display period, not Row #1");
+
+  const v20SessText = ccV20Sessions.items[0].text;
+  assert.match(v20SessText, /\| Session #1 \| 2026-12-26T15:30:00Z \|/);
+  assert.match(v20SessText, /\| Session #2 \| 2026-12-25T12:00:00Z \|/);
+  assert.match(v20SessText, /\| Session #10 \| 2026-12-15T10:00:00Z \|/);
+  assert.ok(!v20SessText.includes("Session #11"), "Recent Sessions must be capped at 10 rows");
+  assert.ok(!v20SessText.includes("2026-12-01T08:00:00Z"), "Oldest high-cost session must be excluded after recent-activity sort/cap");
+  assert.ok(!v20SessText.includes("2026-12-02T09:00:00Z"), "Second-oldest session must be excluded after recent-activity sort/cap");
+  assert.match(v20SessText, /Showing 10 of 12 rows/);
+  assert.ok(!v20SessText.includes("raw_secret_session_"), "Session IDs must remain anonymous");
+  assert.ok(!v20SessText.includes("/Users/alice/secret"), "Session project paths must not leak");
+  assert.ok(!v20SessText.includes("550e8400-e29b-41d4-a716-446655440000"), "UUIDs must be redacted");
 
   // 4c. Empty data, large output truncation, malformed JSON, schema drift
   const [ccEmpty] = await callAdapter(
