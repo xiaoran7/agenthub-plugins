@@ -42,16 +42,16 @@ Optional environment defaults (applied only when not explicitly set in `_meta`):
 
 ## Offline Diagnostics & Disconnect Recovery
 
-- **Gateway offline at startup**: When `openclaw acp` exits with code 1 before `initialize`, the adapter captures up to 8 KiB of rolling stderr output and returns a clear JSON-RPC error containing the stderr diagnostic excerpt instead of hanging. `agenthub/discover` degrades gracefully to `{ sessions: [] }`.
+- **Gateway offline at startup**: When `openclaw acp` exits with code 1 before `initialize` (or fails to spawn), the adapter returns a sanitized JSON-RPC error with a fixed error category (`openclaw_acp_startup_failed` / `openclaw_acp_spawn_error`), exit/error code, and a local Gateway check hint — without leaking raw child stderr or local host paths. `agenthub/discover` degrades gracefully to `{ sessions: [] }`.
 - **Transient disconnects**: The adapter does not impose a premature RPC timeout, allowing upstream `openclaw acp` to buffer transient Gateway disconnects across its 5000 ms grace window (`ACP_GATEWAY_DISCONNECT_GRACE_MS`).
-- **Interruptions & respawn**: Upstream `[OpenClaw interruption]` updates and `Gateway disconnected:` errors are forwarded verbatim. If the `openclaw acp` child exits unexpectedly, the adapter clears child state and automatically respawns and re-initializes on the next request.
+- **Interruptions & respawn**: Upstream `[OpenClaw interruption]` updates and `Gateway disconnected:` errors are forwarded verbatim. If the `openclaw acp` child exits unexpectedly, the adapter returns a sanitized `openclaw_acp_exited` error (with exit code/signal and Gateway hint, without raw stderr), clears child state, and automatically respawns and re-initializes on the next request.
 
 ## Verification Scope
 
 - **Verified automatically**:
   - `node scripts/check-syntax.mjs` and `node scripts/check-hygiene.mjs` (UTF-8, LF).
   - `node scripts/build-registry.mjs` deterministic SHA-256 and byte-size generation.
-  - `node scripts/validate-plugins.mjs` isolated fake-CLI fixture tests covering missing CLI probe, gateway-offline startup diagnostics, graceful offline discovery, relative `cwd` normalization, forced `mcpServers: []`, online `agenthub/discover`, two-turn streaming, `session/cancel`, `session/request_permission` round-trip, Gateway disconnect and child respawn recovery, `_meta` and environment session routing, and Windows `.cmd` shim resolution.
+  - `node scripts/validate-plugins.mjs` isolated fake-CLI fixture tests covering missing CLI probe, sanitized gateway-offline startup / mid-run exit / spawn-error diagnostics (asserting no raw stderr or host path leakage), graceful offline discovery, relative `cwd` normalization, forced `mcpServers: []`, online `agenthub/discover`, two-turn streaming, `session/cancel`, `session/request_permission` round-trip, Gateway disconnect and child respawn recovery, `_meta` and environment session routing, and Windows `.cmd` shim resolution.
 - **Manual / not verified in CI**:
   - Live end-to-end execution against a real running local OpenClaw `v2026.12.21` Gateway daemon.
   - Native Windows runtime execution (Windows `.cmd` shim resolution is unit-tested via `resolveSpawnSpec(..., "win32")`).

@@ -8,7 +8,6 @@ import { pathToFileURL } from "node:url";
 const PLUGIN_NAME = "agenthub-openclaw-acp";
 const PLUGIN_VERSION = "1.0.0";
 const SESSION_PREFIX = "openclaw_";
-const STDERR_BUFFER_MAX_BYTES = 8192;
 
 function toPrefixedId(id) {
   if (!id) return "";
@@ -169,19 +168,25 @@ let childNextId = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
 
-function appendStderrRolling(currentBuf, chunk) {
-  const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-  const combined = currentBuf.length > 0 ? Buffer.concat([currentBuf, incoming]) : incoming;
-  if (combined.length <= STDERR_BUFFER_MAX_BYTES) {
-    return combined;
-  }
-  return combined.subarray(combined.length - STDERR_BUFFER_MAX_BYTES);
+function formatSpawnError(spawnErr) {
+  const errCode =
+    typeof spawnErr?.code === "string" && /^[A-Z0-9_]+$/.test(spawnErr.code)
+      ? ` (${spawnErr.code})`
+      : "";
+  return `openclaw_acp_spawn_error${errCode}: failed to launch openclaw acp (check that the openclaw CLI is executable and the local OpenClaw Gateway is running)`;
 }
 
-function formatChildFailure(prefix, stderrBuf) {
-  const stderrText = stderrBuf.toString("utf8").trim();
-  if (!stderrText) return prefix;
-  return `${prefix}: ${stderrText}`;
+function formatChildExitError(initialized, code, signal) {
+  const status =
+    code !== null
+      ? `exit code ${code}`
+      : signal
+        ? `signal ${signal}`
+        : "unknown status";
+  if (!initialized) {
+    return `openclaw_acp_startup_failed: openclaw acp exited with ${status} before initialize (check that the local OpenClaw Gateway is running)`;
+  }
+  return `openclaw_acp_exited: openclaw acp exited unexpectedly with ${status} (check that the local OpenClaw Gateway is running)`;
 }
 
 function resetChildState(proc, err) {
@@ -207,7 +212,7 @@ function ensureOpenClawChild() {
   }
   const spec = resolveSpawnSpec(bin, ["acp"]);
   const proc = spawn(spec.command, spec.args, {
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "ignore"],
     env: openClawEnv(),
     ...spec.options,
   });
@@ -215,17 +220,9 @@ function ensureOpenClawChild() {
   childInitialized = false;
   initPromise = null;
 
-  let stderrBuf = Buffer.alloc(0);
-
   if (proc.stdin) {
     proc.stdin.on("error", () => {
       // Ignore EPIPE when child exits before stdin write finishes; exit/error handlers reject pending RPCs.
-    });
-  }
-
-  if (proc.stderr) {
-    proc.stderr.on("data", (chunk) => {
-      stderrBuf = appendStderrRolling(stderrBuf, chunk);
     });
   }
 
@@ -272,22 +269,11 @@ function ensureOpenClawChild() {
   });
 
   proc.on("error", (spawnErr) => {
-    const msg = formatChildFailure(`openclaw acp process error (${spawnErr.message})`, stderrBuf);
-    resetChildState(proc, new Error(msg));
+    resetChildState(proc, new Error(formatSpawnError(spawnErr)));
   });
 
   proc.on("exit", (code, signal) => {
-    const reason =
-      code !== null
-        ? `code ${code}`
-        : signal
-          ? `signal ${signal}`
-          : "unknown status";
-    const prefix = !childInitialized
-      ? `openclaw acp exited with ${reason} before initialize (check that the local OpenClaw Gateway is running)`
-      : `openclaw acp exited unexpectedly with ${reason}`;
-    const msg = formatChildFailure(prefix, stderrBuf);
-    resetChildState(proc, new Error(msg));
+    resetChildState(proc, new Error(formatChildExitError(childInitialized, code, signal)));
   });
 
   return proc;
@@ -300,9 +286,13 @@ function childRequest(method, params) {
     childPending.set(String(id), { resolve, reject });
     try {
       proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    } catch (err) {
+    } catch {
       childPending.delete(String(id));
-      reject(err);
+      reject(
+        new Error(
+          "openclaw_acp_write_failed: failed to send request to openclaw acp (check that the local OpenClaw Gateway is running)",
+        ),
+      );
     }
   });
 }

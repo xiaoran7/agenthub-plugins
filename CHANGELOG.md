@@ -4,7 +4,7 @@
 
 ### Added
 
-- **`openclaw` (`plugins/openclaw`)**：新增零依赖本地 OpenClaw Gateway (`v2026.12.21`) ACP 桥接插件，支持 `agenthub/probe`、基于 `session/list` 的 `agenthub/discover`（离线/缺失优雅降级）、`cwd` 绝对路径归一化、强制空 `mcpServers: []`、8 KiB stderr 启动诊断、Gateway 断连透传与子进程自动重启恢复、`_meta` 与环境变量会话路由、双向 `session/request_permission` 审批转发及 Windows `.cmd` shim 解析，并在 `scripts/validate-plugins.mjs` 中补齐隔离 Fake-CLI 回归测试。
+- **`openclaw` (`plugins/openclaw`)**：新增零依赖本地 OpenClaw Gateway (`v2026.12.21`) ACP 桥接插件，支持 `agenthub/probe`、基于 `session/list` 的 `agenthub/discover`（离线/缺失优雅降级）、`cwd` 绝对路径归一化、强制空 `mcpServers: []`、脱敏子进程失败错误提示（固定错误类别、退出码与网关检查提示，不回传原始 stderr 或本机路径）、Gateway 断连透传与子进程自动重启恢复、`_meta` 与环境变量会话路由、双向 `session/request_permission` 审批转发及 Windows `.cmd` shim 解析，并在 `scripts/validate-plugins.mjs` 中补齐隔离 Fake-CLI 回归测试。
 
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 

@@ -445,11 +445,17 @@ if (countFile) {
 
 const mode = process.env.FAKE_OC_MODE || "online";
 if (mode === "offline") {
-  process.stderr.write("PREFIX_OVERFLOW_" + "x".repeat(9000) + "\\n");
-  process.stderr.write("Gateway offline: ECONNREFUSED 127.0.0.1:18789\\n");
-  process.exit(1);
-}
-
+  const rlOff = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rlOff.on("line", () => {
+    process.stderr.write("SYNTHETIC_PRE_INIT_STDERR_MARKER /home/fixture/sample.log\\n");
+    process.stderr.write("Gateway offline: ECONNREFUSED 127.0.0.1:18789\\n");
+    process.exit(1);
+  });
+  setTimeout(() => {
+    process.stderr.write("SYNTHETIC_PRE_INIT_STDERR_MARKER /home/fixture/sample.log\\n");
+    process.exit(1);
+  }, 1500);
+} else {
 const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
 let nextServerReqId = 100;
 const pendingPermissions = new Map();
@@ -601,6 +607,12 @@ rl.on("line", (line) => {
       return;
     }
 
+    if (text === "trigger-midrun-exit") {
+      process.stderr.write("SYNTHETIC_MIDRUN_STDERR_MARKER /home/fixture/runtime-secret.log\\n");
+      process.exit(1);
+      return;
+    }
+
     if (text === "trigger-disconnect") {
       write({
         jsonrpc: "2.0",
@@ -636,6 +648,7 @@ rl.on("line", (line) => {
 
   write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method: " + method } });
 });
+}
 `,
     "utf8",
   );
@@ -683,8 +696,8 @@ rl.on("line", (line) => {
   assert.ok(typeof ocMissingProbe.error === "string" && ocMissingProbe.error.length > 0);
   assert.deepEqual(ocMissingDisc.sessions, []);
 
-  // 5b. Gateway-offline startup stderr diagnostics & graceful offline discovery
-  const [ocOffProbe, ocOffDisc, ocOffNew] = await callAdapterRaw(
+  // 5b. Gateway-offline startup diagnostics (sanitized: no raw stderr or local paths) & graceful offline discovery
+  const [ocOffProbe, ocOffDisc, ocOffList, ocOffNew] = await callAdapterRaw(
     openclawDir,
     {
       HOME: tmpHome,
@@ -695,6 +708,7 @@ rl.on("line", (line) => {
     [
       ["agenthub/probe", {}],
       ["agenthub/discover", { cwd: "." }],
+      ["session/list", { cwd: "." }],
       ["session/new", { cwd: ".", mcpServers: [] }],
     ],
   );
@@ -702,13 +716,52 @@ rl.on("line", (line) => {
   assert.equal(ocOffProbe.result?.binary_path, fakeOcBin);
   assert.equal(ocOffProbe.result?.version, "openclaw 2026.12.21");
   assert.deepEqual(ocOffDisc.result?.sessions, []);
-  assert.ok(ocOffNew.error, "session/new should fail when Gateway is offline");
-  assert.match(ocOffNew.error.message, /exited with code 1 before initialize/i);
-  assert.match(ocOffNew.error.message, /Gateway offline: ECONNREFUSED 127\.0\.0\.1:18789/);
-  assert.ok(
-    !ocOffNew.error.message.includes("PREFIX_OVERFLOW_"),
-    "stderr buffer must stay bounded to 8 KiB rolling tail",
-  );
+  for (const [label, resp] of [
+    ["session/list", ocOffList],
+    ["session/new", ocOffNew],
+  ]) {
+    assert.ok(resp.error, `${label} should fail when Gateway is offline`);
+    assert.match(resp.error.message, /^openclaw_acp_startup_failed:/);
+    assert.match(resp.error.message, /exit code 1 before initialize/i);
+    assert.match(resp.error.message, /local OpenClaw Gateway is running/i);
+    const serialized = JSON.stringify(resp);
+    assert.ok(
+      !serialized.includes("SYNTHETIC_PRE_INIT_STDERR_MARKER"),
+      `${label} must not leak raw child stderr marker`,
+    );
+    assert.ok(
+      !serialized.includes("/home/fixture/sample.log"),
+      `${label} must not leak raw local path from child stderr`,
+    );
+    assert.ok(
+      !serialized.includes("ECONNREFUSED"),
+      `${label} must not leak raw stderr text`,
+    );
+  }
+
+  // 5b2. Spawn error sanitization (non-executable binary on POSIX must not leak local binary path)
+  if (process.platform !== "win32") {
+    const nonExecBin = path.join(tmpHome, "non-exec-openclaw-fixture");
+    fs.writeFileSync(nonExecBin, "#!/bin/sh\nexit 0\n", "utf8");
+    fs.chmodSync(nonExecBin, 0o644);
+    const [ocSpawnErrList] = await callAdapterRaw(
+      openclawDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        OPENCLAW_BINARY: nonExecBin,
+      },
+      [["session/list", { cwd: "." }]],
+    );
+    assert.ok(ocSpawnErrList.error, "non-executable binary should fail with spawn error");
+    assert.match(ocSpawnErrList.error.message, /^openclaw_acp_spawn_error \(EACCES\):/);
+    assert.match(ocSpawnErrList.error.message, /local OpenClaw Gateway is running/i);
+    const serializedSpawnErr = JSON.stringify(ocSpawnErrList);
+    assert.ok(
+      !serializedSpawnErr.includes(nonExecBin) && !serializedSpawnErr.includes("non-exec-openclaw-fixture"),
+      "spawn error response must not leak local binary path",
+    );
+  }
 
   // 5c. Interactive session: discovery, normalization, two-turn streaming, approval, cancel, disconnect & respawn
   async function withOpenClawSession(envOverrides, fn) {
@@ -905,6 +958,34 @@ rl.on("line", (line) => {
         Number(fs.readFileSync(fakeOcSpawnCountFile, "utf8").trim()),
         2,
         "adapter must respawn a fresh openclaw acp child after unexpected exit",
+      );
+
+      // Mid-run unexpected exit with synthetic stderr marker must not leak raw stderr or local paths
+      const midrunCrashResp = await rpcRaw("session/prompt", {
+        sessionId: recovered.sessionId,
+        prompt: [{ type: "text", text: "trigger-midrun-exit" }],
+      });
+      assert.ok(midrunCrashResp.error, "mid-run child exit should reject pending RPC");
+      assert.match(midrunCrashResp.error.message, /^openclaw_acp_exited:/);
+      assert.match(midrunCrashResp.error.message, /exited unexpectedly with exit code 1/i);
+      assert.match(midrunCrashResp.error.message, /local OpenClaw Gateway is running/i);
+      const serializedMidrun = JSON.stringify(midrunCrashResp);
+      assert.ok(
+        !serializedMidrun.includes("SYNTHETIC_MIDRUN_STDERR_MARKER"),
+        "mid-run exit error must not leak raw child stderr marker",
+      );
+      assert.ok(
+        !serializedMidrun.includes("/home/fixture/runtime-secret.log"),
+        "mid-run exit error must not leak raw local path from child stderr",
+      );
+
+      // Verify clean respawn after mid-run crash as well
+      const afterCrashNew = await rpc("session/new", { cwd: ".", mcpServers: [] });
+      assert.equal(afterCrashNew.sessionId, "openclaw_oc_sess_42");
+      assert.equal(
+        Number(fs.readFileSync(fakeOcSpawnCountFile, "utf8").trim()),
+        3,
+        "adapter must respawn cleanly after mid-run unexpected exit",
       );
     },
   );

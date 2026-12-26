@@ -155,8 +155,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/openclaw/adapter.mjs",
-          "sha256": "adf6fa459df68906f0b52513ff3051d1e12ec3db7d8ce46c437e2a2a2833d661",
-          "size": 16863
+          "sha256": "038b185fcc8b9a3539a56a5f1470341f1f01a14c339d77a8321a392d3312d8b7",
+          "size": 16667
         },
         {
           "path": "icon.svg",
