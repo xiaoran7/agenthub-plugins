@@ -340,6 +340,7 @@ let cachedConfigOptions = null;
 const childPending = new Map();
 const hostPermissions = new Map();
 const historyBuffers = new Map();
+const inFlightHistoryLoads = new Map();
 
 function resetChildState(errMessage) {
   for (const [, pending] of childPending.entries()) {
@@ -533,29 +534,45 @@ async function discoverSessions(params = {}) {
 async function loadHistory(sessionId, cwd) {
   const nativeId = toNativeId(String(sessionId || "").trim());
   if (!nativeId || !discoverOpencodeBinary()) return [];
+  const existing = inFlightHistoryLoads.get(nativeId);
+  if (existing) {
+    return existing;
+  }
+
   const deadline = Date.now() + getMetadataTimeoutMs();
   const updates = [];
   historyBuffers.set(nativeId, updates);
-  try {
-    const initBudget = Math.max(250, deadline - Date.now());
-    await ensureChildInit(initBudget);
-    const loadBudget = Math.max(250, deadline - Date.now());
-    const res = await childRequest(
-      "session/load",
-      {
-        sessionId: nativeId,
-        cwd: resolveAbsoluteCwd(cwd),
-        mcpServers: [],
-      },
-      loadBudget,
-    );
-    cacheConfigOptions(res);
-    return buildHistoryItemsFromUpdates(updates);
-  } catch {
-    return [];
-  } finally {
-    historyBuffers.delete(nativeId);
-  }
+
+  const loadPromise = (async () => {
+    try {
+      const initBudget = Math.max(250, deadline - Date.now());
+      await ensureChildInit(initBudget);
+      const loadBudget = Math.max(250, deadline - Date.now());
+      const res = await childRequest(
+        "session/load",
+        {
+          sessionId: nativeId,
+          cwd: resolveAbsoluteCwd(cwd),
+          mcpServers: [],
+        },
+        loadBudget,
+      );
+      cacheConfigOptions(res);
+      return buildHistoryItemsFromUpdates(updates);
+    } catch {
+      return [];
+    } finally {
+      if (historyBuffers.get(nativeId) === updates) {
+        historyBuffers.delete(nativeId);
+      }
+      if (inFlightHistoryLoads.get(nativeId) === loadPromise) {
+        inFlightHistoryLoads.delete(nativeId);
+      }
+    }
+  })();
+
+  inFlightHistoryLoads.set(nativeId, loadPromise);
+  return loadPromise;
 }
 
 async function listModels(params = {}) {

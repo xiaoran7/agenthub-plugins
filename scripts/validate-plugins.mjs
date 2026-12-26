@@ -494,47 +494,49 @@ rl.on("line", (line) => {
       return;
     }
     const sid = String(params.sessionId || "");
-    write({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "inspect opencode acp" } },
-      },
-    });
-    write({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "checking files" } },
-      },
-    });
-    write({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "tool_call", toolCallId: "tc_1", title: "git status", status: "running" },
-      },
-    });
-    write({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "tool_call_update", toolCallId: "tc_1", status: "completed", content: { type: "text", text: "clean" } },
-      },
-    });
-    write({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "All good." } },
-      },
-    });
-    write({ jsonrpc: "2.0", id, result: { sessionId: sid } });
+    setTimeout(() => {
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "inspect opencode acp" } },
+        },
+      });
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "checking files" } },
+        },
+      });
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call", toolCallId: "tc_1", title: "git status", status: "running" },
+        },
+      });
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call_update", toolCallId: "tc_1", status: "completed", content: { type: "text", text: "clean" } },
+        },
+      });
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "All good." } },
+        },
+      });
+      write({ jsonrpc: "2.0", id, result: { sessionId: sid } });
+    }, 15);
     return;
   }
 
@@ -766,6 +768,29 @@ rl.on("line", (line) => {
     assert.equal(ocHist.items[2].command, "git status");
     assert.equal(ocHist.items[2].output, "clean");
     assert.equal(ocHist.items[3].text, "All good.");
+
+    // Concurrent same-session history reads must share in-flight load, return identical items, and leak no live updates
+    const updatesBeforeConcurrentHist = ocUpdates.length;
+    const [ocHistA, ocHistB] = await Promise.all([
+      ocRpc("agenthub/history", { sessionId: "opencode_ses_existing_1" }),
+      ocRpc("agenthub/history", { sessionId: "opencode_ses_existing_1" }),
+    ]);
+    assert.deepEqual(ocHistA.items, ocHist.items);
+    assert.deepEqual(ocHistB.items, ocHist.items);
+    assert.equal(
+      ocUpdates.length,
+      updatesBeforeConcurrentHist,
+      "concurrent agenthub/history must not leak live session/update",
+    );
+
+    // Subsequent serial read after concurrent load completes must still work cleanly
+    const ocHistAfter = await ocRpc("agenthub/history", { sessionId: "opencode_ses_existing_1" });
+    assert.deepEqual(ocHistAfter.items, ocHist.items);
+    assert.equal(
+      ocUpdates.length,
+      updatesBeforeConcurrentHist,
+      "post-concurrent agenthub/history must not leak live session/update",
+    );
 
     const ocModels = await ocRpc("agenthub/models", {});
     assert.deepEqual(
