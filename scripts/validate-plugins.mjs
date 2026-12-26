@@ -361,7 +361,329 @@ try {
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
 
-  // 4. Version bump and Windows npm .cmd shim resolution checks
+  // 4. Repomix read-only tool plugin synthetic fixtures
+  const repomixEntry = registry.plugins.find((p) => p.id === "repomix");
+  assert.ok(repomixEntry, "registry.json must include repomix plugin");
+  assert.equal(repomixEntry.category, "tool");
+  assert.equal(repomixEntry.session_prefix, "repomix_");
+  assert.equal(repomixEntry.capabilities?.discover, true);
+  assert.equal(repomixEntry.capabilities?.history, true);
+  assert.equal(repomixEntry.capabilities?.launch, false);
+  assert.equal(repomixEntry.capabilities?.resume, false);
+  assert.equal(repomixEntry.capabilities?.models, false);
+  assert.equal(repomixEntry.capabilities?.approvals, false);
+  assert.equal(repomixEntry.runtime?.protocol, "acp");
+  assert.equal(repomixEntry.runtime?.command, "node");
+  assert.deepEqual(repomixEntry.runtime?.args, ["adapter.mjs"]);
+  assert.ok(repomixEntry.runtime?.binary_hints?.includes("repomix"));
+
+  const repomixPluginDir = path.join(rootDir, "plugins/repomix");
+  const repomixWorkspaceRoot = path.join(tmpHome, "repomix-workspaces");
+  const repoA = path.join(repomixWorkspaceRoot, "repo-alpha");
+  const repoB = path.join(repomixWorkspaceRoot, "repo-beta");
+  const outsideRepo = path.join(repomixWorkspaceRoot, "outside-secret-repo");
+  const oversizedRepo = path.join(repomixWorkspaceRoot, "repo-oversized");
+  fs.mkdirSync(path.join(repoA, "src"), { recursive: true });
+  fs.mkdirSync(path.join(repoB, "lib"), { recursive: true });
+  fs.mkdirSync(outsideRepo, { recursive: true });
+  fs.mkdirSync(oversizedRepo, { recursive: true });
+
+  fs.writeFileSync(path.join(repoA, "src", "index.js"), "export const hello = 'alpha';\n");
+  fs.writeFileSync(path.join(repoA, ".env"), "API_SECRET=SUPER_SECRET_ENV_VALUE\n");
+  fs.writeFileSync(path.join(repoA, "server.key"), "PRIVATE_KEY_CONTENT\n");
+  fs.writeFileSync(path.join(repoA, "id_rsa"), "SSH_KEY_CONTENT\n");
+  fs.writeFileSync(path.join(repoA, "cert.pem"), "CERT_PEM_CONTENT\n");
+  fs.writeFileSync(path.join(repoA, "notes.secret"), "CUSTOM_IGNORED_SECRET\n");
+  fs.writeFileSync(path.join(repoB, "lib", "util.js"), "export const beta = 42;\n");
+  fs.writeFileSync(path.join(outsideRepo, "leak.txt"), "OUTSIDE_CANARY\n");
+  fs.writeFileSync(path.join(oversizedRepo, "huge.txt"), "x".repeat(4096));
+
+  const symlinkOutside = path.join(repomixWorkspaceRoot, "symlink-escape");
+  let repomixSymlinkCreated = false;
+  try {
+    fs.symlinkSync(outsideRepo, symlinkOutside, "dir");
+    repomixSymlinkCreated = true;
+  } catch {
+    // Symlinks may require elevated privileges on Windows
+  }
+
+  const mockBinDir = path.join(tmpHome, "mock-repomix-bin");
+  fs.mkdirSync(mockBinDir, { recursive: true });
+  const mockRepomixJs = path.join(mockBinDir, "mock-repomix.cjs");
+  const mockRepomixLog = path.join(tmpHome, "mock-repomix-calls.jsonl");
+  fs.writeFileSync(
+    mockRepomixJs,
+    `const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("1.19.0\\n");
+  process.exit(0);
+}
+if (process.env.MOCK_REPOMIX_LOG) {
+  fs.appendFileSync(process.env.MOCK_REPOMIX_LOG, JSON.stringify({ cwd: process.cwd(), args }) + "\\n");
+}
+if (process.env.MOCK_REPOMIX_STDERR_SECRET) {
+  process.stderr.write("Secretlint error: token " + process.env.MOCK_REPOMIX_STDERR_SECRET + " AKIAIOSFODNN7EXAMPLE\\n");
+  process.exit(1);
+}
+const ignoreIdx = args.indexOf("--ignore");
+const ignoreArg = ignoreIdx >= 0 ? args[ignoreIdx + 1] || "" : "";
+const tokens = process.env.MOCK_REPOMIX_TOKENS || "1200";
+const dirName = path.basename(process.cwd());
+process.stdout.write([
+  "Repomix Token Count Tree (" + dirName + ")",
+  "Ignore: " + ignoreArg,
+  "├── src/index.js (42 tokens)",
+  "Total Tokens: " + tokens,
+].join("\\n") + "\\n");
+`,
+  );
+  let mockRepomixBin;
+  if (process.platform === "win32") {
+    mockRepomixBin = path.join(mockBinDir, "repomix.cmd");
+    fs.writeFileSync(mockRepomixBin, '@ECHO off\r\n"%_prog%" "%dp0%\\mock-repomix.cjs" %*\r\n');
+  } else {
+    mockRepomixBin = path.join(mockBinDir, "repomix");
+    fs.writeFileSync(
+      mockRepomixBin,
+      `#!${process.execPath}\nrequire(${JSON.stringify(mockRepomixJs)});\n`,
+    );
+    fs.chmodSync(mockRepomixBin, 0o755);
+  }
+
+  // 4a. Missing CLI handling & rejected agent session RPCs (-32601)
+  const [
+    rInit,
+    rMissingProbe,
+    rMissingHist,
+    rSessNew,
+    rSessLoad,
+    rSessPrompt,
+    rSessCancel,
+    rModels,
+  ] = await callAdapterRaw(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: path.join(tmpHome, "does-not-exist-repomix"),
+      REPOMIX_ALLOWED_DIRS: repoA,
+    },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+      ["agenthub/history", { cwd: repoA }],
+      ["session/new", { cwd: repoA }],
+      ["session/load", { sessionId: "repomix_abc" }],
+      ["session/prompt", { sessionId: "repomix_abc", prompt: [{ text: "hi" }] }],
+      ["session/cancel", { sessionId: "repomix_abc" }],
+      ["agenthub/models", {}],
+    ],
+  );
+  assert.equal(rInit.result?.protocolVersion, "1.0");
+  assert.equal(rInit.result?.capabilities?.launch, false);
+  assert.equal(rInit.result?.capabilities?.resume, false);
+  assert.equal(rInit.result?.capabilities?.discover, true);
+  assert.equal(rInit.result?.capabilities?.history, true);
+  assert.equal(rMissingProbe.result?.available, false);
+  assert.equal(rMissingProbe.result?.binary_path, null);
+  assert.equal(rMissingProbe.result?.version, null);
+  assert.ok(typeof rMissingProbe.result?.error === "string" && rMissingProbe.result.error.length > 0);
+  assert.equal(rMissingHist.error?.code, -32000);
+  assert.match(rMissingHist.error?.message || "", /repomix CLI not found/i);
+  assert.equal(rSessNew.error?.code, -32601);
+  assert.equal(rSessLoad.error?.code, -32601);
+  assert.equal(rSessPrompt.error?.code, -32601);
+  assert.equal(rSessCancel.error?.code, -32601);
+  assert.equal(rModels.error?.code, -32601);
+
+  // 4b. Empty allowlist, unselected path, traversal, symlink escape, and remote URL rejection
+  const [rEmptyDisc, rEmptyHist] = await callAdapterRaw(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: "",
+      MOCK_REPOMIX_LOG: mockRepomixLog,
+    },
+    [
+      ["agenthub/discover", {}],
+      ["agenthub/history", { cwd: repoA }],
+    ],
+  );
+  assert.deepEqual(rEmptyDisc.result?.sessions, []);
+  assert.equal(rEmptyHist.error?.code, -32602);
+
+  const repomixSecReqs = [
+    ["agenthub/history", { cwd: outsideRepo }],
+    ["agenthub/history", { cwd: path.join(repoA, "..", "outside-secret-repo") }],
+    ["agenthub/history", { sessionId: "repomix_../../../outside-secret-repo" }],
+    ["agenthub/history", { cwd: "https://github.com/yamadashy/repomix" }],
+    ["agenthub/history", { cwd: "git@github.com:yamadashy/repomix.git" }],
+    ["agenthub/history", { cwd: "--remote" }],
+    ["agenthub/history", { sessionId: "--remote", remote: "https://github.com/yamadashy/repomix" }],
+  ];
+  if (repomixSymlinkCreated) {
+    repomixSecReqs.push(["agenthub/history", { cwd: symlinkOutside }]);
+  }
+  const repomixSecResps = await callAdapterRaw(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: [repoA, "https://github.com/yamadashy/repomix", "--remote"].join(path.delimiter),
+      MOCK_REPOMIX_LOG: mockRepomixLog,
+    },
+    repomixSecReqs,
+  );
+  for (const resp of repomixSecResps) {
+    assert.equal(resp.error?.code, -32602, `Expected -32602 rejection, got ${JSON.stringify(resp)}`);
+  }
+  assert.equal(fs.existsSync(mockRepomixLog), false, "Mock CLI must not be spawned on rejected targets");
+
+  // 4c. Pre-flight size budget (REPOMIX_MAX_FILE_BYTES) and token budget (REPOMIX_TOKEN_BUDGET)
+  const [rOversized] = await callAdapterRaw(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: oversizedRepo,
+      REPOMIX_MAX_FILE_BYTES: "1024",
+      MOCK_REPOMIX_LOG: mockRepomixLog,
+    },
+    [["agenthub/history", { cwd: oversizedRepo }]],
+  );
+  assert.equal(rOversized.error?.code, -32000);
+  assert.match(rOversized.error?.message || "", /REPOMIX_MAX_FILE_BYTES/i);
+  assert.equal(fs.existsSync(mockRepomixLog), false, "Mock CLI must not be spawned when pre-flight size budget fails");
+
+  const [rTokenOver] = await callAdapterRaw(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: repoA,
+      REPOMIX_TOKEN_BUDGET: "500",
+      MOCK_REPOMIX_TOKENS: "950",
+    },
+    [["agenthub/history", { cwd: repoA }]],
+  );
+  assert.equal(rTokenOver.error?.code, -32000);
+  assert.match(rTokenOver.error?.message || "", /Token budget exceeded/i);
+
+  // 4d. Stderr secret redaction
+  const [rSecretErr] = await callAdapterRaw(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: repoA,
+      MOCK_REPOMIX_STDERR_SECRET: "sk-proj-1234567890abcdef1234567890",
+    },
+    [["agenthub/history", { cwd: repoA }]],
+  );
+  assert.equal(rSecretErr.error?.code, -32000);
+  assert.ok(!rSecretErr.error.message.includes("sk-proj-1234567890abcdef1234567890"));
+  assert.ok(!rSecretErr.error.message.includes("AKIAIOSFODNN7EXAMPLE"));
+  assert.match(rSecretErr.error.message, /\[REDACTED\]/);
+
+  // 4e. Two-round discover + history previews via allowlist file, ignore rules, and no eager discover spawn
+  const allowlistFile = path.join(tmpHome, ".agenthub", "repomix-dirs.json");
+  fs.mkdirSync(path.dirname(allowlistFile), { recursive: true });
+  fs.writeFileSync(
+    allowlistFile,
+    JSON.stringify({ allowed_dirs: [repoA, repoB] }),
+  );
+  const [rProbeOk, rDiscRound1] = await callAdapter(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWLIST_FILE: allowlistFile,
+      REPOMIX_EXTRA_IGNORE: "*.secret",
+      MOCK_REPOMIX_LOG: mockRepomixLog,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(rProbeOk.available, true);
+  assert.equal(rProbeOk.version, "1.19.0");
+  assert.equal(rDiscRound1.sessions.length, 2);
+  assert.ok(rDiscRound1.sessions.every((s) => s.id.startsWith("repomix_") && s.resumable === false));
+  assert.equal(fs.existsSync(mockRepomixLog), false, "agenthub/discover must not eagerly spawn repomix");
+
+  const [rHistRound1, rDiscRound2, rHistRound2] = await callAdapter(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWLIST_FILE: allowlistFile,
+      REPOMIX_EXTRA_IGNORE: "*.secret",
+      REPOMIX_TOKEN_BUDGET: "64000",
+      MOCK_REPOMIX_LOG: mockRepomixLog,
+    },
+    [
+      ["agenthub/history", { sessionId: rDiscRound1.sessions[0].id }],
+      ["agenthub/discover", {}],
+      ["agenthub/history", { sessionId: rDiscRound1.sessions[1].id }],
+    ],
+  );
+  assert.equal(rHistRound1.items.length, 2);
+  assert.match(rHistRound1.items[0].text, /Excluded Sensitive Files \(4\)/);
+  assert.match(rHistRound1.items[0].text, /\.env/);
+  assert.ok(!rHistRound1.items[0].text.includes("SUPER_SECRET_ENV_VALUE"));
+  assert.ok(!rHistRound1.items[1].text.includes("SUPER_SECRET_ENV_VALUE"));
+  assert.match(rHistRound1.items[1].text, /repo-alpha/);
+  assert.equal(rDiscRound2.sessions.length, 2);
+  assert.equal(rHistRound2.items.length, 2);
+  assert.match(rHistRound2.items[1].text, /repo-beta/);
+
+  const loggedCalls = fs
+    .readFileSync(mockRepomixLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(loggedCalls.length, 2);
+  const forbiddenFlags = [
+    "--no-gitignore",
+    "--no-dot-ignore",
+    "--no-default-patterns",
+    "--no-security-check",
+    "--remote",
+    "--copy",
+    "--watch",
+  ];
+  for (const call of loggedCalls) {
+    assert.ok(call.args.includes("--stdout"));
+    assert.ok(call.args.includes("--style"));
+    assert.ok(call.args.includes("plain"));
+    assert.ok(call.args.includes("--no-files"));
+    assert.ok(call.args.includes("--token-count-tree"));
+    assert.ok(call.args.includes("--top-files-len"));
+    assert.ok(call.args.includes("--token-budget"));
+    const ignoreIdx = call.args.indexOf("--ignore");
+    assert.ok(ignoreIdx >= 0);
+    const ignoreList = call.args[ignoreIdx + 1].split(",");
+    for (const pat of [".env*", "*.pem", "*.key", "*id_rsa*", "*.p12", "*.pfx", "*.secret"]) {
+      assert.ok(ignoreList.includes(pat), `Missing ignore pattern ${pat}`);
+    }
+    for (const forbidden of forbiddenFlags) {
+      assert.ok(!call.args.includes(forbidden), `Forbidden flag ${forbidden} must not be passed`);
+    }
+  }
+  console.log("PASS: repomix read-only tool plugin fixture tests");
+
+  // 5. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
   assert.equal(gemEntry?.version, "1.0.1");
@@ -377,13 +699,25 @@ try {
     cmdShim,
     '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@acme\\cli\\dist\\index.js" %*\r\n',
   );
+  const repomixBinDir = path.join(shimDir, "node_modules", "repomix", "bin");
+  fs.mkdirSync(repomixBinDir, { recursive: true });
+  const repomixCjsTarget = path.join(repomixBinDir, "repomix.cjs");
+  fs.writeFileSync(repomixCjsTarget, "console.log('1.19.0');\n");
+  const repomixCmdShim = path.join(shimDir, "repomix.cmd");
+  fs.writeFileSync(
+    repomixCmdShim,
+    '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\repomix\\bin\\repomix.cjs" %*\r\n',
+  );
   const { resolveSpawnSpec: resolveGemSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/gemini-cli/adapter.mjs")).href
   );
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+  const { resolveSpawnSpec: resolveRepomixSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/repomix/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveRepomixSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -396,6 +730,11 @@ try {
     assert.equal(fallback.options.windowsHide, true);
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
+  const resolvedRepomix = resolveRepomixSpawn(repomixCmdShim, ["--version"], "win32");
+  assert.equal(resolvedRepomix.command, process.execPath);
+  assert.deepEqual(resolvedRepomix.args, [repomixCjsTarget, "--version"]);
+  assert.equal(resolvedRepomix.options.shell, undefined);
+  assert.equal(resolvedRepomix.options.windowsHide, true);
   console.log("PASS: Windows .cmd npm shim resolver tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

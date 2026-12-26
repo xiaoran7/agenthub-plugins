@@ -117,6 +117,62 @@
       ]
     },
     {
+      "id": "repomix",
+      "name": "Repomix",
+      "display_name": "Repomix Context Preview",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only Repomix tool plugin for previewing explicitly allowlisted local directories with token budgets and sensitive-file exclusions",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/repomix",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "repomix_",
+      "icon": "icon.svg",
+      "aliases": [
+        "repomix-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "repomix"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/repomix/adapter.mjs",
+          "sha256": "34c2192d4d49728016c36d9bfc0978405e3550dc7525c812c605a654651b5451",
+          "size": 24676
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/repomix/icon.svg",
+          "sha256": "5d0163412f988b428b1f912f2f82ce29d1d64237d09e4892a501c33129bda48b",
+          "size": 554
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/repomix/plugin.json",
+          "sha256": "f13eaaeb7440fe6faae7e3c226c2cfaf6348cf63619e476ced9099bfc36b517d",
+          "size": 885
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",

@@ -8,11 +8,12 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 
 ## Included Plugins
 
-| Plugin ID | Name | Session Prefix | Capabilities |
-| --- | --- | --- | --- |
-| `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
-| `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
-| `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
+| Plugin ID | Name | Category | Session Prefix | Capabilities |
+| --- | --- | --- | --- | --- |
+| `zcode` | [ZCode](plugins/zcode) | `agent` | `zcode_` | discover, launch, resume, models, history, approvals |
+| `grok_build` | [xAI Grok Build](plugins/grok-build) | `agent` | `grok_` | discover, launch, resume, models, history |
+| `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `agent` | `gemini_` | discover, launch, resume, models, history, approvals |
+| `repomix` | [Repomix Context Preview](plugins/repomix) | `tool` | `repomix_` | discover, history (read-only local allowlist) |
 
 ## Plugin Manifest v1 (`plugin.json`)
 
