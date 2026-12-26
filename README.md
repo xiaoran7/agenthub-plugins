@@ -45,8 +45,23 @@ Every plugin adapter speaks line-delimited JSON-RPC 2.0 over stdin/stdout:
 For local validation, use Node.js 24 or newer (the ZCode adapter and validation fixtures use `node:sqlite`).
 
 ```bash
+node scripts/check-syntax.mjs
+node scripts/check-hygiene.mjs
+node scripts/test-adapter-contract.mjs --dir examples/minimal-acp
 node scripts/build-registry.mjs
 node scripts/validate-plugins.mjs
 ```
 
 `registry.json` lists each plugin's files with exact SHA-256 digests and byte lengths so `agenthub-runner` can download and verify every file atomically into `~/.agenthub/plugins/installed/<plugin_id>/`.
+
+## Building & Testing a New Plugin
+
+To build a third-party ACP adapter from scratch:
+
+1. Start from the runnable minimal starter in [`examples/minimal-acp/`](examples/minimal-acp) (kept outside `plugins/` so it does not enter `registry.json`).
+2. Follow [`CONTRIBUTING.md`](CONTRIBUTING.md) for the 3-step workflow, manifest v1 field reference, AgentHub Runner security/identifier rules, and capability-to-RPC compatibility matrix.
+3. Verify your adapter locally against all four contract scenarios (happy path, missing CLI, cancellation, and Windows `.cmd` shim safety) with:
+
+```bash
+node scripts/test-adapter-contract.mjs --dir examples/minimal-acp
+```

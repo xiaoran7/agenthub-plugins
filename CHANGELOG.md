@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Minimal ACP starter, reusable contract test harness, and authoring guide**:
+  - Added runnable zero-dependency starter under `examples/minimal-acp/` (`plugin.json`, `adapter.mjs`, `icon.svg`, `fixtures/fake-cli.mjs`) outside `plugins/` so `registry.json` stays unchanged.
+  - Added zero-dependency reusable contract test runner `scripts/test-adapter-contract.mjs --dir <path>` validating manifest v1 & AgentHub Runner security constraints plus four runtime scenarios (happy path, missing CLI, cancellation, Windows `.cmd` shim safety).
+  - Added `CONTRIBUTING.md` with manifest v1 field reference, Runner security/identifier rules, capability-to-RPC compatibility matrix, and a 3-step authoring workflow; updated `README.md`, `AGENTS.md`, and `.github/workflows/ci.yml`.
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
