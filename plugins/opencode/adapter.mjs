@@ -9,7 +9,41 @@ const PLUGIN_NAME = "agenthub-opencode-acp";
 const PLUGIN_VERSION = "1.0.0";
 const SESSION_PREFIX = "opencode_";
 const DEFAULT_METADATA_TIMEOUT_MS = 4500;
-const PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const STDERR_CAPTURE_LIMIT = 4096;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
 
 function getMetadataTimeoutMs() {
   const raw = Number(process.env.OPENCODE_METADATA_TIMEOUT_MS || DEFAULT_METADATA_TIMEOUT_MS);
@@ -87,10 +121,29 @@ function isRegularFile(filePath) {
   }
 }
 
-function discoverOpencodeBinary() {
+function inspectOpencodeBinary() {
   const override = (process.env.OPENCODE_BINARY || "").trim();
   if (override) {
-    return isRegularFile(override) ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `OPENCODE_BINARY points to a path that does not exist: ${override}. Update or unset OPENCODE_BINARY to use default OpenCode CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `OPENCODE_BINARY must point to a file, not a directory: ${override}. Update or unset OPENCODE_BINARY to use default OpenCode CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `OPENCODE_BINARY cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset OPENCODE_BINARY and try again.`,
+      };
+    }
   }
   const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
   const candidates = [
@@ -105,17 +158,167 @@ function discoverOpencodeBinary() {
     path.join(home, "AppData", "Roaming", "npm", "opencode.cmd"),
   ];
   for (const c of candidates) {
-    if (isRegularFile(c)) return c;
+    if (isRegularFile(c)) return { binary: c, error: null };
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `opencode${ext}`);
-      if (isRegularFile(full)) return full;
+      if (isRegularFile(full)) return { binary: full, error: null };
     }
   }
-  return null;
+  return {
+    binary: null,
+    error: "OpenCode CLI was not found in OPENCODE_BINARY, PATH, or standard installation directories. Install OpenCode or set OPENCODE_BINARY to its executable path.",
+  };
+}
+
+function discoverOpencodeBinary() {
+  return inspectOpencodeBinary().binary;
+}
+
+function formatOpencodeSpawnError(bin, err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES" || code === "EPERM") {
+    return new Error(
+      `Failed to launch OpenCode CLI (${bin}): permission denied (${code}). Ensure the binary is executable (for example, chmod +x) or update OPENCODE_BINARY.`,
+    );
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  return new Error(
+    `Failed to launch OpenCode CLI (${bin}): ${detail}. Verify that OpenCode CLI is installed and OPENCODE_BINARY points to a valid executable.`,
+  );
+}
+
+function classifyOpencodeExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'opencode' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run 'opencode' in a terminal to sign in or refresh your credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'opencode' in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that OpenCode CLI is installed properly or update OPENCODE_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'opencode' in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'opencode' in a terminal to inspect local diagnostics and check your installation or authentication.",
+  };
+}
+
+function formatOpencodeExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyOpencodeExitDiagnostics(code, signal, stderrText);
+  return new Error(`OpenCode CLI ACP process ${status} (${category}). ${hint}`);
+}
+
+function classifyOpencodeProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `OpenCode CLI version probe timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'opencode --version' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `OpenCode CLI version probe failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update OPENCODE_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "OpenCode CLI version probe failed (missing binary or dependency: ENOENT). Verify that OpenCode CLI is installed properly or update OPENCODE_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "OpenCode CLI version probe failed (invalid executable: ENOEXEC). Verify that OPENCODE_BINARY points to a runnable executable.";
+  }
+  return `OpenCode CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that OpenCode CLI is installed and OPENCODE_BINARY points to a valid executable.`;
+}
+
+function probeOpencodeBinary(bin) {
+  const probeTimeoutMs = resolveTimeoutMs("OPENCODE_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+  let probeSpec;
+  try {
+    probeSpec = resolveSpawnSpec(bin, ["--version"]);
+  } catch {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: "OpenCode CLI version probe failed (invalid executable specification). Verify OPENCODE_BINARY points to a valid executable.",
+    };
+  }
+  const out = spawnSync(probeSpec.command, probeSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    maxBuffer: 1024 * 1024,
+    ...probeSpec.options,
+  });
+  if (out.error) {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: classifyOpencodeProbeSpawnError(out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyOpencodeExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `OpenCode CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyOpencodeExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `OpenCode CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  const firstLine = (out.stdout || "").trim().split(/\r?\n/)[0] || "";
+  return {
+    available: true,
+    binary_path: bin,
+    version: firstLine.slice(0, 80) || null,
+    error: null,
+  };
 }
 
 function resolveAbsoluteCwd(cwd) {
@@ -375,38 +578,52 @@ function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {})
   const pending = new Map();
 
   function isAlive() {
-    return Boolean(proc && !proc.killed && proc.exitCode === null);
+    return Boolean(proc && !proc.killed && proc.exitCode === null && proc.signalCode === null);
   }
 
-  function reset(errMessage) {
-    for (const [, p] of pending.entries()) {
+  function failPendingForChild(targetProc, err) {
+    const error = err instanceof Error ? err : new Error(String(err));
+    for (const [reqId, p] of pending.entries()) {
+      if (p.proc !== targetProc) continue;
+      pending.delete(reqId);
       if (p.timer) clearTimeout(p.timer);
-      p.reject(new Error(errMessage));
+      p.reject(error);
     }
-    pending.clear();
-    if (onReset) onReset();
-    proc = null;
-    initialized = false;
-    initPromise = null;
+    if (proc === targetProc) {
+      if (onReset) onReset();
+      proc = null;
+      initialized = false;
+      initPromise = null;
+    }
   }
 
   function ensureProcess() {
     if (isAlive()) {
       return proc;
     }
-    const bin = discoverOpencodeBinary();
+    const { binary: bin, error } = inspectOpencodeBinary();
     if (!bin) {
-      throw new Error("opencode CLI 未在 OPENCODE_BINARY、PATH 或常见安装目录中找到");
+      throw new Error(error);
     }
     const spec = resolveSpawnSpec(bin, ["acp"]);
     proc = spawn(spec.command, spec.args, {
-      stdio: ["pipe", "pipe", "ignore"],
+      stdio: ["pipe", "pipe", "pipe"],
       ...spec.options,
     });
     initialized = false;
     initPromise = null;
 
     const currentProc = proc;
+    const stderrCollector = createStderrCollector();
+    if (currentProc.stderr) {
+      currentProc.stderr.on("data", (chunk) => stderrCollector.append(chunk));
+    }
+    if (currentProc.stdin) {
+      currentProc.stdin.on("error", () => {
+        // Handled by process error/close listeners
+      });
+    }
+
     const rl = readline.createInterface({ input: currentProc.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
       const trimmed = line.trim();
@@ -424,7 +641,10 @@ function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {})
           pending.delete(String(msg.id));
           if (p.timer) clearTimeout(p.timer);
           if (msg.error) {
-            const err = new Error(msg.error.message || "opencode_acp_error");
+            const err = new Error(
+              msg.error.message ||
+                "OpenCode CLI ACP returned an unspecified error. Check your OpenCode CLI configuration and try again.",
+            );
             err.code = msg.error.code;
             p.reject(err);
           } else {
@@ -454,16 +674,17 @@ function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {})
       }
     });
 
+    let closed = false;
     currentProc.on("error", (err) => {
-      if (proc === currentProc) {
-        reset(err instanceof Error ? err.message : "opencode_acp_spawn_error");
-      }
+      if (closed) return;
+      closed = true;
+      failPendingForChild(currentProc, formatOpencodeSpawnError(bin, err));
     });
 
-    currentProc.on("exit", () => {
-      if (proc === currentProc) {
-        reset("opencode_acp_exited");
-      }
+    currentProc.on("close", (code, signal) => {
+      if (closed) return;
+      closed = true;
+      failPendingForChild(currentProc, formatOpencodeExitError(code, signal, stderrCollector.getText()));
     });
 
     return proc;
@@ -472,23 +693,52 @@ function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {})
   function request(method, params, timeoutMs = 0) {
     const p = ensureProcess();
     const id = nextId++;
+    const effectiveTimeoutMs =
+      timeoutMs > 0
+        ? timeoutMs
+        : method === "session/prompt"
+          ? resolveTimeoutMs("OPENCODE_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS)
+          : resolveTimeoutMs("OPENCODE_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
     return new Promise((resolve, reject) => {
-      let timer = null;
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (pending.delete(String(id))) {
-            reject(new Error(`opencode ACP request timed out (${method})`));
+      const timer = setTimeout(() => {
+        if (!pending.delete(String(id))) return;
+        if (method === "session/prompt" && params?.sessionId && !p.killed) {
+          try {
+            p.stdin.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/cancel",
+                params: { sessionId: params.sessionId },
+              }) + "\n",
+            );
+          } catch {
+            // ignore
           }
-        }, timeoutMs);
-        if (typeof timer.unref === "function") timer.unref();
-      }
-      pending.set(String(id), { resolve, reject, timer });
+        } else if (!initialized && proc === p && !p.killed) {
+          try {
+            p.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+        }
+        reject(
+          new Error(
+            `OpenCode CLI request '${method}' timed out after ${formatDuration(effectiveTimeoutMs)}. Run 'opencode' in a terminal to verify your installation or authentication.`,
+          ),
+        );
+      }, effectiveTimeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+      pending.set(String(id), { resolve, reject, timer, proc: p });
       try {
         p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
       } catch (err) {
-        if (timer) clearTimeout(timer);
+        clearTimeout(timer);
         pending.delete(String(id));
-        reject(err instanceof Error ? err : new Error(String(err)));
+        reject(
+          new Error(
+            `Failed to send '${method}' request to OpenCode CLI: ${err instanceof Error ? err.message : String(err)}. Retry or restart the session.`,
+          ),
+        );
       }
     });
   }
@@ -743,26 +993,17 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const bin = discoverOpencodeBinary();
-        let version = null;
-        if (bin) {
-          const probeSpec = resolveSpawnSpec(bin, ["--version"]);
-          const out = spawnSync(probeSpec.command, probeSpec.args, {
-            encoding: "utf8",
-            timeout: PROBE_TIMEOUT_MS,
-            ...probeSpec.options,
+        const { binary: bin, error } = inspectOpencodeBinary();
+        if (!bin) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error,
           });
-          if (out.status === 0) {
-            const firstLine = (out.stdout || "").trim().split(/\r?\n/)[0] || "";
-            version = firstLine.slice(0, 80) || null;
-          }
+          break;
         }
-        sendResult(id, {
-          available: Boolean(bin),
-          binary_path: bin,
-          version,
-          error: bin ? null : "opencode CLI 未在 OPENCODE_BINARY、PATH 或常见安装目录中找到",
-        });
+        sendResult(id, probeOpencodeBinary(bin));
         break;
       }
       case "agenthub/discover": {

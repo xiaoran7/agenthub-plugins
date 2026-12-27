@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
-export default async function validate({ rootDir, registry, tmpHome, callAdapter }) {
+export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 3b. OpenCode native ACP fake-CLI fixture tests
   {
   const ocEntry = registry.plugins.find((p) => p.id === "opencode");
@@ -21,6 +21,49 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   });
   const ocIconSvg = fs.readFileSync(path.join(rootDir, "plugins/opencode/icon.svg"), "utf8");
   assert.doesNotMatch(ocIconSvg, /<script|javascript:|xlink:href|href\s*=\s*["']https?:|on\w+\s*=/i);
+
+  // 4-axis opencode vs zcode non-conflict assertions
+  const zcodeEntry = registry.plugins.find((p) => p.id === "zcode");
+  assert.ok(zcodeEntry, "zcode plugin must be present in registry.json");
+  const ocManifestObj = JSON.parse(fs.readFileSync(path.join(rootDir, "plugins/opencode/plugin.json"), "utf8"));
+  const zcodeManifestObj = JSON.parse(fs.readFileSync(path.join(rootDir, "plugins/zcode/plugin.json"), "utf8"));
+
+  // Axis 1: id & aliases disjoint
+  const ocNames = new Set([ocManifestObj.id, ...(ocManifestObj.aliases || [])].map((v) => v.toLowerCase()));
+  const zcodeNames = new Set([zcodeManifestObj.id, ...(zcodeManifestObj.aliases || [])].map((v) => v.toLowerCase()));
+  for (const name of ocNames) {
+    assert.ok(!zcodeNames.has(name), `opencode and zcode must not share id/alias '${name}'`);
+  }
+  assert.ok(!zcodeNames.has("opencode"), "zcode must not alias 'opencode'");
+
+  // Axis 2: session_prefix / session_prefixes disjoint and neither claims raw 'ses_'
+  const ocPrefixes = new Set(
+    [ocManifestObj.session_prefix, ...(ocManifestObj.session_prefixes || [])].filter(Boolean),
+  );
+  const zcodePrefixes = new Set(
+    [zcodeManifestObj.session_prefix, ...(zcodeManifestObj.session_prefixes || [])].filter(Boolean),
+  );
+  for (const prefix of ocPrefixes) {
+    assert.ok(!zcodePrefixes.has(prefix), `opencode and zcode must not share session prefix '${prefix}'`);
+    assert.notEqual(prefix, "ses_", "opencode must not claim raw 'ses_' prefix");
+  }
+  for (const prefix of zcodePrefixes) {
+    assert.notEqual(prefix, "ses_", "zcode must not claim raw 'ses_' prefix");
+  }
+
+  // Axis 3: binary_hints disjoint
+  const ocHints = new Set((ocManifestObj.runtime?.binary_hints || []).map((v) => v.toLowerCase()));
+  const zcodeHints = new Set((zcodeManifestObj.runtime?.binary_hints || []).map((v) => v.toLowerCase()));
+  assert.ok(ocHints.size > 0 && zcodeHints.size > 0);
+  for (const hint of ocHints) {
+    assert.ok(!zcodeHints.has(hint), `opencode and zcode must not share binary_hint '${hint}'`);
+  }
+
+  // Axis 4: discovery paths disjoint
+  const ocAdapterSrc = fs.readFileSync(path.join(rootDir, "plugins/opencode/adapter.mjs"), "utf8");
+  const zcodeAdapterSrc = fs.readFileSync(path.join(rootDir, "plugins/zcode/adapter.mjs"), "utf8");
+  assert.doesNotMatch(ocAdapterSrc, /\.zcode|ZCODE_|zcode\.cjs/i, "opencode adapter must not probe zcode paths");
+  assert.doesNotMatch(zcodeAdapterSrc, /\.opencode|OPENCODE_/i, "zcode adapter must not probe opencode paths");
 
   const fakeOcDir = path.join(tmpHome, "fake-opencode");
   fs.mkdirSync(fakeOcDir, { recursive: true });
@@ -241,6 +284,22 @@ rl.on("line", (line) => {
       });
       return;
     }
+    if (text === "hang") {
+      return;
+    }
+    if (text.startsWith("echo:")) {
+      const payload = text.slice("echo:".length);
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: payload } },
+        },
+      });
+      write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
     if (text.startsWith("delayed:")) {
       const payload = text.slice("delayed:".length);
       setTimeout(() => {
@@ -393,6 +452,28 @@ rl.on("line", (line) => {
         (u) => u.sessionId === "opencode_ses_new_1" && u.update?.content?.text === "hello from opencode",
       ),
       "expected prefixed streaming session/update",
+    );
+
+    // Explicit two-turn session/prompt on the same session
+    const updatesBeforeTwoTurn = ocUpdates.length;
+    const ocTurn1 = await ocRpc("session/prompt", {
+      sessionId: "opencode_ses_new_1",
+      prompt: [{ type: "text", text: "echo:turn-1-reply" }],
+    });
+    assert.equal(ocTurn1.stopReason, "end_turn");
+    const ocTurn2 = await ocRpc("session/prompt", {
+      sessionId: "opencode_ses_new_1",
+      prompt: [{ type: "text", text: "echo:turn-2-reply" }],
+    });
+    assert.equal(ocTurn2.stopReason, "end_turn");
+    const twoTurnTexts = ocUpdates
+      .slice(updatesBeforeTwoTurn)
+      .filter((u) => u.sessionId === "opencode_ses_new_1")
+      .map((u) => u.update?.content?.text);
+    assert.deepEqual(
+      twoTurnTexts,
+      ["turn-1-reply", "turn-2-reply"],
+      "explicit two-turn session/prompt on same session must stream both turns in order",
     );
 
     // Bidirectional permission round-trip for once, always, reject
@@ -693,6 +774,214 @@ rl.on("line", (line) => {
     [["agenthub/models", {}]],
   );
   assert.deepEqual(ocEmptyModels.models, []);
+
+  // 3b-v. Hardened binary inspection, probe diagnostics, sanitized child exits, and bounded timeouts
+  const ocDiagDir = path.join(tmpHome, "opencode-diag-fixtures");
+  fs.mkdirSync(ocDiagDir, { recursive: true });
+  const ocPluginDir = path.join(rootDir, "plugins/opencode");
+
+  const makeRunnableFixture = (name, jsBody) => {
+    const scriptPath = path.join(ocDiagDir, `${name}.mjs`);
+    fs.writeFileSync(scriptPath, jsBody);
+    if (process.platform === "win32") {
+      const cmdPath = path.join(ocDiagDir, `${name}.cmd`);
+      fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "%dp0%\\${name}.mjs" %*\r\n`);
+      return cmdPath;
+    }
+    const binPath = path.join(ocDiagDir, name);
+    fs.writeFileSync(binPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+    fs.chmodSync(binPath, 0o755);
+    return binPath;
+  };
+
+  // Invalid OPENCODE_BINARY overrides: missing path and directory path
+  const missingOcPath = path.join(ocDiagDir, "missing-opencode-bin");
+  const [ocProbeMissing] = await callAdapter(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: missingOcPath },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocProbeMissing.available, false);
+  assert.equal(ocProbeMissing.binary_path, null);
+  assert.equal(ocProbeMissing.version, null);
+  assert.ok(ocProbeMissing.error.includes("OPENCODE_BINARY"));
+  assert.ok(ocProbeMissing.error.includes(missingOcPath));
+
+  const [ocProbeDir] = await callAdapter(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: ocDiagDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocProbeDir.available, false);
+  assert.equal(ocProbeDir.binary_path, null);
+  assert.equal(ocProbeDir.version, null);
+  assert.ok(ocProbeDir.error.includes("OPENCODE_BINARY"));
+  assert.ok(ocProbeDir.error.includes(ocDiagDir));
+
+  // Synthetic stderr canary markers that must never leak into probe or JSON-RPC errors
+  const syntheticEmailMarker = "synthetic.opencode+diag@example.invalid";
+  const syntheticPrivateNoteMarker = "OPENCODE_PRIVATE_CANARY_4b2c1a";
+
+  const authFailBin = makeRunnableFixture(
+    "fail-auth",
+    `process.stderr.write("Authentication required: please login\\nAccount: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
+  );
+  const genericFailBin = makeRunnableFixture(
+    "fail-generic",
+    `process.stderr.write("Unexpected internal failure\\nAccount: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n");\nprocess.exit(2);\n`,
+  );
+  const hangBin = makeRunnableFixture("hang", `setInterval(() => {}, 60_000);\n`);
+
+  // Probe exit-2 without stderr canary leaks
+  const [ocProbeExit2] = await callAdapter(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: genericFailBin },
+    [["agenthub/probe", {}]],
+  );
+  const exit2Serialized = JSON.stringify(ocProbeExit2);
+  assert.equal(ocProbeExit2.available, false, "opencode exit-2 probe must be unavailable");
+  assert.equal(ocProbeExit2.binary_path, genericFailBin);
+  assert.equal(ocProbeExit2.version, null);
+  assert.ok((ocProbeExit2.error || "").includes("code 2"));
+  assert.ok((ocProbeExit2.error || "").includes("process exit error"));
+  assert.ok(!exit2Serialized.includes(syntheticEmailMarker));
+  assert.ok(!exit2Serialized.includes(syntheticPrivateNoteMarker));
+
+  // Probe timeout via OPENCODE_PROBE_TIMEOUT_MS
+  const [ocProbeTimeout] = await callAdapter(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: hangBin, OPENCODE_PROBE_TIMEOUT_MS: "150" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocProbeTimeout.available, false, "opencode timeout probe must be unavailable");
+  assert.equal(ocProbeTimeout.binary_path, hangBin);
+  assert.equal(ocProbeTimeout.version, null);
+  assert.match(ocProbeTimeout.error || "", /probe timeout|timed out/i);
+
+  // POSIX-only probe and spawn fixtures: 0644 (EACCES) and SIGTERM
+  if (process.platform !== "win32") {
+    const nonExecOcFile = path.join(ocDiagDir, "non-exec-opencode");
+    fs.writeFileSync(nonExecOcFile, "#!/bin/sh\necho opencode 2.6.7\n");
+    fs.chmodSync(nonExecOcFile, 0o644);
+
+    const [ocProbeEacces] = await callAdapter(
+      ocPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: nonExecOcFile },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ocProbeEacces.available, false, "opencode 0644 probe must be unavailable");
+    assert.equal(ocProbeEacces.binary_path, nonExecOcFile);
+    assert.equal(ocProbeEacces.version, null);
+    assert.match(ocProbeEacces.error || "", /permission error.*EACCES/i);
+
+    // Spawn EACCES handling (adapter must stay responsive for subsequent requests)
+    const [ocEacces, ocAlive] = await callAdapterRaw(
+      ocPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: nonExecOcFile },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.equal(ocEacces.error?.code, -32000);
+    assert.match(ocEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(ocEacces.error?.message?.includes(nonExecOcFile));
+    assert.equal(ocAlive.result?.protocolVersion, "1.0");
+
+    // SIGTERM probe without stderr canary leaks
+    const sigtermBin = path.join(ocDiagDir, "probe-sigterm.mjs");
+    fs.writeFileSync(
+      sigtermBin,
+      `#!${process.execPath}\nprocess.stderr.write("Account: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n");\nprocess.kill(process.pid, "SIGTERM");\n`,
+    );
+    fs.chmodSync(sigtermBin, 0o755);
+
+    const [ocProbeSignal] = await callAdapter(
+      ocPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: sigtermBin },
+      [["agenthub/probe", {}]],
+    );
+    const signalSerialized = JSON.stringify(ocProbeSignal);
+    assert.equal(ocProbeSignal.available, false, "opencode SIGTERM probe must be unavailable");
+    assert.equal(ocProbeSignal.binary_path, sigtermBin);
+    assert.equal(ocProbeSignal.version, null);
+    assert.ok((ocProbeSignal.error || "").includes("SIGTERM"));
+    assert.ok((ocProbeSignal.error || "").includes("signal termination"));
+    assert.ok(!signalSerialized.includes(syntheticEmailMarker));
+    assert.ok(!signalSerialized.includes(syntheticPrivateNoteMarker));
+  }
+
+  // Sanitized child exit diagnostics: auth exit-1 vs generic exit-2
+  const assertSanitizedOcExit = (resp, expectedCodeText, expectedCategory) => {
+    assert.equal(resp.error?.code, -32000);
+    const msg = resp.error?.message || "";
+    const serialized = JSON.stringify(resp);
+    assert.ok(msg.includes(expectedCodeText), `Expected '${expectedCodeText}' in: ${msg}`);
+    assert.ok(msg.includes(expectedCategory), `Expected '${expectedCategory}' in: ${msg}`);
+    assert.ok(!serialized.includes(syntheticEmailMarker), `Synthetic email marker leaked: ${serialized}`);
+    assert.ok(!serialized.includes(syntheticPrivateNoteMarker), `Synthetic note marker leaked: ${serialized}`);
+    assert.ok(!msg.includes("opencode_acp_exited"), `Raw legacy code present in: ${msg}`);
+  };
+
+  const [ocAuthExitErr] = await callAdapterRaw(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: authFailBin },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assertSanitizedOcExit(ocAuthExitErr, "code 1", "authentication error");
+
+  const [ocGenericExitErr] = await callAdapterRaw(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: genericFailBin },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assertSanitizedOcExit(ocGenericExitErr, "code 2", "process exit error");
+  assert.notEqual(ocAuthExitErr.error?.message, ocGenericExitErr.error?.message);
+
+  // Bounded OPENCODE_REQUEST_TIMEOUT_MS on hanging handshake / session/new
+  const [ocReqTimeoutErr, ocAfterReqTimeout] = await callAdapterRaw(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: hangBin, OPENCODE_REQUEST_TIMEOUT_MS: "150" },
+    [
+      ["session/new", { cwd: tmpHome }],
+      ["initialize", { protocolVersion: "1.0" }],
+    ],
+  );
+  assert.equal(ocReqTimeoutErr.error?.code, -32000);
+  assert.match(ocReqTimeoutErr.error?.message || "", /timed out/i);
+  assert.match(ocReqTimeoutErr.error?.message || "", /opencode/i);
+  assert.equal(ocAfterReqTimeout.result?.protocolVersion, "1.0");
+
+  // Bounded OPENCODE_PROMPT_TIMEOUT_MS on hanging session/prompt + session/cancel notification to child
+  const promptTimeoutCancelLog = path.join(ocDiagDir, "prompt-timeout-cancel.log");
+  const [ocPtInit, ocPtNew, ocPtTimeoutErr, ocPtFollowup] = await callAdapterRaw(
+    ocPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCODE_BINARY: fakeOcBin,
+      OPENCODE_PROMPT_TIMEOUT_MS: "150",
+      FAKE_OPENCODE_CANCEL_LOG: promptTimeoutCancelLog,
+    },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["session/new", { cwd: tmpHome }],
+      ["session/prompt", { sessionId: "opencode_ses_new_1", prompt: [{ type: "text", text: "hang" }] }],
+      ["session/resume", { sessionId: "opencode_ses_new_1", cwd: tmpHome }],
+    ],
+  );
+  assert.equal(ocPtInit.result?.protocolVersion, "1.0");
+  assert.equal(ocPtNew.result?.sessionId, "opencode_ses_new_1");
+  assert.equal(ocPtTimeoutErr.error?.code, -32000);
+  assert.match(ocPtTimeoutErr.error?.message || "", /timed out/i);
+  assert.match(ocPtTimeoutErr.error?.message || "", /session\/prompt/i);
+  assert.equal(ocPtFollowup.result?.sessionId, "opencode_ses_new_1");
+  assert.ok(
+    fs.existsSync(promptTimeoutCancelLog) &&
+      fs.readFileSync(promptTimeoutCancelLog, "utf8").trim().split(/\r?\n/).includes("ses_new_1"),
+    "session/prompt timeout must send session/cancel with native sessionId to child",
+  );
+
   console.log("PASS: opencode ACP plugin fake-CLI fixture test");
   }
 }

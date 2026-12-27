@@ -825,7 +825,7 @@ try {
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
 
-  await (await import("./validate-opencode.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-opencode.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-ccusage.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-pi-coding-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-kimi-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
