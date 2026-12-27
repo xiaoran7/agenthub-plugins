@@ -757,6 +757,101 @@ try {
     assert.equal(insecureProbe.available, false);
     assert.equal(insecureProbe.code, "insecure_url");
 
+    // 5i. MAGPIE_CREDENTIAL_ORIGIN scoping: unset vs valid different origin vs invalid non-empty
+    const { loadMagpieConfig, createReadOnlyHttpClient } = await import(
+      pathToFileURL(path.join(magpieDir, "adapter.mjs")).href
+    );
+    const synthKey = "magpie-synthetic-credential-key";
+
+    // Group 1: MAGPIE_CREDENTIAL_ORIGIN omitted -> inherits base origin and sends credentials
+    const unsetCredCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: primaryServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.equal(unsetCredCfg.configError, null);
+    assert.equal(unsetCredCfg.credentialOrigin, primaryServer.origin);
+    primaryAuthHeaders.length = 0;
+    const unsetCredRes = await createReadOnlyHttpClient(unsetCredCfg).getJson(
+      unsetCredCfg.healthUrl,
+    );
+    assert.equal(unsetCredRes.ok, true);
+    assert.equal(unsetCredRes.credentialsStripped, false);
+    assert.equal(primaryAuthHeaders.length, 1);
+    assert.equal(primaryAuthHeaders[0].authorization, `Bearer ${synthKey}`);
+    assert.equal(primaryAuthHeaders[0].apiKey, synthKey);
+
+    // Group 2: Explicit valid different origin -> strips Authorization and x-api-key
+    const otherOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: primaryServer.origin,
+      MAGPIE_CREDENTIAL_ORIGIN: crossOriginServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.equal(otherOriginCfg.configError, null);
+    assert.equal(otherOriginCfg.credentialOrigin, crossOriginServer.origin);
+    primaryAuthHeaders.length = 0;
+    const otherOriginRes = await createReadOnlyHttpClient(otherOriginCfg).getJson(
+      otherOriginCfg.healthUrl,
+    );
+    assert.equal(otherOriginRes.ok, true);
+    assert.equal(otherOriginRes.credentialsStripped, true);
+    assert.equal(primaryAuthHeaders.length, 1);
+    assert.equal(primaryAuthHeaders[0].authorization, undefined);
+    assert.equal(primaryAuthHeaders[0].apiKey, undefined);
+
+    // Group 3: Explicit non-empty invalid origin -> never falls back to base origin, strips credentials, and RPCs fail closed with invalid_config
+    const badOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: primaryServer.origin,
+      MAGPIE_CREDENTIAL_ORIGIN: "bad-origin",
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.ok(
+      badOriginCfg.configError,
+      "Invalid MAGPIE_CREDENTIAL_ORIGIN must report configError",
+    );
+    assert.equal(
+      badOriginCfg.credentialOrigin,
+      "",
+      "Invalid MAGPIE_CREDENTIAL_ORIGIN must never fall back to base origin",
+    );
+    primaryAuthHeaders.length = 0;
+    const badOriginRes = await createReadOnlyHttpClient(badOriginCfg).getJson(
+      badOriginCfg.healthUrl,
+    );
+    assert.equal(badOriginRes.ok, true);
+    assert.equal(badOriginRes.credentialsStripped, true);
+    assert.equal(primaryAuthHeaders.length, 1);
+    assert.equal(primaryAuthHeaders[0].authorization, undefined);
+    assert.equal(primaryAuthHeaders[0].apiKey, undefined);
+
+    const hitsBeforeBadOriginRpc = primaryHits;
+    const [badOriginProbe, badOriginModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_CREDENTIAL_ORIGIN: "bad-origin",
+        MAGPIE_API_KEY: synthKey,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(badOriginProbe.available, false);
+    assert.equal(badOriginProbe.code, "invalid_config");
+    assert.ok(badOriginProbe.error);
+    assert.deepEqual(badOriginModels.models, []);
+    assert.equal(badOriginModels.code, "invalid_config");
+    assert.ok(badOriginModels.error);
+    assert.equal(
+      primaryHits,
+      hitsBeforeBadOriginRpc,
+      "Invalid MAGPIE_CREDENTIAL_ORIGIN RPCs must issue zero outbound HTTP requests",
+    );
+
     console.log("PASS: magpie gateway plugin & local HTTP security harness tests");
   } finally {
     await primaryServer.close();

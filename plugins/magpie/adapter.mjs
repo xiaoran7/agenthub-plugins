@@ -93,12 +93,19 @@ export function loadMagpieConfig(env = process.env) {
   const modelsUrl = rawModelsUrl || (baseUrl ? joinEndpointPath(baseUrl, "/v1/models") : "");
 
   const rawCredentialOrigin = String(env.MAGPIE_CREDENTIAL_ORIGIN || "").trim();
-  const parsedCredOrigin = parseHttpUrl(rawCredentialOrigin);
-  const credentialOrigin = parsedCredOrigin
-    ? parsedCredOrigin.origin
+  const hasCredentialOrigin = rawCredentialOrigin.length > 0;
+  const parsedCredOrigin = hasCredentialOrigin ? parseHttpUrl(rawCredentialOrigin) : null;
+  const credentialOriginInvalid = hasCredentialOrigin && !parsedCredOrigin;
+  const credentialOrigin = hasCredentialOrigin
+    ? parsedCredOrigin
+      ? parsedCredOrigin.origin
+      : ""
     : parsedBase
       ? parsedBase.origin
       : "";
+  const configError = credentialOriginInvalid
+    ? "Invalid MAGPIE_CREDENTIAL_ORIGIN: must be a valid http:// or https:// origin"
+    : null;
 
   const authToken = String(env.MAGPIE_API_KEY || env.MAGPIE_AUTH_TOKEN || "").trim();
   const timeoutMs = parseClampedInteger(
@@ -119,6 +126,7 @@ export function loadMagpieConfig(env = process.env) {
   return {
     enabled,
     configured: Boolean(baseUrl || rawHealthUrl || rawModelsUrl),
+    configError,
     baseUrl,
     baseOrigin: parsedBase ? parsedBase.origin : null,
     healthUrl,
@@ -373,6 +381,16 @@ export function createRpcHandlers(config, client) {
         route,
       };
     }
+    if (config.configError) {
+      return {
+        available: false,
+        binary_path: null,
+        version: PLUGIN_VERSION,
+        error: config.configError,
+        code: "invalid_config",
+        route,
+      };
+    }
     if (!config.configured || !config.healthUrl) {
       return {
         available: false,
@@ -418,6 +436,14 @@ export function createRpcHandlers(config, client) {
         models: [],
         error: "Magpie gateway plugin is disabled",
         code: "disabled",
+        route,
+      };
+    }
+    if (config.configError) {
+      return {
+        models: [],
+        error: config.configError,
+        code: "invalid_config",
         route,
       };
     }
