@@ -155,10 +155,37 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-function discoverQwenBinary() {
+function isRegularFile(filePath) {
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function inspectQwenBinary() {
   const override = (process.env.QWEN_BINARY || "").trim();
   if (override) {
-    return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `QWEN_BINARY points to a path that does not exist: ${override}. Update or unset QWEN_BINARY to use default Qwen Code CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `QWEN_BINARY must point to a file, not a directory: ${override}. Update or unset QWEN_BINARY to use default Qwen Code CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `QWEN_BINARY cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset QWEN_BINARY and try again.`,
+      };
+    }
   }
   const home = homeDir();
   const candidates = [
@@ -168,17 +195,24 @@ function discoverQwenBinary() {
     path.join(home, "AppData", "Roaming", "npm", "qwen.cmd"),
   ];
   for (const c of candidates) {
-    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    if (isRegularFile(c)) return { binary: c, error: null };
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `qwen${ext}`);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      if (isRegularFile(full)) return { binary: full, error: null };
     }
   }
-  return null;
+  return {
+    binary: null,
+    error: "Qwen Code CLI was not found in PATH or ~/.local/bin. Install @qwen-code/qwen-code or set QWEN_BINARY to its executable path.",
+  };
+}
+
+function discoverQwenBinary() {
+  return inspectQwenBinary().binary;
 }
 
 function readJsonSafe(filePath) {
@@ -637,4 +671,4 @@ function requireValidNativeId(rawSessionId) {
   return nativeId;
 }
 
-export { toPrefixedId, toNativeId, discoverQwenBinary, discoverSessions, loadHistory, listModels, activePrompts, registerPromptTurn, unregisterPromptTurn, requireValidNativeId };
+export { toPrefixedId, toNativeId, inspectQwenBinary, discoverQwenBinary, discoverSessions, loadHistory, listModels, activePrompts, registerPromptTurn, unregisterPromptTurn, requireValidNativeId };

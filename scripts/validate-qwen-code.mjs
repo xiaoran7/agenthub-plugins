@@ -121,8 +121,17 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.equal(qMissingProbe.result?.available, false);
   assert.equal(qMissingProbe.result?.binary_path, null);
   assert.ok(typeof qMissingProbe.result?.error === "string" && qMissingProbe.result.error.length > 0);
+  assert.ok(qMissingProbe.result.error.includes("QWEN_BINARY"), "Expected missing probe error to name QWEN_BINARY");
+  assert.ok(
+    qMissingProbe.result.error.includes(qwenMissingEnv.QWEN_BINARY),
+    "Expected missing probe error to include invalid path",
+  );
   assert.equal(qMissingNew.error?.code, -32000);
   assert.equal(qMissingNew.error?.data?.code, "QWEN_CLI_NOT_FOUND");
+  assert.ok(
+    String(qMissingNew.error?.message || "").includes("QWEN_BINARY"),
+    "Expected missing session/new error to name QWEN_BINARY",
+  );
 
   // Isolation: ~/.gemini session (gem_abc) must NEVER appear in qwen_code discover or history
   assert.equal(qDisc.result?.sessions?.length, 1);
@@ -920,6 +929,368 @@ process.stdin.on("data", (chunk) => {
     assert.equal(nextTurnRes.result?.text, "turn_after_cancel");
   } finally {
     prepChild.kill();
+  }
+
+  // 4e. Hardened probe validation, sanitized stderr exit categories, and configurable RPC timeouts
+  // Directory QWEN_BINARY override
+  const dirOverridePath = path.join(tmpHome, "qwen-dir-override");
+  fs.mkdirSync(dirOverridePath, { recursive: true });
+  const [dirProbeResp, dirNewResp] = await callAdapterRaw(
+    qwenPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, QWEN_BINARY: dirOverridePath, PATH: "" },
+    [
+      ["agenthub/probe", {}],
+      ["session/new", { cwd: "/tmp/qwenproj", mcpServers: [] }],
+    ],
+  );
+  assert.equal(dirProbeResp.result?.available, false);
+  assert.equal(dirProbeResp.result?.binary_path, null);
+  assert.ok(dirProbeResp.result?.error?.includes("QWEN_BINARY"));
+  assert.ok(dirProbeResp.result?.error?.includes(dirOverridePath));
+  assert.ok(/directory/i.test(dirProbeResp.result?.error || ""));
+  assert.equal(dirNewResp.error?.code, -32000);
+  assert.equal(dirNewResp.error?.data?.code, "QWEN_CLI_NOT_FOUND");
+  assert.ok(String(dirNewResp.error?.message || "").includes("QWEN_BINARY"));
+  assert.ok(String(dirNewResp.error?.message || "").includes(dirOverridePath));
+
+  // Non-executable 0644 QWEN_BINARY (POSIX non-root)
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    const nonExecBin = path.join(tmpHome, "qwen-nonexec");
+    fs.writeFileSync(nonExecBin, "#!/bin/sh\necho 0.32.0\n", { mode: 0o644 });
+    const [nonExecProbeResp, nonExecNewResp] = await callAdapterRaw(
+      qwenPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, QWEN_BINARY: nonExecBin, PATH: "" },
+      [
+        ["agenthub/probe", {}],
+        ["session/new", { cwd: "/tmp/qwenproj", mcpServers: [] }],
+      ],
+    );
+    assert.equal(nonExecProbeResp.result?.available, false);
+    assert.equal(nonExecProbeResp.result?.binary_path, nonExecBin);
+    assert.equal(nonExecProbeResp.result?.version, null);
+    assert.ok(/permission error/i.test(nonExecProbeResp.result?.error || ""));
+    assert.ok((nonExecProbeResp.result?.error || "").includes("EACCES"));
+    assert.ok(/permission denied/i.test(nonExecNewResp.error?.message || ""));
+    assert.ok((nonExecNewResp.error?.message || "").includes("QWEN_BINARY"));
+  }
+
+  // Non-zero exit during qwen --version (must not report available: true or leak raw stderr)
+  const failingProbeBin = path.join(tmpHome, "qwen-probe-fail.mjs");
+  fs.writeFileSync(
+    failingProbeBin,
+    `#!${process.execPath}
+process.stderr.write("401 Unauthorized token=SECRET_PROBE_LEAK_CANARY\\n");
+process.exit(2);
+`,
+    { mode: 0o755 },
+  );
+  const [failProbeResp] = await callAdapterRaw(
+    qwenPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, QWEN_BINARY: failingProbeBin, PATH: "" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(failProbeResp.result?.available, false);
+  assert.equal(failProbeResp.result?.binary_path, failingProbeBin);
+  assert.equal(failProbeResp.result?.version, null);
+  assert.ok((failProbeResp.result?.error || "").includes("exited with code 2"));
+  assert.ok((failProbeResp.result?.error || "").includes("authentication error"));
+  assert.ok(!(failProbeResp.result?.error || "").includes("SECRET_PROBE_LEAK_CANARY"));
+
+  // Timed-out qwen --version honoring QWEN_PROBE_TIMEOUT_MS
+  const slowProbeBin = path.join(tmpHome, "qwen-probe-timeout.mjs");
+  fs.writeFileSync(
+    slowProbeBin,
+    `#!${process.execPath}
+setTimeout(() => {
+  process.stdout.write("0.32.0\\n");
+  process.exit(0);
+}, 2000);
+`,
+    { mode: 0o755 },
+  );
+  const [timeoutProbeResp] = await callAdapterRaw(
+    qwenPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      QWEN_BINARY: slowProbeBin,
+      QWEN_PROBE_TIMEOUT_MS: "120",
+      PATH: "",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(timeoutProbeResp.result?.available, false);
+  assert.equal(timeoutProbeResp.result?.binary_path, slowProbeBin);
+  assert.equal(timeoutProbeResp.result?.version, null);
+  assert.ok(/timed out/i.test(timeoutProbeResp.result?.error || ""));
+  assert.ok((timeoutProbeResp.result?.error || "").includes("probe timeout"));
+
+  // Invalid timeout env vars (zero, negative, non-numeric) fall back to defaults cleanly
+  const [invalidTimeoutProbeResp] = await callAdapterRaw(
+    qwenPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      QWEN_BINARY: fakeQwenPath,
+      QWEN_PROBE_TIMEOUT_MS: "0",
+      QWEN_ACP_REQUEST_TIMEOUT_MS: "-10",
+      QWEN_ACP_PROMPT_TIMEOUT_MS: "not-a-number",
+      PATH: "",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(invalidTimeoutProbeResp.result?.available, true);
+  assert.equal(invalidTimeoutProbeResp.result?.version, "0.32.0");
+
+  // Sanitized stderr exit categories (verify fixed categories and zero secret leaks)
+  const crashBin = path.join(tmpHome, "qwen-crash-categories.mjs");
+  fs.writeFileSync(
+    crashBin,
+    `#!${process.execPath}
+const exitCode = Number(process.env.FAKE_QWEN_EXIT_CODE || "1");
+const stderrMsg = process.env.FAKE_QWEN_STDERR || "";
+if (stderrMsg) process.stderr.write(stderrMsg + "\\n");
+process.exit(exitCode);
+`,
+    { mode: 0o755 },
+  );
+  const exitCategoryCases = [
+    {
+      exitCode: "1",
+      stderr: "401 Unauthorized api_key=SECRET_AUTH_CANARY_111",
+      expectedCategory: "authentication error",
+      canary: "SECRET_AUTH_CANARY_111",
+    },
+    {
+      exitCode: "1",
+      stderr: "EACCES permission denied path=/secret/SECRET_PERM_CANARY_222",
+      expectedCategory: "permission error",
+      canary: "SECRET_PERM_CANARY_222",
+    },
+    {
+      exitCode: "127",
+      stderr: "Cannot find module SECRET_DEP_CANARY_333",
+      expectedCategory: "missing binary or dependency",
+      canary: "SECRET_DEP_CANARY_333",
+    },
+    {
+      exitCode: "1",
+      stderr: "429 Too Many Requests token=SECRET_NET_CANARY_444",
+      expectedCategory: "network or rate-limit error",
+      canary: "SECRET_NET_CANARY_444",
+    },
+    {
+      exitCode: "2",
+      stderr: "unexpected fatal crash detail=SECRET_RAW_CANARY_555",
+      expectedCategory: "process exit error",
+      canary: "SECRET_RAW_CANARY_555",
+    },
+  ];
+  for (const tc of exitCategoryCases) {
+    const [crashRes] = await callAdapterRaw(
+      qwenPluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        QWEN_BINARY: crashBin,
+        FAKE_QWEN_EXIT_CODE: tc.exitCode,
+        FAKE_QWEN_STDERR: tc.stderr,
+        PATH: "",
+      },
+      [["session/new", { cwd: "/tmp/qwenproj", mcpServers: [] }]],
+    );
+    const errMsg = String(crashRes.error?.message || "");
+    assert.ok(
+      errMsg.includes(tc.expectedCategory),
+      `Expected '${tc.expectedCategory}' in exit error, got: ${errMsg}`,
+    );
+    assert.ok(
+      errMsg.includes(`exited with code ${tc.exitCode}`),
+      `Expected exit code ${tc.exitCode} in exit error, got: ${errMsg}`,
+    );
+    assert.ok(!errMsg.includes(tc.canary), `Secret canary leaked into JSON-RPC error: ${errMsg}`);
+    assert.ok(!errMsg.includes("qwen_acp_exited"), `Bare qwen_acp_exited should not appear: ${errMsg}`);
+  }
+
+  // Uninitialized handshake timeout: kills hung child with SIGTERM, clears childInitPromises, and recovers
+  const initHangStatePath = path.join(tmpHome, "qwen-init-hang-state.txt");
+  const initHangBin = path.join(tmpHome, "qwen-init-hang.mjs");
+  fs.writeFileSync(
+    initHangBin,
+    `#!${process.execPath}
+import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+
+const statePath = ${JSON.stringify(initHangStatePath)};
+const prev = fs.existsSync(statePath) ? Number(fs.readFileSync(statePath, "utf8").trim() || "0") : 0;
+const attempt = prev + 1;
+fs.writeFileSync(statePath, String(attempt), "utf8");
+
+if (attempt === 1) {
+  process.on("SIGTERM", () => process.exit(0));
+  setInterval(() => {}, 1000);
+} else {
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+  const decoder = new StringDecoder("utf8");
+  let buf = "";
+  process.stdin.on("data", (chunk) => {
+    buf += decoder.write(chunk);
+    let idx = buf.indexOf("\\n");
+    while (idx !== -1) {
+      let line = buf.slice(0, idx);
+      if (line.endsWith("\\r")) line = line.slice(0, -1);
+      buf = buf.slice(idx + 1);
+      const t = line.trim();
+      if (t.startsWith("{")) {
+        const msg = JSON.parse(t);
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0", agentInfo: { name: "fake-qwen-recover", version: "0.32.0" } } });
+        } else if (msg.method === "session/new") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "recovered_1" } });
+        }
+      }
+      idx = buf.indexOf("\\n");
+    }
+  });
+}
+`,
+    { mode: 0o755 },
+  );
+  const spawnQwenAdapterWithEnv = (binaryPath, extraEnv = {}) => {
+    const child = spawn(process.execPath, qwenManifest.runtime.args, {
+      cwd: qwenPluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        QWEN_BINARY: binaryPath,
+        ...extraEnv,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const pending = new Map();
+    let nextId = 1;
+    const dec = new StringDecoder("utf8");
+    let outBuf = "";
+    child.stdout.on("data", (chunk) => {
+      outBuf += dec.write(chunk);
+      let nl = outBuf.indexOf("\n");
+      while (nl !== -1) {
+        let line = outBuf.slice(0, nl);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        outBuf = outBuf.slice(nl + 1);
+        const t = line.trim();
+        if (t.startsWith("{")) {
+          const msg = JSON.parse(t);
+          if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+            const p = pending.get(msg.id);
+            pending.delete(msg.id);
+            p.resolve(msg);
+          }
+        }
+        nl = outBuf.indexOf("\n");
+      }
+    });
+    const rpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+    return { child, rpc };
+  };
+
+  const initHangHarness = spawnQwenAdapterWithEnv(initHangBin, {
+    QWEN_ACP_REQUEST_TIMEOUT_MS: "150",
+  });
+  try {
+    const timedOutInitRes = await initHangHarness.rpc("session/new", { cwd: "/tmp/qwen-hang", mcpServers: [] });
+    assert.ok(timedOutInitRes.error, "Expected hung initialize to time out");
+    assert.ok(/timed out/i.test(timedOutInitRes.error.message));
+    assert.ok(timedOutInitRes.error.message.includes("initialize"));
+
+    const recoveredNewRes = await initHangHarness.rpc("session/new", { cwd: "/tmp/qwen-hang", mcpServers: [] });
+    assert.equal(recoveredNewRes.error, undefined, `Expected clean respawn recovery: ${JSON.stringify(recoveredNewRes.error)}`);
+    assert.equal(recoveredNewRes.result?.sessionId, "qwen_recovered_1");
+    assert.equal(fs.readFileSync(initHangStatePath, "utf8").trim(), "2");
+  } finally {
+    initHangHarness.child.kill();
+  }
+
+  // session/prompt timeout sends session/cancel notification for params.sessionId
+  const promptTimeoutCancelLog = path.join(tmpHome, "qwen-prompt-timeout-cancel.log");
+  const promptTimeoutBin = path.join(tmpHome, "qwen-prompt-timeout.mjs");
+  fs.writeFileSync(
+    promptTimeoutBin,
+    `#!${process.execPath}
+import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+
+const cancelLog = ${JSON.stringify(promptTimeoutCancelLog)};
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const decoder = new StringDecoder("utf8");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += decoder.write(chunk);
+  let idx = buf.indexOf("\\n");
+  while (idx !== -1) {
+    let line = buf.slice(0, idx);
+    if (line.endsWith("\\r")) line = line.slice(0, -1);
+    buf = buf.slice(idx + 1);
+    const t = line.trim();
+    if (t.startsWith("{")) {
+      const msg = JSON.parse(t);
+      if (msg.method === "initialize") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0", agentInfo: { name: "fake-qwen-timeout", version: "0.32.0" } } });
+      } else if (msg.method === "session/new") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "timeout_sess_1" } });
+      } else if (msg.method === "session/cancel") {
+        fs.appendFileSync(cancelLog, JSON.stringify(msg) + "\\n", "utf8");
+      } else if (msg.method === "session/prompt") {
+        // Intentionally hang to trigger QWEN_ACP_PROMPT_TIMEOUT_MS
+      }
+    }
+    idx = buf.indexOf("\\n");
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  const promptTimeoutHarness = spawnQwenAdapterWithEnv(promptTimeoutBin, {
+    QWEN_ACP_PROMPT_TIMEOUT_MS: "150",
+  });
+  try {
+    const ptNewRes = await promptTimeoutHarness.rpc("session/new", { cwd: "/tmp/qwen-pt", mcpServers: [] });
+    assert.equal(ptNewRes.result?.sessionId, "qwen_timeout_sess_1");
+
+    const ptPromptRes = await promptTimeoutHarness.rpc("session/prompt", {
+      sessionId: "qwen_timeout_sess_1",
+      prompt: [{ type: "text", text: "hang_forever" }],
+    });
+    assert.ok(ptPromptRes.error, "Expected hung session/prompt to time out");
+    assert.ok(/timed out/i.test(ptPromptRes.error.message));
+    assert.ok(ptPromptRes.error.message.includes("session/prompt"));
+
+    // Wait briefly for child process to flush cancel log
+    let cancelRecorded = false;
+    for (let i = 0; i < 40; i += 1) {
+      if (fs.existsSync(promptTimeoutCancelLog)) {
+        const entries = fs
+          .readFileSync(promptTimeoutCancelLog, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l));
+        if (entries.some((e) => e.method === "session/cancel" && e.params?.sessionId === "timeout_sess_1")) {
+          cancelRecorded = true;
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(cancelRecorded, "Expected session/cancel notification to be sent on session/prompt timeout");
+  } finally {
+    promptTimeoutHarness.child.kill();
   }
   console.log("PASS: qwen_code ACP plugin fixture & fake-CLI tests");
 }

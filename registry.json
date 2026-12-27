@@ -1497,8 +1497,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/qwen-code/adapter.mjs",
-          "sha256": "4569f0b5ae05cf532c8090ff2e22755d1a43d82e6b13b5f303cc7c1f22af4985",
-          "size": 13437
+          "sha256": "7112cdcf5f8acfb7d7a43c1d9cf50d629afb40ed5ac6e093fb4a3c6a6b16617c",
+          "size": 22265
         },
         {
           "path": "icon.svg",
@@ -1515,8 +1515,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/qwen-code/support.mjs",
-          "sha256": "a0bdb3c70ceab84db2c056413054a6dbb634dd70baf3d6ad2b6e95a941cfc54a",
-          "size": 21576
+          "sha256": "5c2274cc25b8cad443fbf2c9ddb61501f035b7d5633201aa876fb1edcb5ec24f",
+          "size": 22675
         }
       ]
     },

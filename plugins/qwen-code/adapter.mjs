@@ -7,7 +7,7 @@ import {
   isValidNativeSessionId,
   attachUtf8LineReader,
   resolveSpawnSpec,
-  discoverQwenBinary,
+  inspectQwenBinary,
   discoverSessions,
   loadHistory,
   listModels,
@@ -21,6 +21,42 @@ export { isValidNativeSessionId, attachUtf8LineReader, resolveSpawnSpec } from "
 
 const PLUGIN_NAME = "agenthub-qwen-code-acp";
 const PLUGIN_VERSION = "1.0.0";
+const STDERR_CAPTURE_LIMIT = 4096;
+const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  const floored = Math.floor(parsed);
+  return Number.isFinite(parsed) && floored > 0 ? floored : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
 
 function writeOut(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
@@ -41,6 +77,7 @@ let childNextId = 1;
 let permSeq = 0;
 const childPending = new Map();
 const childInitPromises = new WeakMap();
+const initializedProcs = new WeakSet();
 const hostPermissions = new Map();
 const sessionModels = new Map();
 
@@ -51,38 +88,214 @@ function cancelSession(nativeId, params = {}) {
       turn.cancelled = true;
     }
   }
-  if (childProc && !childProc.killed) {
-    childProc.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { ...params, sessionId: nativeId },
-      }) + "\n",
-    );
+  if (childProc && !childProc.killed && childProc.exitCode === null && childProc.signalCode === null) {
+    try {
+      childProc.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { ...params, sessionId: nativeId },
+        }) + "\n",
+      );
+    } catch {
+      // ignore write errors if child pipe closed concurrently
+    }
   }
 }
 
-function createMissingCliError() {
-  const err = new Error("qwen CLI not found in PATH or ~/.local/bin (install @qwen-code/qwen-code)");
+function createMissingCliError(message) {
+  const err = new Error(
+    message ||
+      "Qwen Code CLI was not found in PATH or ~/.local/bin. Install @qwen-code/qwen-code or set QWEN_BINARY to its executable path.",
+  );
   err.rpcCode = -32000;
   err.rpcData = { code: "QWEN_CLI_NOT_FOUND", binary: "qwen" };
   return err;
 }
 
+function formatQwenSpawnError(bin, err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES") {
+    return new Error(
+      `Failed to launch Qwen Code CLI (${bin}): permission denied (EACCES). Ensure the binary is executable (for example, chmod +x) or update QWEN_BINARY.`,
+    );
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  return new Error(
+    `Failed to launch Qwen Code CLI (${bin}): ${detail}. Verify that Qwen Code CLI is installed and QWEN_BINARY points to a valid executable.`,
+  );
+}
+
+function classifyQwenExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'qwen' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run 'qwen' in a terminal to sign in or refresh your credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'qwen' in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Qwen Code CLI is installed properly or update QWEN_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'qwen' in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'qwen' in a terminal to inspect local diagnostics and check your installation or authentication.",
+  };
+}
+
+function formatQwenExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyQwenExitDiagnostics(code, signal, stderrText);
+  return new Error(`Qwen Code CLI ACP process ${status} (${category}). ${hint}`);
+}
+
+function classifyQwenProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `Qwen Code CLI version probe timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'qwen --version' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Qwen Code CLI version probe failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update QWEN_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Qwen Code CLI version probe failed (missing binary or dependency: ENOENT). Verify that Qwen Code CLI is installed properly or update QWEN_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Qwen Code CLI version probe failed (invalid executable: ENOEXEC). Verify that QWEN_BINARY points to a runnable executable.";
+  }
+  return `Qwen Code CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Qwen Code CLI is installed and QWEN_BINARY points to a valid executable.`;
+}
+
+function probeQwenBinary(bin) {
+  const probeTimeoutMs = resolveTimeoutMs("QWEN_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+  let probeSpec;
+  try {
+    probeSpec = resolveSpawnSpec(bin, ["--version"]);
+  } catch {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error:
+        "Qwen Code CLI version probe failed (invalid executable specification). Verify QWEN_BINARY points to a valid executable.",
+    };
+  }
+  const out = spawnSync(probeSpec.command, probeSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    maxBuffer: 1024 * 1024,
+    ...probeSpec.options,
+  });
+  if (out.error) {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: classifyQwenProbeSpawnError(out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyQwenExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Qwen Code CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyQwenExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Qwen Code CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  return {
+    available: true,
+    binary_path: bin,
+    version: (out.stdout || "").trim().slice(0, 80) || null,
+    error: null,
+  };
+}
+
 function ensureQwenChild() {
-  if (childProc && !childProc.killed && childProc.exitCode === null) {
+  if (childProc && !childProc.killed && childProc.exitCode === null && childProc.signalCode === null) {
     return childProc;
   }
-  const bin = discoverQwenBinary();
+  const { binary: bin, error } = inspectQwenBinary();
   if (!bin) {
-    throw createMissingCliError();
+    throw createMissingCliError(error);
   }
   const spec = resolveSpawnSpec(bin, ["--acp"]);
   const proc = spawn(spec.command, spec.args, {
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "pipe"],
     ...spec.options,
   });
   childProc = proc;
+
+  const stderrCollector = createStderrCollector();
+  if (proc.stderr) {
+    proc.stderr.on("data", (chunk) => stderrCollector.append(chunk));
+  }
+  if (proc.stdin) {
+    proc.stdin.on("error", () => {
+      // Handled by proc error/close listeners
+    });
+  }
+
+  let closed = false;
+  const failPendingForChild = (err) => {
+    childInitPromises.delete(proc);
+    for (const [reqId, p] of childPending.entries()) {
+      if (p.proc !== proc) continue;
+      childPending.delete(reqId);
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    if (childProc === proc) {
+      hostPermissions.clear();
+      sessionModels.clear();
+      childProc = null;
+    }
+  };
 
   attachUtf8LineReader(proc.stdout, (line) => {
     const trimmed = line.trim();
@@ -98,8 +311,12 @@ function ensureQwenChild() {
       const p = childPending.get(String(msg.id));
       if (p) {
         childPending.delete(String(msg.id));
+        clearTimeout(p.timer);
         if (msg.error) {
-          const err = new Error(msg.error.message || "qwen_acp_error");
+          const err = new Error(
+            msg.error.message ||
+              "Qwen Code CLI ACP returned an unspecified error. Check your Qwen Code CLI configuration and try again.",
+          );
           err.rpcCode = msg.error.code;
           err.rpcData = msg.error.data;
           p.reject(err);
@@ -127,33 +344,71 @@ function ensureQwenChild() {
     }
   });
 
-  const cleanupChild = (reason) => {
-    childInitPromises.delete(proc);
-    if (childProc !== proc) return;
-    for (const [, p] of childPending.entries()) {
-      p.reject(new Error(reason));
-    }
-    childPending.clear();
-    hostPermissions.clear();
-    sessionModels.clear();
-    childProc = null;
-  };
-
-  proc.on("exit", () => cleanupChild("qwen_acp_exited"));
-  proc.on("error", (err) => cleanupChild(err?.message || "qwen_acp_error"));
+  proc.on("error", (err) => {
+    if (closed) return;
+    closed = true;
+    failPendingForChild(formatQwenSpawnError(bin, err));
+  });
+  proc.on("close", (code, signal) => {
+    if (closed) return;
+    closed = true;
+    failPendingForChild(formatQwenExitError(code, signal, stderrCollector.getText()));
+  });
 
   return proc;
 }
 
 function childRequestForProc(proc, method, params) {
   const id = childNextId++;
+  const timeoutMs =
+    method === "session/prompt"
+      ? resolveTimeoutMs("QWEN_ACP_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS)
+      : resolveTimeoutMs("QWEN_ACP_REQUEST_TIMEOUT_MS", DEFAULT_CONTROL_TIMEOUT_MS);
   return new Promise((resolve, reject) => {
-    childPending.set(String(id), { resolve, reject });
+    const timer = setTimeout(() => {
+      const pending = childPending.get(String(id));
+      if (!pending) return;
+      childPending.delete(String(id));
+      if (method === "session/prompt" && params?.sessionId && !proc.killed) {
+        try {
+          proc.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/cancel",
+              params: { sessionId: params.sessionId },
+            }) + "\n",
+          );
+        } catch {
+          // ignore
+        }
+      } else if (!initializedProcs.has(proc) && childProc === proc && !proc.killed) {
+        childInitPromises.delete(proc);
+        childProc = null;
+        hostPermissions.clear();
+        sessionModels.clear();
+        try {
+          proc.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      }
+      reject(
+        new Error(
+          `Qwen Code CLI request '${method}' timed out after ${formatDuration(timeoutMs)}. Run 'qwen' in a terminal to complete sign-in or verify the CLI is responsive.`,
+        ),
+      );
+    }, timeoutMs);
+    childPending.set(String(id), { resolve, reject, timer, proc });
     try {
       proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     } catch (err) {
       childPending.delete(String(id));
-      reject(err);
+      clearTimeout(timer);
+      reject(
+        new Error(
+          `Failed to send '${method}' request to Qwen Code CLI: ${err instanceof Error ? err.message : String(err)}. Retry or restart the session.`,
+        ),
+      );
     }
   });
 }
@@ -170,12 +425,17 @@ async function ensureChildInit() {
       protocolVersion: "1.0",
       clientInfo: { name: "AgentHub", version: "2.8.0" },
       clientCapabilities: {},
-    }).catch((err) => {
-      if (childInitPromises.get(proc) === initPromise) {
-        childInitPromises.delete(proc);
-      }
-      throw err;
-    });
+    })
+      .then((res) => {
+        initializedProcs.add(proc);
+        return res;
+      })
+      .catch((err) => {
+        if (childInitPromises.get(proc) === initPromise) {
+          childInitPromises.delete(proc);
+        }
+        throw err;
+      });
     childInitPromises.set(proc, initPromise);
   }
   await initPromise;
@@ -229,27 +489,17 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const bin = discoverQwenBinary();
-        let version = null;
-        if (bin) {
-          const probeSpec = resolveSpawnSpec(bin, ["--version"]);
-          const out = spawnSync(probeSpec.command, probeSpec.args, {
-            encoding: "utf8",
-            timeout: 2500,
-            ...probeSpec.options,
+        const { binary: bin, error } = inspectQwenBinary();
+        if (!bin) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error,
           });
-          if (out.status === 0) {
-            version = (out.stdout || "").trim().slice(0, 80) || null;
-          }
+          break;
         }
-        sendResult(id, {
-          available: Boolean(bin),
-          binary_path: bin,
-          version,
-          error: bin
-            ? null
-            : "qwen CLI not found in PATH or ~/.local/bin (install @qwen-code/qwen-code)",
-        });
+        sendResult(id, probeQwenBinary(bin));
         break;
       }
       case "agenthub/discover": {

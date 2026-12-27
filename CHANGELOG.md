@@ -54,6 +54,11 @@
   - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
   - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
   - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
+- **Qwen Code probe validation, sanitized exit diagnostics, and RPC timeouts (`qwen_code`)**:
+  - Added and exported `inspectQwenBinary()` in `plugins/qwen-code/support.mjs` (keeping `discoverQwenBinary()` as a thin wrapper) to surface actionable errors naming `QWEN_BINARY` and invalid paths (missing, directory, or inaccessible) while preserving `-32000` and `data.code: "QWEN_CLI_NOT_FOUND"`.
+  - Hardened `agenthub/probe` in `plugins/qwen-code/adapter.mjs` with `probeQwenBinary()` honoring `QWEN_PROBE_TIMEOUT_MS` (default `2500` ms, `maxBuffer: 1 MiB`) so spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits return `available: false` with sanitized diagnostics without leaking raw `stderr`.
+  - Hardened `ensureQwenChild()` to pipe bounded 4 KiB `stderr`, attach a `proc.stdin` error listener, use per-`proc` single-fire guarded `error`/`close` handlers, classify exits into fixed sanitized categories without bare `qwen_acp_exited` or raw `stderr`, and enforce configurable RPC timeouts (`QWEN_ACP_REQUEST_TIMEOUT_MS` default `30000` ms with `SIGTERM` + `childInitPromises` reset on uninitialized handshake timeout; `QWEN_ACP_PROMPT_TIMEOUT_MS` default `600000` ms sending `session/cancel` on prompt timeout).
+  - Added isolated fake-CLI regression tests in `scripts/validate-qwen-code.mjs`, documented timeout environment variables in `plugins/qwen-code/README.md`, and regenerated `registry.json`.
 
 ### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
 
