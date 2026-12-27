@@ -344,7 +344,8 @@ const childPending = new Map();
 const pendingPermissions = new Map();
 const activePrompts = new Map();
 const historyCollectors = new Map();
-const historyQueues = new Map();
+const historyInFlight = new Map();
+const sessionChains = new Map();
 
 function writeToChild(msg) {
   if (!childProc || childProc.killed || childProc.exitCode !== null || !childProc.stdin.writable) {
@@ -394,6 +395,7 @@ function handleChildExit(reason) {
         sendError(promptState.hostReqId, -32000, err.message);
       }
     }
+    promptState.finish?.();
   }
 
   childProc = null;
@@ -563,7 +565,14 @@ function handleSessionCancel(params = {}, requestId = undefined) {
   const nativeId = toNativeId(String(params.sessionId || ""));
   cancelPendingPermissionsForSession(nativeId || null);
 
-  if (nativeId && childProc && !childProc.killed && childProc.exitCode === null) {
+  const promptState = nativeId ? activePrompts.get(nativeId) : null;
+  const shouldForwardCancel =
+    Boolean(nativeId) &&
+    childProc &&
+    !childProc.killed &&
+    childProc.exitCode === null &&
+    !historyCollectors.has(nativeId);
+  if (shouldForwardCancel) {
     writeToChild({
       jsonrpc: "2.0",
       method: "session/cancel",
@@ -571,9 +580,9 @@ function handleSessionCancel(params = {}, requestId = undefined) {
     });
   }
 
-  const promptState = nativeId ? activePrompts.get(nativeId) : null;
   if (promptState && !promptState.settled) {
     promptState.cancelling = true;
+    promptState.onCancel?.();
     if (!promptState.cancelTimer) {
       promptState.cancelTimer = setTimeout(() => {
         if (promptState.settled) return;
@@ -588,6 +597,7 @@ function handleSessionCancel(params = {}, requestId = undefined) {
         }
         cancelPendingPermissionsForSession(nativeId);
         sendResult(promptState.hostReqId, { stopReason: "cancelled" });
+        promptState.finish?.();
       }, getCancelConvergeMs());
     }
   }
@@ -639,43 +649,85 @@ async function loadHistory(params = {}) {
     return [];
   }
   const cwd = String(params.cwd || process.cwd());
-  const existing = historyQueues.get(nativeId);
+  const existing = historyInFlight.get(nativeId);
   if (existing && existing.cwd === cwd) {
     return existing.promise;
   }
 
-  const prev = existing ? existing.promise : Promise.resolve();
-  const runPromise = (async () => {
-    await prev.catch(() => {});
-    const updates = [];
-    historyCollectors.set(nativeId, updates);
-    try {
-      await ensureChildInit(META_RPC_TIMEOUT_MS);
-      const res = await childRequest(
-        "session/load",
-        {
-          sessionId: nativeId,
-          cwd,
-          mcpServers: [],
-        },
-        META_RPC_TIMEOUT_MS,
-      );
-      mergeCachedModels(extractModelsFromSessionResult(res));
-      return updatesToHistoryItems(updates);
-    } catch {
-      return [];
-    } finally {
-      if (historyCollectors.get(nativeId) === updates) {
-        historyCollectors.delete(nativeId);
-      }
-      if (historyQueues.get(nativeId)?.promise === runPromise) {
-        historyQueues.delete(nativeId);
-      }
-    }
-  })();
+  const deadline = Date.now() + META_RPC_TIMEOUT_MS;
+  const prev = sessionChains.get(nativeId) || Promise.resolve();
+  let aborted = false;
+  let waitTimer = null;
 
-  historyQueues.set(nativeId, { cwd, promise: runPromise });
-  return runPromise;
+  let resolveResult;
+  const resultPromise = new Promise((resolve) => {
+    resolveResult = resolve;
+  });
+
+  const entry = { cwd, promise: resultPromise };
+  historyInFlight.set(nativeId, entry);
+
+  const chainPromise = prev
+    .catch(() => {})
+    .then(async () => {
+      if (waitTimer) {
+        clearTimeout(waitTimer);
+        waitTimer = null;
+      }
+      if (aborted) return;
+      const remainingForInit = deadline - Date.now();
+      if (remainingForInit <= 0) {
+        resolveResult([]);
+        return;
+      }
+      const updates = [];
+      historyCollectors.set(nativeId, updates);
+      try {
+        await ensureChildInit(remainingForInit);
+        const remainingForLoad = deadline - Date.now();
+        if (remainingForLoad <= 0) {
+          resolveResult([]);
+          return;
+        }
+        const res = await childRequest(
+          "session/load",
+          {
+            sessionId: nativeId,
+            cwd,
+            mcpServers: [],
+          },
+          remainingForLoad,
+        );
+        mergeCachedModels(extractModelsFromSessionResult(res));
+        resolveResult(updatesToHistoryItems(updates));
+      } catch {
+        resolveResult([]);
+      } finally {
+        if (historyCollectors.get(nativeId) === updates) {
+          historyCollectors.delete(nativeId);
+        }
+      }
+    })
+    .finally(() => {
+      if (historyInFlight.get(nativeId) === entry) {
+        historyInFlight.delete(nativeId);
+      }
+      if (sessionChains.get(nativeId) === chainPromise) {
+        sessionChains.delete(nativeId);
+      }
+    });
+
+  waitTimer = setTimeout(() => {
+    aborted = true;
+    waitTimer = null;
+    if (historyInFlight.get(nativeId) === entry) {
+      historyInFlight.delete(nativeId);
+    }
+    resolveResult([]);
+  }, META_RPC_TIMEOUT_MS);
+
+  sessionChains.set(nativeId, chainPromise);
+  return resultPromise;
 }
 
 async function listModels(params = {}) {
@@ -834,16 +886,52 @@ async function handleRequest(msg) {
           sendError(id, -32000, "Session already has an active prompt");
           return;
         }
+        let resolveCancelWait;
+        const cancelWaitPromise = new Promise((resolve) => {
+          resolveCancelWait = resolve;
+        });
+        let resolveDone;
+        const donePromise = new Promise((resolve) => {
+          resolveDone = resolve;
+        });
         const promptState = {
           hostReqId: id,
           childReqKey: null,
           cancelling: false,
           settled: false,
           cancelTimer: null,
+          onCancel: () => resolveCancelWait(),
+          finish: () => resolveDone(),
         };
         activePrompts.set(nativeId, promptState);
+        historyInFlight.delete(nativeId);
+
+        const prev = sessionChains.get(nativeId) || Promise.resolve();
+        const promptChainPromise = prev
+          .catch(() => {})
+          .then(() => donePromise)
+          .finally(() => {
+            if (sessionChains.get(nativeId) === promptChainPromise) {
+              sessionChains.delete(nativeId);
+            }
+          });
+        sessionChains.set(nativeId, promptChainPromise);
 
         try {
+          await Promise.race([prev.catch(() => {}), cancelWaitPromise]);
+          if (promptState.settled) {
+            return;
+          }
+          if (promptState.cancelling) {
+            if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);
+            if (activePrompts.get(nativeId) === promptState) {
+              activePrompts.delete(nativeId);
+            }
+            promptState.settled = true;
+            sendResult(id, { stopReason: "cancelled" });
+            return;
+          }
+
           await ensureChildInit();
           if (promptState.settled) {
             return;
@@ -902,6 +990,8 @@ async function handleRequest(msg) {
               sendError(id, code, err instanceof Error ? err.message : String(err));
             }
           }
+        } finally {
+          promptState.finish();
         }
         break;
       }

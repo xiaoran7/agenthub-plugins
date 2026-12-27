@@ -449,6 +449,8 @@ if (args[0] !== "acp") {
 
 const initDelayMs = Number(process.env.FAKE_GOOSE_INIT_DELAY_MS || 0);
 const loadDelayMs = Number(process.env.FAKE_GOOSE_LOAD_DELAY_MS || 0);
+const loadTextOverride = process.env.FAKE_GOOSE_LOAD_TEXT || "";
+const promptDelayMs = Number(process.env.FAKE_GOOSE_PROMPT_DELAY_MS || 0);
 const loadLogFile = process.env.FAKE_GOOSE_LOAD_LOG || "";
 const promptLogFile = process.env.FAKE_GOOSE_PROMPT_LOG || "";
 
@@ -579,30 +581,41 @@ rl.on("line", (line) => {
       fs.appendFileSync(loadLogFile, sid + "|" + String(params.cwd || "") + "\\n");
     }
     const emitLoad = () => {
-      out({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sid,
-          update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "history user prompt" } },
-        },
-      });
-      out({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sid,
-          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } },
-        },
-      });
-      out({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sid,
-          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "history reply" } },
-        },
-      });
+      if (loadTextOverride) {
+        out({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: loadTextOverride } },
+          },
+        });
+      } else {
+        out({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "history user prompt" } },
+          },
+        });
+        out({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } },
+          },
+        });
+        out({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "history reply" } },
+          },
+        });
+      }
       out({
         jsonrpc: "2.0",
         id,
@@ -710,6 +723,28 @@ rl.on("line", (line) => {
           ],
         },
       });
+      return;
+    }
+
+    if (text === "delayed_live" || text === "other_live") {
+      const delay = text === "other_live" ? 30 : promptDelayMs || 70;
+      const chunkText = text === "other_live" ? "OTHER_LIVE" : "LIVE";
+      const turn = { reqId: id, cancelled: false, waitingPermission: false, timer: null };
+      turn.timer = setTimeout(() => {
+        if (!turn.cancelled) {
+          activeTurns.delete(sid);
+          out({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunkText } },
+            },
+          });
+          out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+        }
+      }, delay);
+      activeTurns.set(sid, turn);
       return;
     }
 
@@ -1157,6 +1192,159 @@ rl.on("line", (line) => {
     assert.equal(coldRecoveryRes.stopReason, "end_turn");
   } finally {
     coldPromptSession.close();
+  }
+
+  // 5f. Same-session concurrency between session/prompt and agenthub/history (both orders),
+  // plus cross-session concurrency and non-blocking cancel/approval
+  const mutexSession = startInteractiveAdapter(gooseDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    GOOSE_BINARY: fakeGooseBin,
+    FAKE_GOOSE_PROMPT_DELAY_MS: "70",
+    FAKE_GOOSE_LOAD_DELAY_MS: "180",
+    FAKE_GOOSE_LOAD_TEXT: "PAST",
+  });
+  try {
+    await mutexSession.rpc("initialize", { protocolVersion: 1 });
+    const sA = (await mutexSession.rpc("session/new", { cwd: tmpHome })).sessionId;
+    const sB = (await mutexSession.rpc("session/new", { cwd: tmpHome })).sessionId;
+
+    // Order 1: session/prompt first, then agenthub/history on same session sA; sB runs concurrently
+    mutexSession.notifications.length = 0;
+    const [prompt1Res, hist1Res, other1Res] = await Promise.all([
+      mutexSession.rpc("session/prompt", { sessionId: sA, prompt: [{ type: "text", text: "delayed_live" }] }),
+      mutexSession.rpc("agenthub/history", { sessionId: sA, cwd: tmpHome }),
+      mutexSession.rpc("session/prompt", { sessionId: sB, prompt: [{ type: "text", text: "other_live" }] }),
+    ]);
+    assert.equal(prompt1Res.stopReason, "end_turn");
+    assert.equal(other1Res.stopReason, "end_turn");
+    const liveUpdates1 = mutexSession.notifications
+      .filter((n) => n.method === "session/update" && n.params?.sessionId === sA)
+      .map((n) => n.params?.update?.content?.text);
+    const otherUpdates1 = mutexSession.notifications
+      .filter((n) => n.method === "session/update" && n.params?.sessionId === sB)
+      .map((n) => n.params?.update?.content?.text);
+    assert.deepEqual(liveUpdates1, ["LIVE"], "Order 1 (prompt->history): host must receive LIVE exactly once");
+    assert.deepEqual(otherUpdates1, ["OTHER_LIVE"], "Order 1: other session must stream concurrently");
+    assert.deepEqual(
+      hist1Res.items.map((it) => ({ type: it.type, text: it.text })),
+      [{ type: "userMessage", text: "PAST" }],
+      "Order 1 (prompt->history): history must contain only PAST",
+    );
+
+    // Order 2: agenthub/history first, then session/prompt on same session sA; sB runs concurrently
+    mutexSession.notifications.length = 0;
+    const completionOrder = [];
+    const hist2Promise = mutexSession
+      .rpc("agenthub/history", { sessionId: sA, cwd: tmpHome })
+      .then((res) => {
+        completionOrder.push("sA_history");
+        return res;
+      });
+    const prompt2Promise = mutexSession
+      .rpc("session/prompt", { sessionId: sA, prompt: [{ type: "text", text: "delayed_live" }] })
+      .then((res) => {
+        completionOrder.push("sA_prompt");
+        return res;
+      });
+    const other2Promise = mutexSession
+      .rpc("session/prompt", { sessionId: sB, prompt: [{ type: "text", text: "other_live" }] })
+      .then((res) => {
+        completionOrder.push("sB_prompt");
+        return res;
+      });
+    const [hist2Res, prompt2Res, other2Res] = await Promise.all([
+      hist2Promise,
+      prompt2Promise,
+      other2Promise,
+    ]);
+    assert.equal(prompt2Res.stopReason, "end_turn");
+    assert.equal(other2Res.stopReason, "end_turn");
+    assert.equal(
+      completionOrder[0],
+      "sB_prompt",
+      "Order 2: other session sB (30ms) must not be blocked by sA history (180ms)",
+    );
+    const liveUpdates2 = mutexSession.notifications
+      .filter((n) => n.method === "session/update" && n.params?.sessionId === sA)
+      .map((n) => n.params?.update?.content?.text);
+    const otherUpdates2 = mutexSession.notifications
+      .filter((n) => n.method === "session/update" && n.params?.sessionId === sB)
+      .map((n) => n.params?.update?.content?.text);
+    assert.deepEqual(liveUpdates2, ["LIVE"], "Order 2 (history->prompt): host must receive LIVE exactly once");
+    assert.deepEqual(otherUpdates2, ["OTHER_LIVE"], "Order 2: other session must stream concurrently");
+    assert.deepEqual(
+      hist2Res.items.map((it) => ({ type: it.type, text: it.text })),
+      [{ type: "userMessage", text: "PAST" }],
+      "Order 2 (history->prompt): history must contain only PAST",
+    );
+
+    // Non-blocking cancel while prompt is queued behind history
+    mutexSession.notifications.length = 0;
+    const cancelOrder = [];
+    const hist3Promise = mutexSession
+      .rpc("agenthub/history", { sessionId: sA, cwd: tmpHome })
+      .then((res) => {
+        cancelOrder.push("history");
+        return res;
+      });
+    const queuedPromptPromise = mutexSession
+      .rpc("session/prompt", { sessionId: sA, prompt: [{ type: "text", text: "delayed_live" }] })
+      .then((res) => {
+        cancelOrder.push("prompt_cancelled");
+        return res;
+      });
+    mutexSession.notify("session/cancel", { sessionId: sA });
+    const [hist3Res, queuedPromptRes] = await Promise.all([hist3Promise, queuedPromptPromise]);
+    assert.equal(queuedPromptRes.stopReason, "cancelled");
+    assert.equal(
+      cancelOrder[0],
+      "prompt_cancelled",
+      "Cancelling a queued prompt must settle immediately without waiting for history",
+    );
+    assert.deepEqual(
+      hist3Res.items.map((it) => ({ type: it.type, text: it.text })),
+      [{ type: "userMessage", text: "PAST" }],
+    );
+    assert.equal(
+      mutexSession.notifications.length,
+      0,
+      "Cancelled queued prompt must not emit live updates or leak history replay",
+    );
+
+    // Non-blocking approval when agenthub/history arrives while prompt awaits permission
+    mutexSession.notifications.length = 0;
+    const permPromptPromise = mutexSession.rpc("session/prompt", {
+      sessionId: sA,
+      prompt: [{ type: "text", text: "need_perm" }],
+    });
+    const permReq = await mutexSession.waitIncomingRequest();
+    assert.equal(permReq.method, "session/request_permission");
+    const histDuringPermPromise = mutexSession.rpc("agenthub/history", { sessionId: sA, cwd: tmpHome });
+    mutexSession.respond(permReq.id, {
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    const [permPromptRes, histDuringPermRes] = await Promise.all([
+      permPromptPromise,
+      histDuringPermPromise,
+    ]);
+    assert.equal(permPromptRes.stopReason, "end_turn");
+    assert.ok(
+      mutexSession.notifications.some(
+        (n) =>
+          n.method === "session/update" &&
+          n.params?.sessionId === sA &&
+          n.params?.update?.content?.text === "decision:allow_once",
+      ),
+      "Approval decision update must reach host even when history was requested concurrently",
+    );
+    assert.deepEqual(
+      histDuringPermRes.items.map((it) => ({ type: it.type, text: it.text })),
+      [{ type: "userMessage", text: "PAST" }],
+      "History queued behind approval prompt must contain only PAST",
+    );
+  } finally {
+    mutexSession.close();
   }
 
   console.log("PASS: goose native ACP fake-CLI end-to-end test");
