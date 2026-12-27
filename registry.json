@@ -155,8 +155,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/opencode/adapter.mjs",
-          "sha256": "56c6406a5b3c1015d9d44a6ad839e6ffebf0b85f8f5257879c9e48191934f24e",
-          "size": 25050
+          "sha256": "846da8d31480f00d8124c44d0cbeb51ee81b23938b961bc9a5f8177e25358858",
+          "size": 26295
         },
         {
           "path": "icon.svg",

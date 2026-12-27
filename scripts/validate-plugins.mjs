@@ -402,6 +402,7 @@ if (args[0] !== "acp") {
 const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
 const pendingPerms = new Map();
 let nextPermId = 100;
+let nextSessionNum = 1;
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
@@ -465,7 +466,8 @@ rl.on("line", (line) => {
               options: [{ value: "code", name: "Code" }],
             },
           ];
-    write({ jsonrpc: "2.0", id, result: { sessionId: "ses_new_1", configOptions } });
+    const newSid = "ses_new_" + nextSessionNum++;
+    write({ jsonrpc: "2.0", id, result: { sessionId: newSid, configOptions } });
     return;
   }
 
@@ -494,6 +496,20 @@ rl.on("line", (line) => {
       return;
     }
     const sid = String(params.sessionId || "");
+    if (sid.startsWith("ses_new_")) {
+      setTimeout(() => {
+        write({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "PAST" } },
+          },
+        });
+        write({ jsonrpc: "2.0", id, result: { sessionId: sid } });
+      }, 180);
+      return;
+    }
     setTimeout(() => {
       write({
         jsonrpc: "2.0",
@@ -577,6 +593,21 @@ rl.on("line", (line) => {
           ],
         },
       });
+      return;
+    }
+    if (text.startsWith("delayed:")) {
+      const payload = text.slice("delayed:".length);
+      setTimeout(() => {
+        write({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: payload } },
+          },
+        });
+        write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      }, 70);
       return;
     }
     write({
@@ -790,6 +821,101 @@ rl.on("line", (line) => {
       ocUpdates.length,
       updatesBeforeConcurrentHist,
       "post-concurrent agenthub/history must not leak live session/update",
+    );
+
+    // Concurrent same-session session/prompt (70ms -> LIVE) and agenthub/history (180ms -> PAST):
+    // Order 1: prompt sent first, then history
+    const updatesBeforeOrder1 = ocUpdates.length;
+    const [order1Prompt, order1Hist] = await Promise.all([
+      ocRpc("session/prompt", {
+        sessionId: "opencode_ses_new_1",
+        prompt: [{ type: "text", text: "delayed:LIVE" }],
+      }),
+      ocRpc("agenthub/history", { sessionId: "opencode_ses_new_1" }),
+    ]);
+    assert.equal(order1Prompt.stopReason, "end_turn");
+    const order1LiveUpdates = ocUpdates.slice(updatesBeforeOrder1);
+    assert.deepEqual(
+      order1LiveUpdates.map((u) => ({ sid: u.sessionId, text: u.update?.content?.text })),
+      [{ sid: "opencode_ses_new_1", text: "LIVE" }],
+      "order 1 (prompt then history): host must receive LIVE exactly once and no PAST",
+    );
+    assert.deepEqual(
+      order1Hist.items.map((i) => ({ type: i.type, text: i.text })),
+      [{ type: "userMessage", text: "PAST" }],
+      "order 1 (prompt then history): history must contain only PAST and no LIVE",
+    );
+
+    // Order 2: history sent first, then prompt
+    const updatesBeforeOrder2 = ocUpdates.length;
+    const [order2Hist, order2Prompt] = await Promise.all([
+      ocRpc("agenthub/history", { sessionId: "opencode_ses_new_1" }),
+      ocRpc("session/prompt", {
+        sessionId: "opencode_ses_new_1",
+        prompt: [{ type: "text", text: "delayed:LIVE" }],
+      }),
+    ]);
+    assert.equal(order2Prompt.stopReason, "end_turn");
+    const order2LiveUpdates = ocUpdates.slice(updatesBeforeOrder2);
+    assert.deepEqual(
+      order2LiveUpdates.map((u) => ({ sid: u.sessionId, text: u.update?.content?.text })),
+      [{ sid: "opencode_ses_new_1", text: "LIVE" }],
+      "order 2 (history then prompt): host must receive LIVE exactly once and no PAST",
+    );
+    assert.deepEqual(
+      order2Hist.items.map((i) => ({ type: i.type, text: i.text })),
+      [{ type: "userMessage", text: "PAST" }],
+      "order 2 (history then prompt): history must contain only PAST and no LIVE",
+    );
+
+    // Cross-session concurrency + non-blocking approval & cancel while history is in flight
+    const ocNew2 = await ocRpc("session/new", { cwd: "." });
+    assert.equal(ocNew2.sessionId, "opencode_ses_new_2");
+    nextPermDecision = "once";
+    const updatesBeforeCross = ocUpdates.length;
+    const crossHistPromise = ocRpc("agenthub/history", { sessionId: "opencode_ses_new_1" });
+    const crossPermPromise = ocRpc("session/prompt", {
+      sessionId: "opencode_ses_new_1",
+      prompt: [{ type: "text", text: "approve:once" }],
+    });
+    const crossOtherPromptPromise = ocRpc("session/prompt", {
+      sessionId: "opencode_ses_new_2",
+      prompt: [{ type: "text", text: "delayed:OTHER_LIVE" }],
+    });
+    ocChild.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "opencode_ses_new_2" },
+      }) + "\n",
+    );
+    const [crossHist, crossPerm, crossOtherPrompt] = await Promise.all([
+      crossHistPromise,
+      crossPermPromise,
+      crossOtherPromptPromise,
+    ]);
+    assert.deepEqual(
+      crossHist.items.map((i) => ({ type: i.type, text: i.text })),
+      [{ type: "userMessage", text: "PAST" }],
+      "cross-session: history must contain only PAST",
+    );
+    assert.equal(crossPerm.permissionOption, "once", "approval must not be blocked by in-flight history");
+    assert.equal(crossOtherPrompt.stopReason, "end_turn");
+    const crossLiveUpdates = ocUpdates.slice(updatesBeforeCross);
+    assert.ok(
+      crossLiveUpdates.some(
+        (u) => u.sessionId === "opencode_ses_new_2" && u.update?.content?.text === "OTHER_LIVE",
+      ),
+      "cross-session: second session must stream concurrently",
+    );
+    assert.ok(
+      !crossLiveUpdates.some((u) => u.update?.content?.text === "PAST"),
+      "cross-session: history replay must not leak to host",
+    );
+    const cancelLinesAfterCross = fs.readFileSync(fakeCancelLog, "utf8").trim().split(/\r?\n/);
+    assert.ok(
+      cancelLinesAfterCross.includes("ses_new_2"),
+      "session/cancel must forward without being blocked by history",
     );
 
     const ocModels = await ocRpc("agenthub/models", {});

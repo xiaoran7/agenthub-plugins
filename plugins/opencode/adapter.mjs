@@ -332,27 +332,10 @@ function sendError(id, code, message) {
   writeOut({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-let childProc = null;
-let childInitialized = false;
-let childInitPromise = null;
-let childNextId = 1;
 let cachedConfigOptions = null;
-const childPending = new Map();
 const hostPermissions = new Map();
 const historyBuffers = new Map();
 const inFlightHistoryLoads = new Map();
-
-function resetChildState(errMessage) {
-  for (const [, pending] of childPending.entries()) {
-    if (pending.timer) clearTimeout(pending.timer);
-    pending.reject(new Error(errMessage));
-  }
-  childPending.clear();
-  hostPermissions.clear();
-  childProc = null;
-  childInitialized = false;
-  childInitPromise = null;
-}
 
 function cacheConfigOptions(res) {
   if (res && Array.isArray(res.configOptions) && res.configOptions.length > 0) {
@@ -360,133 +343,217 @@ function cacheConfigOptions(res) {
   }
 }
 
-function ensureOpencodeChild() {
-  if (childProc && !childProc.killed && childProc.exitCode === null) {
-    return childProc;
+function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {}) {
+  let proc = null;
+  let initialized = false;
+  let initPromise = null;
+  let nextId = 1;
+  const pending = new Map();
+
+  function isAlive() {
+    return Boolean(proc && !proc.killed && proc.exitCode === null);
   }
-  const bin = discoverOpencodeBinary();
-  if (!bin) {
-    throw new Error("opencode CLI 未在 OPENCODE_BINARY、PATH 或常见安装目录中找到");
+
+  function reset(errMessage) {
+    for (const [, p] of pending.entries()) {
+      if (p.timer) clearTimeout(p.timer);
+      p.reject(new Error(errMessage));
+    }
+    pending.clear();
+    if (onReset) onReset();
+    proc = null;
+    initialized = false;
+    initPromise = null;
   }
-  const spec = resolveSpawnSpec(bin, ["acp"]);
-  childProc = spawn(spec.command, spec.args, {
-    stdio: ["pipe", "pipe", "ignore"],
-    ...spec.options,
-  });
-  childInitialized = false;
-  childInitPromise = null;
 
-  const rl = readline.createInterface({ input: childProc.stdout, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return;
-    let msg;
-    try {
-      msg = JSON.parse(trimmed);
-    } catch {
-      return;
+  function ensureProcess() {
+    if (isAlive()) {
+      return proc;
     }
-
-    if (msg.id !== undefined && msg.method === undefined) {
-      const p = childPending.get(String(msg.id));
-      if (p) {
-        childPending.delete(String(msg.id));
-        if (p.timer) clearTimeout(p.timer);
-        if (msg.error) {
-          const err = new Error(msg.error.message || "opencode_acp_error");
-          err.code = msg.error.code;
-          p.reject(err);
-        } else {
-          p.resolve(msg.result ?? null);
-        }
-      }
-      return;
+    const bin = discoverOpencodeBinary();
+    if (!bin) {
+      throw new Error("opencode CLI 未在 OPENCODE_BINARY、PATH 或常见安装目录中找到");
     }
+    const spec = resolveSpawnSpec(bin, ["acp"]);
+    proc = spawn(spec.command, spec.args, {
+      stdio: ["pipe", "pipe", "ignore"],
+      ...spec.options,
+    });
+    initialized = false;
+    initPromise = null;
 
-    if (msg.method === "session/update" && msg.params?.sessionId) {
-      const nativeId = toNativeId(String(msg.params.sessionId));
-      const buffer = historyBuffers.get(nativeId);
-      if (buffer) {
-        buffer.push(msg.params);
+    const currentProc = proc;
+    const rl = readline.createInterface({ input: currentProc.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
         return;
       }
-      msg.params.sessionId = toPrefixedId(nativeId);
-      writeOut(msg);
-      return;
-    }
 
-    if (msg.method === "session/request_permission") {
-      const hostReqId = `opencodeperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      hostPermissions.set(hostReqId, {
-        childReqId: msg.id,
-        options: Array.isArray(msg.params?.options) ? msg.params.options : [],
-      });
-      if (msg.params?.sessionId) {
-        msg.params.sessionId = toPrefixedId(String(msg.params.sessionId));
+      if (msg.id !== undefined && msg.method === undefined) {
+        const p = pending.get(String(msg.id));
+        if (p) {
+          pending.delete(String(msg.id));
+          if (p.timer) clearTimeout(p.timer);
+          if (msg.error) {
+            const err = new Error(msg.error.message || "opencode_acp_error");
+            err.code = msg.error.code;
+            p.reject(err);
+          } else {
+            p.resolve(msg.result ?? null);
+          }
+        }
+        return;
       }
-      writeOut({ ...msg, id: hostReqId });
+
+      if (msg.method === "session/update" && msg.params?.sessionId) {
+        if (onSessionUpdate) onSessionUpdate(msg);
+        return;
+      }
+
+      if (msg.method === "session/request_permission") {
+        if (onPermissionRequest) {
+          onPermissionRequest(msg);
+        } else if (msg.id !== undefined && !currentProc.killed && currentProc.exitCode === null) {
+          currentProc.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { outcome: { outcome: "cancelled" } },
+            }) + "\n",
+          );
+        }
+      }
+    });
+
+    currentProc.on("error", (err) => {
+      if (proc === currentProc) {
+        reset(err instanceof Error ? err.message : "opencode_acp_spawn_error");
+      }
+    });
+
+    currentProc.on("exit", () => {
+      if (proc === currentProc) {
+        reset("opencode_acp_exited");
+      }
+    });
+
+    return proc;
+  }
+
+  function request(method, params, timeoutMs = 0) {
+    const p = ensureProcess();
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (pending.delete(String(id))) {
+            reject(new Error(`opencode ACP request timed out (${method})`));
+          }
+        }, timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+      }
+      pending.set(String(id), { resolve, reject, timer });
+      try {
+        p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        pending.delete(String(id));
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async function ensureInit(timeoutMs = 0) {
+    ensureProcess();
+    if (initialized) return;
+    if (!initPromise) {
+      initPromise = request(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientInfo: { name: "AgentHub", version: "2.8.0" },
+          clientCapabilities: {},
+        },
+        timeoutMs,
+      )
+        .then((res) => {
+          cacheConfigOptions(res);
+          initialized = true;
+          return res;
+        })
+        .catch((err) => {
+          initPromise = null;
+          throw err;
+        });
     }
-  });
+    await initPromise;
+  }
 
-  childProc.on("error", (err) => {
-    resetChildState(err instanceof Error ? err.message : "opencode_acp_spawn_error");
-  });
+  function writeMessage(msg) {
+    if (isAlive()) {
+      proc.stdin.write(JSON.stringify(msg) + "\n");
+      return true;
+    }
+    return false;
+  }
 
-  childProc.on("exit", () => {
-    resetChildState("opencode_acp_exited");
-  });
+  function kill() {
+    if (proc && !proc.killed) {
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+    }
+  }
 
-  return childProc;
+  return { isAlive, ensureInit, request, writeMessage, kill };
 }
 
+const mainClient = createAcpClient({
+  onReset() {
+    hostPermissions.clear();
+  },
+  onSessionUpdate(msg) {
+    const nativeId = toNativeId(String(msg.params.sessionId));
+    msg.params.sessionId = toPrefixedId(nativeId);
+    writeOut(msg);
+  },
+  onPermissionRequest(msg) {
+    const hostReqId = `opencodeperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    hostPermissions.set(hostReqId, {
+      childReqId: msg.id,
+      options: Array.isArray(msg.params?.options) ? msg.params.options : [],
+    });
+    if (msg.params?.sessionId) {
+      msg.params.sessionId = toPrefixedId(String(msg.params.sessionId));
+    }
+    writeOut({ ...msg, id: hostReqId });
+  },
+});
+
+const historyClient = createAcpClient({
+  onSessionUpdate(msg) {
+    const nativeId = toNativeId(String(msg.params.sessionId));
+    const buffer = historyBuffers.get(nativeId);
+    if (buffer) {
+      buffer.push(msg.params);
+    }
+  },
+});
+
 function childRequest(method, params, timeoutMs = 0) {
-  const proc = ensureOpencodeChild();
-  const id = childNextId++;
-  return new Promise((resolve, reject) => {
-    let timer = null;
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (childPending.delete(String(id))) {
-          reject(new Error(`opencode ACP request timed out (${method})`));
-        }
-      }, timeoutMs);
-      if (typeof timer.unref === "function") timer.unref();
-    }
-    childPending.set(String(id), { resolve, reject, timer });
-    try {
-      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    } catch (err) {
-      if (timer) clearTimeout(timer);
-      childPending.delete(String(id));
-      reject(err instanceof Error ? err : new Error(String(err)));
-    }
-  });
+  return mainClient.request(method, params, timeoutMs);
 }
 
 async function ensureChildInit(timeoutMs = 0) {
-  ensureOpencodeChild();
-  if (childInitialized) return;
-  if (!childInitPromise) {
-    childInitPromise = childRequest(
-      "initialize",
-      {
-        protocolVersion: 1,
-        clientInfo: { name: "AgentHub", version: "2.8.0" },
-        clientCapabilities: {},
-      },
-      timeoutMs,
-    )
-      .then((res) => {
-        cacheConfigOptions(res);
-        childInitialized = true;
-        return res;
-      })
-      .catch((err) => {
-        childInitPromise = null;
-        throw err;
-      });
-  }
-  await childInitPromise;
+  await mainClient.ensureInit(timeoutMs);
 }
 
 async function discoverSessions(params = {}) {
@@ -546,9 +613,9 @@ async function loadHistory(sessionId, cwd) {
   const loadPromise = (async () => {
     try {
       const initBudget = Math.max(250, deadline - Date.now());
-      await ensureChildInit(initBudget);
+      await historyClient.ensureInit(initBudget);
       const loadBudget = Math.max(250, deadline - Date.now());
-      const res = await childRequest(
+      const res = await historyClient.request(
         "session/load",
         {
           sessionId: nativeId,
@@ -606,14 +673,12 @@ async function listModels(params = {}) {
 }
 
 function forwardCancel(params = {}) {
-  if (childProc && !childProc.killed && childProc.exitCode === null) {
+  if (mainClient.isAlive()) {
     const nextParams = {
       ...params,
       sessionId: toNativeId(String(params.sessionId || "")),
     };
-    childProc.stdin.write(
-      JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
-    );
+    mainClient.writeMessage({ jsonrpc: "2.0", method: "session/cancel", params: nextParams });
   }
 }
 
@@ -767,17 +832,13 @@ if (isMain) {
 
     if (msg.id !== undefined && msg.method === undefined) {
       const entry = hostPermissions.get(String(msg.id));
-      if (entry && childProc && !childProc.killed && childProc.exitCode === null) {
+      if (entry && mainClient.isAlive()) {
         hostPermissions.delete(String(msg.id));
         if (msg.error) {
-          childProc.stdin.write(
-            JSON.stringify({ jsonrpc: "2.0", id: entry.childReqId, error: msg.error }) + "\n",
-          );
+          mainClient.writeMessage({ jsonrpc: "2.0", id: entry.childReqId, error: msg.error });
         } else {
           const normalized = normalizePermissionResult(msg.result, entry.options);
-          childProc.stdin.write(
-            JSON.stringify({ jsonrpc: "2.0", id: entry.childReqId, result: normalized }) + "\n",
-          );
+          mainClient.writeMessage({ jsonrpc: "2.0", id: entry.childReqId, result: normalized });
         }
       }
       return;
@@ -794,13 +855,8 @@ if (isMain) {
   });
 
   rl.on("close", () => {
-    if (childProc && !childProc.killed) {
-      try {
-        childProc.kill();
-      } catch {
-        // ignore
-      }
-    }
+    mainClient.kill();
+    historyClient.kill();
     process.exit(0);
   });
 }
