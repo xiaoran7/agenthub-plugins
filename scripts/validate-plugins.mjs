@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -782,7 +783,544 @@ try {
   assert.equal(copilotPosixResolved.options.shell, undefined);
   console.log("PASS: Windows .cmd npm shim resolver tests");
 
-  // 5. GitHub Copilot CLI isolated fake-CLI tests (no real tokens or paid backend calls)
+  // 5. Magpie gateway plugin & isolated local HTTP security harness
+  const magpieDir = path.join(rootDir, "plugins/magpie");
+  const magpieManifest = JSON.parse(fs.readFileSync(path.join(magpieDir, "plugin.json"), "utf8"));
+  assert.equal(magpieManifest.schema_version, 1);
+  assert.equal(magpieManifest.id, "magpie");
+  assert.equal(magpieManifest.category, "gateway");
+  assert.deepEqual(magpieManifest.capabilities, {
+    discover: false,
+    launch: false,
+    resume: false,
+    models: true,
+    history: false,
+    approvals: false,
+  });
+  assert.equal("permissions" in magpieManifest, false, "Speculative A3 permissions key must not exist");
+  const magpieEntry = registry.plugins.find((p) => p.id === "magpie");
+  assert.ok(magpieEntry, "magpie must be registered in registry.json");
+  assert.equal(magpieEntry.category, "gateway");
+
+  const startLocalServer = (handler, host = "127.0.0.1") =>
+    new Promise((resolve, reject) => {
+      const server = http.createServer(handler);
+      server.once("error", reject);
+      server.listen(0, host, () => {
+        const addr = server.address();
+        const originHost = host.includes(":") ? `[${host}]` : host;
+        resolve({
+          server,
+          origin: `http://${originHost}:${addr.port}`,
+          close: () =>
+            new Promise((done) => {
+              server.closeAllConnections?.();
+              server.close(() => done());
+            }),
+        });
+      });
+    });
+
+  let primaryHits = 0;
+  let redirectTrapHits = 0;
+  let flip403Count = 0;
+  const primaryAuthHeaders = [];
+  const crossOriginAuthHeaders = [];
+  const ipv6AuthHeaders = [];
+
+  const primaryServer = await startLocalServer((req, res) => {
+    primaryHits += 1;
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    primaryAuthHeaders.push({
+      path: reqUrl.pathname,
+      authorization: req.headers.authorization,
+      apiKey: req.headers["x-api-key"],
+    });
+
+    if (reqUrl.pathname === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", version: "2.1.0" }));
+      return;
+    }
+    if (reqUrl.pathname === "/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "claude-opus-4-6",
+              display_name: "Claude Opus 4.6",
+              context_length: 200000,
+              max_output_tokens: 32000,
+              owned_by: "anthropic",
+            },
+            {
+              id: "gpt-4o-mini",
+              display_name: "GPT-4o Mini",
+              context_length: 128000,
+              owned_by: "openai",
+            },
+            {
+              id: "text-embedding-3-large",
+              owned_by: "openai",
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (reqUrl.pathname === "/forbidden") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "forbidden" }));
+      return;
+    }
+    if (reqUrl.pathname === "/flaky-403-then-ok") {
+      flip403Count += 1;
+      if (flip403Count === 1) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "forbidden" }));
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", version: "2.1.0" }));
+      }
+      return;
+    }
+    if (reqUrl.pathname === "/stall") {
+      // Intentionally leave connection open to verify timeout abort.
+      return;
+    }
+    if (reqUrl.pathname === "/redirect") {
+      res.writeHead(302, { Location: `${primaryServer.origin}/redirect-trap` });
+      res.end();
+      return;
+    }
+    if (reqUrl.pathname === "/redirect-trap") {
+      redirectTrapHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "trapped" }));
+      return;
+    }
+    if (reqUrl.pathname === "/oversized") {
+      // Stream > 512 KiB without Content-Length to verify streaming byte cap.
+      res.writeHead(200, { "Content-Type": "application/json" });
+      const chunk = Buffer.alloc(64 * 1024, "a");
+      for (let i = 0; i < 10; i += 1) {
+        res.write(chunk);
+      }
+      res.end();
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not_found" }));
+  });
+
+  const crossOriginServer = await startLocalServer((req, res) => {
+    crossOriginAuthHeaders.push({
+      path: req.url,
+      authorization: req.headers.authorization,
+      apiKey: req.headers["x-api-key"],
+    });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        data: [
+          {
+            id: "claude-sonnet-4-6",
+            display_name: "Claude Sonnet 4.6",
+            context_length: 200000,
+          },
+        ],
+      }),
+    );
+  });
+
+  const ipv6LoopbackServer = await startLocalServer((req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://[::1]");
+    ipv6AuthHeaders.push({
+      path: reqUrl.pathname,
+      authorization: req.headers.authorization,
+      apiKey: req.headers["x-api-key"],
+    });
+    if (reqUrl.pathname === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", version: "2.1.0-ipv6" }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not_found" }));
+  }, "::1");
+
+  try {
+    const cleanMagpieEnv = {
+      MAGPIE_ENABLED: "",
+      MAGPIE_BASE_URL: "",
+      MAGPIE_ENDPOINT: "",
+      MAGPIE_HEALTH_URL: "",
+      MAGPIE_MODELS_URL: "",
+      MAGPIE_API_KEY: "",
+      MAGPIE_AUTH_TOKEN: "",
+      MAGPIE_CREDENTIAL_ORIGIN: "",
+      MAGPIE_TIMEOUT_MS: "",
+      MAGPIE_MAX_BODY_BYTES: "",
+    };
+
+    // 5a. Disabled & unconfigured states must issue ZERO outbound HTTP requests
+    primaryHits = 0;
+    const [disProbe, disModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_ENABLED: "false",
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_API_KEY: "magpie-test-token",
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(disProbe.available, false);
+    assert.equal(disProbe.code, "disabled");
+    assert.deepEqual(disModels.models, []);
+    assert.equal(disModels.code, "disabled");
+    assert.equal(primaryHits, 0, "Disabled plugin must issue zero outbound HTTP requests");
+
+    const [uncProbe, uncModels] = await callAdapter(magpieDir, cleanMagpieEnv, [
+      ["agenthub/probe", {}],
+      ["agenthub/models", {}],
+    ]);
+    assert.equal(uncProbe.available, false);
+    assert.equal(uncProbe.code, "not_configured");
+    assert.deepEqual(uncModels.models, []);
+    assert.equal(uncModels.code, "not_configured");
+    assert.equal(primaryHits, 0, "Unconfigured plugin must issue zero outbound HTTP requests");
+
+    // 5b. Happy-path initialize, probe, models (capability tiering + route metadata), and session rejection
+    const happyResps = await callAdapterRaw(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_ENABLED: "true",
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_API_KEY: "magpie-test-token",
+        MAGPIE_ROUTE_ID: "magpie-local-fixture",
+      },
+      [
+        ["initialize", { protocolVersion: "1.0" }],
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+        ["session/new", { cwd: "/tmp" }],
+        ["session/load", { sessionId: "magpie_1" }],
+        ["session/prompt", { sessionId: "magpie_1", prompt: [{ text: "hi" }] }],
+      ],
+    );
+    const [mInitResp, mProbeResp, mModelsResp, mSessNew, mSessLoad, mSessPrompt] = happyResps;
+    assert.equal(mInitResp.result?.protocolVersion, "1.0");
+    assert.deepEqual(mInitResp.result?.capabilities, magpieManifest.capabilities);
+    assert.equal(mProbeResp.result?.available, true);
+    assert.equal(mProbeResp.result?.version, "2.1.0");
+    assert.equal(mProbeResp.result?.route?.route_id, "magpie-local-fixture");
+    assert.equal(mProbeResp.result?.route?.read_only, true);
+    assert.equal(mProbeResp.result?.route?.origin, primaryServer.origin);
+
+    const models = mModelsResp.result?.models || [];
+    assert.equal(models.length, 2, "Non-chat embedding model must be filtered out");
+    const opus = models.find((m) => m.id === "claude-opus-4-6");
+    const mini = models.find((m) => m.id === "gpt-4o-mini");
+    assert.ok(opus && mini);
+    assert.equal(opus.tier, "flagship");
+    assert.equal(opus.context_length, 200000);
+    assert.equal(opus.context_window_str, "200K");
+    assert.equal(opus.max_output_tokens, 32000);
+    assert.equal(opus.supports_reasoning, true);
+    assert.equal(opus.supports_tools, true);
+    assert.equal(opus.supports_vision, true);
+    assert.deepEqual(opus.input_modalities, ["text", "image"]);
+    assert.deepEqual(opus.output_modalities, ["text"]);
+    assert.equal(opus.route?.route_id, "magpie-local-fixture");
+    assert.equal(mini.tier, "fast");
+
+    // Same-origin requests must carry configured credentials
+    const healthAuth = primaryAuthHeaders.find((h) => h.path === "/health");
+    assert.equal(healthAuth?.authorization, "Bearer magpie-test-token");
+    assert.equal(healthAuth?.apiKey, "magpie-test-token");
+
+    // Session lifecycle RPCs must be rejected with -32601
+    assert.equal(mSessNew.error?.code, -32601);
+    assert.equal(mSessLoad.error?.code, -32601);
+    assert.equal(mSessPrompt.error?.code, -32601);
+
+    // 5c. HTTP 403 fail-closed & non-cached verification
+    const [forbidProbe, forbidModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/forbidden`,
+        MAGPIE_MODELS_URL: `${primaryServer.origin}/forbidden`,
+        MAGPIE_API_KEY: "magpie-test-token",
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(forbidProbe.available, false);
+    assert.equal(forbidProbe.code, "forbidden");
+    assert.equal(forbidProbe.status, 403);
+    assert.deepEqual(forbidModels.models, []);
+    assert.equal(forbidModels.code, "forbidden");
+    assert.equal(forbidModels.status, 403);
+
+    const [flaky1, flaky2] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/flaky-403-then-ok`,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/probe", {}],
+      ],
+    );
+    assert.equal(flaky1.available, false);
+    assert.equal(flaky1.status, 403);
+    assert.equal(flaky2.available, true, "HTTP 403 must not be cached across requests");
+
+    // 5d. Timeout abort on stalled responses
+    const [timeoutProbe] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/stall`,
+        MAGPIE_TIMEOUT_MS: "150",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(timeoutProbe.available, false);
+    assert.equal(timeoutProbe.code, "timeout");
+
+    // 5e. HTTP 3xx redirect rejection (never followed)
+    redirectTrapHits = 0;
+    const [redirProbe] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/redirect`,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(redirProbe.available, false);
+    assert.equal(redirProbe.code, "redirect_rejected");
+    assert.equal(redirProbe.status, 302);
+    assert.equal(redirectTrapHits, 0, "HTTP 3xx redirect target must never be contacted");
+
+    // 5f. Cross-origin credential stripping
+    const [crossModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_MODELS_URL: `${crossOriginServer.origin}/v1/models`,
+        MAGPIE_API_KEY: "magpie-test-token",
+      },
+      [["agenthub/models", {}]],
+    );
+    assert.equal(crossModels.models.length, 1);
+    assert.equal(crossOriginAuthHeaders.length, 1);
+    assert.equal(crossOriginAuthHeaders[0].authorization, undefined);
+    assert.equal(crossOriginAuthHeaders[0].apiKey, undefined);
+
+    // 5g. Response size cap enforcement (> 512 KiB default cap)
+    const [oversizedModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_MODELS_URL: `${primaryServer.origin}/oversized`,
+      },
+      [["agenthub/models", {}]],
+    );
+    assert.deepEqual(oversizedModels.models, []);
+    assert.equal(oversizedModels.code, "response_too_large");
+
+    // 5h. Cleartext public WAN HTTP must be rejected fail-closed without network traffic
+    const [insecureProbe] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: "http://example.com",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(insecureProbe.available, false);
+    assert.equal(insecureProbe.code, "insecure_url");
+
+    // 5i. MAGPIE_CREDENTIAL_ORIGIN scoping: unset vs valid different origin vs invalid non-empty
+    const {
+      loadMagpieConfig,
+      createReadOnlyHttpClient,
+      isSecureOrPrivateGatewayUrl,
+    } = await import(pathToFileURL(path.join(magpieDir, "adapter.mjs")).href);
+    const synthKey = "magpie-synthetic-credential-key";
+
+    // Group 1: MAGPIE_CREDENTIAL_ORIGIN omitted -> inherits base origin and sends credentials
+    const unsetCredCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: primaryServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.equal(unsetCredCfg.configError, null);
+    assert.equal(unsetCredCfg.credentialOrigin, primaryServer.origin);
+    primaryAuthHeaders.length = 0;
+    const unsetCredRes = await createReadOnlyHttpClient(unsetCredCfg).getJson(
+      unsetCredCfg.healthUrl,
+    );
+    assert.equal(unsetCredRes.ok, true);
+    assert.equal(unsetCredRes.credentialsStripped, false);
+    assert.equal(primaryAuthHeaders.length, 1);
+    assert.equal(primaryAuthHeaders[0].authorization, `Bearer ${synthKey}`);
+    assert.equal(primaryAuthHeaders[0].apiKey, synthKey);
+
+    // Group 2: Explicit valid different origin -> strips Authorization and x-api-key
+    const otherOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: primaryServer.origin,
+      MAGPIE_CREDENTIAL_ORIGIN: crossOriginServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.equal(otherOriginCfg.configError, null);
+    assert.equal(otherOriginCfg.credentialOrigin, crossOriginServer.origin);
+    primaryAuthHeaders.length = 0;
+    const otherOriginRes = await createReadOnlyHttpClient(otherOriginCfg).getJson(
+      otherOriginCfg.healthUrl,
+    );
+    assert.equal(otherOriginRes.ok, true);
+    assert.equal(otherOriginRes.credentialsStripped, true);
+    assert.equal(primaryAuthHeaders.length, 1);
+    assert.equal(primaryAuthHeaders[0].authorization, undefined);
+    assert.equal(primaryAuthHeaders[0].apiKey, undefined);
+
+    // Group 3: Explicit non-empty invalid origin -> never falls back to base origin, strips credentials, and RPCs fail closed with invalid_config
+    const badOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: primaryServer.origin,
+      MAGPIE_CREDENTIAL_ORIGIN: "bad-origin",
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.ok(
+      badOriginCfg.configError,
+      "Invalid MAGPIE_CREDENTIAL_ORIGIN must report configError",
+    );
+    assert.equal(
+      badOriginCfg.credentialOrigin,
+      "",
+      "Invalid MAGPIE_CREDENTIAL_ORIGIN must never fall back to base origin",
+    );
+    primaryAuthHeaders.length = 0;
+    const badOriginRes = await createReadOnlyHttpClient(badOriginCfg).getJson(
+      badOriginCfg.healthUrl,
+    );
+    assert.equal(badOriginRes.ok, true);
+    assert.equal(badOriginRes.credentialsStripped, true);
+    assert.equal(primaryAuthHeaders.length, 1);
+    assert.equal(primaryAuthHeaders[0].authorization, undefined);
+    assert.equal(primaryAuthHeaders[0].apiKey, undefined);
+
+    const hitsBeforeBadOriginRpc = primaryHits;
+    const [badOriginProbe, badOriginModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_CREDENTIAL_ORIGIN: "bad-origin",
+        MAGPIE_API_KEY: synthKey,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(badOriginProbe.available, false);
+    assert.equal(badOriginProbe.code, "invalid_config");
+    assert.ok(badOriginProbe.error);
+    assert.deepEqual(badOriginModels.models, []);
+    assert.equal(badOriginModels.code, "invalid_config");
+    assert.ok(badOriginModels.error);
+    assert.equal(
+      primaryHits,
+      hitsBeforeBadOriginRpc,
+      "Invalid MAGPIE_CREDENTIAL_ORIGIN RPCs must issue zero outbound HTTP requests",
+    );
+
+    // 5j. IPv6 loopback (http://[::1]:<port>) request & credential origin semantics
+    const ipv6HealthUrl = `${ipv6LoopbackServer.origin}/health`;
+    assert.equal(
+      isSecureOrPrivateGatewayUrl(ipv6HealthUrl),
+      true,
+      "IPv6 loopback URL must pass gateway URL check",
+    );
+    const ipv6SameOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: ipv6LoopbackServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.equal(ipv6SameOriginCfg.configError, null);
+    assert.equal(ipv6SameOriginCfg.credentialOrigin, ipv6LoopbackServer.origin);
+    ipv6AuthHeaders.length = 0;
+    const ipv6SameOriginRes = await createReadOnlyHttpClient(ipv6SameOriginCfg).getJson(
+      ipv6SameOriginCfg.healthUrl,
+    );
+    assert.equal(ipv6SameOriginRes.ok, true, `IPv6 loopback getJson failed: ${ipv6SameOriginRes.error}`);
+    assert.equal(ipv6SameOriginRes.status, 200);
+    assert.equal(ipv6SameOriginRes.credentialsStripped, false);
+    assert.equal(ipv6SameOriginRes.data?.status, "ok");
+    assert.equal(ipv6SameOriginRes.data?.version, "2.1.0-ipv6");
+    assert.equal(ipv6AuthHeaders.length, 1);
+    assert.equal(ipv6AuthHeaders[0].authorization, `Bearer ${synthKey}`);
+    assert.equal(ipv6AuthHeaders[0].apiKey, synthKey);
+
+    const ipv6CrossOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: ipv6LoopbackServer.origin,
+      MAGPIE_CREDENTIAL_ORIGIN: primaryServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    ipv6AuthHeaders.length = 0;
+    const ipv6CrossOriginRes = await createReadOnlyHttpClient(ipv6CrossOriginCfg).getJson(
+      ipv6CrossOriginCfg.healthUrl,
+    );
+    assert.equal(ipv6CrossOriginRes.ok, true);
+    assert.equal(ipv6CrossOriginRes.credentialsStripped, true);
+    assert.equal(ipv6AuthHeaders.length, 1);
+    assert.equal(ipv6AuthHeaders[0].authorization, undefined);
+    assert.equal(ipv6AuthHeaders[0].apiKey, undefined);
+
+    const [ipv6Probe] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: ipv6LoopbackServer.origin,
+        MAGPIE_API_KEY: synthKey,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ipv6Probe.available, true);
+    assert.equal(ipv6Probe.version, "2.1.0-ipv6");
+    assert.equal(ipv6Probe.route?.origin, ipv6LoopbackServer.origin);
+    assert.equal(ipv6Probe.route?.locality, "loopback");
+
+    console.log("PASS: magpie gateway plugin & local HTTP security harness tests");
+  } finally {
+    await primaryServer.close();
+    await crossOriginServer.close();
+    await ipv6LoopbackServer.close();
+  }
+
+  // 5b. GitHub Copilot CLI isolated fake-CLI tests (no real tokens or paid backend calls)
   const copilotEntry = registry.plugins.find((p) => p.id === "copilot_cli");
   assert.ok(copilotEntry, "copilot_cli must be registered in registry.json");
   assert.equal(copilotEntry.session_prefix, "copilot_");
@@ -2964,7 +3502,7 @@ rl.on("line", (line) => {
   const missingGrokPath = path.join(diagDir, "missing-grok-bin");
   const missingZcodePath = path.join(diagDir, "missing-zcode.cjs");
 
-  // 5a. Invalid override probes (missing path and directory path)
+  // 6a. Invalid override probes (missing path and directory path)
   const [gemProbeMissing] = await callAdapter(
     path.join(rootDir, "plugins/gemini-cli"),
     { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: missingGeminiPath },
@@ -3007,7 +3545,7 @@ rl.on("line", (line) => {
   assert.ok(zcodeProbeMissing.error.includes(missingZcodePath));
   console.log("PASS: invalid override probe diagnostics tests");
 
-  // 5b. grok-build resumable gating when grok is missing vs present
+  // 6b. grok-build resumable gating when grok is missing vs present
   const [grokDiscMissing] = await callAdapter(
     path.join(rootDir, "plugins/grok-build"),
     {
@@ -3039,7 +3577,7 @@ rl.on("line", (line) => {
   assert.equal(grokDiscPresent.sessions[0].resumable, true);
   console.log("PASS: grok_build resumable gating tests");
 
-  // 5c. Spawn EACCES handling (no uncaught crash; adapter stays responsive)
+  // 6c. Spawn EACCES handling (no uncaught crash; adapter stays responsive)
   if (process.platform !== "win32") {
     const nonExecFile = path.join(diagDir, "non-exec-bin");
     fs.writeFileSync(nonExecFile, "#!/bin/sh\necho should-not-run\n");
@@ -3095,7 +3633,7 @@ rl.on("line", (line) => {
     console.log("PASS: spawn EACCES handling tests");
   }
 
-  // 5d. Non-zero exit diagnostics: classify exit reason without leaking raw stderr
+  // 6d. Non-zero exit diagnostics: classify exit reason without leaking raw stderr
   const syntheticEmailMarker = "synthetic.user+diag@example.invalid";
   const syntheticPrivateNoteMarker = "PRIVATE_NOTE_CANARY_9f8e7d";
 
@@ -3182,7 +3720,7 @@ rl.on("line", (line) => {
   }
   console.log("PASS: non-zero exit sanitized diagnostics tests");
 
-  // 5e. Bounded request & prompt timeouts
+  // 6e. Bounded request & prompt timeouts
   const hangingScript = path.join(diagDir, "hang.mjs");
   fs.writeFileSync(hangingScript, `#!${process.execPath}\nsetInterval(() => {}, 60_000);\n`);
   if (process.platform !== "win32") fs.chmodSync(hangingScript, 0o755);
@@ -3235,7 +3773,7 @@ rl.on("line", (line) => {
   }
   console.log("PASS: bounded request and prompt timeout tests");
 
-  // 5f. Probe executability, non-zero exit, timeout, signal, and healthy control fixtures
+  // 6f. Probe executability, non-zero exit, timeout, signal, and healthy control fixtures
   if (process.platform !== "win32") {
     const probeNonExecFile = path.join(diagDir, "probe-non-exec");
     fs.writeFileSync(probeNonExecFile, "#!/bin/sh\necho 1.2.3\n");
@@ -3336,7 +3874,7 @@ rl.on("line", (line) => {
     console.log("PASS: probe executability, exit/signal/timeout, and healthy control tests");
   }
 
-  // 6. Helper to create isolated temporary plugin repositories under tmpHome
+  // 7. Helper to create isolated temporary plugin repositories under tmpHome
   const fixturesRoot = path.join(tmpHome, "registry-fixtures");
   fs.mkdirSync(fixturesRoot, { recursive: true });
   let fixtureSeq = 0;
