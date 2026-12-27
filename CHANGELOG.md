@@ -9,6 +9,7 @@
 
 ### Fixed & Improved
 
+- Improved `grok_build` (`plugins/grok-build/adapter.mjs`) `agenthub/history` loading to read `updates.jsonl` asynchronously from the file tail for the last 600 non-empty lines instead of synchronously reading the entire file, added tail-reading regression tests in `scripts/validate-plugins.mjs`, and refreshed `registry.json`.
 - **Adapter child-process and probe diagnostics (`gemini_cli`, `zcode`, `grok_build`)**:
   - Captured child `stderr` in bounded 4 KiB buffers for safe local error classification, attached child `error` and `close` handlers to prevent uncaught `EACCES`/`EPIPE` crashes, and replaced raw internal snake_case error codes with plain-language diagnostics including exit codes/signals, error categories, and recovery steps without echoing raw `stderr` into JSON-RPC responses.
   - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
