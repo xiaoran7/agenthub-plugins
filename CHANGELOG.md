@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added (P3 Magpie Usage Phase 1 — Merged-Contract Gate)
+
+- **独立只读 Magpie 用量模块 (`plugins/magpie/usage.mjs`)**：零第三方依赖（Node 24+ 内置 ESM），在不提前创建 `plugins/magpie/plugin.json` 或 `plugins/magpie/adapter.mjs`、保持 `registry.json` 与 `main` 字节级一致的前提下，实现全部 8 项 P3 对齐规则（脱敏输入守卫、`rejected`/`handed_on`/零 token 非失败行过滤、`served -> model -> req` 与 `cloud/`/`models/`/`[1m]` 模型归一化、缓存命中率与含长上下文阈值及零费率 `cache_write` 保留的分档 `cost_split` 计费、缺失配额显式 `unknown` 状态、精确六元组与 15 秒/会话跨源去重、显式时区偏移本地日切分桶、离线降级 `unknown` 结构化返回与多账号严格隔离）。
+- **离线合成对齐校验套件 (`scripts/validate-magpie-usage.mjs` + `scripts/validate-plugins.mjs`)**：使用内存与临时目录合成夹具验证上述 8 项能力及阶段二合并契约边界（阶段二 `adapter.mjs` / `plugin.json` 能力接入仍以 A1、P2、A5 合并至 `main` 为准入前提）。
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。

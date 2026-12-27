@@ -1,0 +1,741 @@
+import fs from "node:fs/promises";
+import {
+  calcCacheHitRatio,
+  calcCostSplit,
+  normalizeUsageModelName,
+  priceForModel,
+  resolveEffectiveModel,
+  toNonNegativeInt,
+} from "./pricing.mjs";
+
+export {
+  calcCacheHitRatio,
+  calcCostSplit,
+  normalizeUsageModelName,
+  priceForModel,
+  resolveEffectiveModel,
+};
+
+export const QUOTA_UNKNOWN = "unknown";
+export const CROSS_SOURCE_WINDOW_MS = 15_000;
+export const DAY_MS = 86_400_000;
+export const HOUR_MS = 3_600_000;
+
+export const ALLOWED_USAGE_FIELDS = Object.freeze(
+  new Set([
+    "rejected",
+    "handed_on",
+    "t",
+    "agent",
+    "status",
+    "err_type",
+    "err",
+    "served",
+    "model",
+    "req",
+    "in",
+    "input",
+    "out",
+    "output",
+    "cache_read",
+    "cache_write",
+    "ms",
+    "ttft_ms",
+    "session",
+    "native_session",
+    "provider",
+    "account",
+    "account_id",
+  ]),
+);
+
+export const ALLOWED_QUOTA_FIELDS = Object.freeze(
+  new Set([
+    "account",
+    "account_id",
+    "provider",
+    "plan",
+    "tier",
+    "status",
+    "remaining",
+    "limit",
+    "used",
+    "reset_at",
+    "window_seconds",
+    "unit",
+    "updated_at",
+    "degraded",
+    "reason",
+  ]),
+);
+
+const FORBIDDEN_FIELD_NAMES = new Set([
+  "prompt",
+  "prompts",
+  "system_prompt",
+  "user_prompt",
+  "messages",
+  "message",
+  "content",
+  "secret",
+  "secrets",
+  "token",
+  "tokens_raw",
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "auth_token",
+  "bearer",
+  "api_key",
+  "apikey",
+  "authorization",
+  "auth",
+  "cookie",
+  "cookies",
+  "password",
+  "passwd",
+  "credential",
+  "credentials",
+  "headers",
+  "raw_headers",
+  "request_headers",
+  "response_headers",
+  "raw_body",
+  "request_body",
+  "response_body",
+  "body",
+  "private_key",
+  "client_secret",
+]);
+
+const FORBIDDEN_KEY_PATTERN =
+  /(?:^|_|-)(?:prompt|secret|password|passwd|credential|cookie|authorization|bearer|apikey|api_key|access_token|refresh_token|id_token|auth_token|private_key|client_secret|raw_headers|request_headers|response_headers|raw_body|request_body|response_body)(?:$|_|-)/i;
+
+export class SanitizationError extends Error {
+  constructor(message, forbiddenFields = []) {
+    super(message);
+    this.name = "SanitizationError";
+    this.code = "UNSANITIZED_INPUT";
+    this.forbiddenFields = forbiddenFields;
+  }
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isForbiddenFieldName(key) {
+  const lower = String(key).trim().toLowerCase();
+  return FORBIDDEN_FIELD_NAMES.has(lower) || FORBIDDEN_KEY_PATTERN.test(lower);
+}
+
+function findForbiddenFields(value, prefix = "", depth = 0, seen = new Set()) {
+  if (depth > 8 || value === null || typeof value !== "object" || seen.has(value)) {
+    return [];
+  }
+  seen.add(value);
+  const hits = [];
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      hits.push(...findForbiddenFields(value[i], `${prefix}[${i}]`, depth + 1, seen));
+    }
+    return hits;
+  }
+  for (const [key, nested] of Object.entries(value)) {
+    const fieldPath = prefix ? `${prefix}.${key}` : key;
+    if (isForbiddenFieldName(key)) {
+      hits.push(fieldPath);
+    } else if (nested !== null && typeof nested === "object") {
+      hits.push(...findForbiddenFields(nested, fieldPath, depth + 1, seen));
+    }
+  }
+  return hits;
+}
+
+export function assertSanitizedPayload(payload, label = "payload") {
+  if (!isPlainObject(payload)) {
+    throw new SanitizationError(`Expected sanitized object for ${label}`, []);
+  }
+  const forbidden = findForbiddenFields(payload);
+  if (forbidden.length > 0) {
+    throw new SanitizationError(
+      `Rejected unsanitized ${label} containing forbidden field(s): ${forbidden.join(", ")}`,
+      forbidden,
+    );
+  }
+  return payload;
+}
+
+function sanitizeByAllowlist(raw, allowlist, label, options = {}) {
+  const mode = options.mode ?? "reject";
+  if (!isPlainObject(raw)) {
+    if (mode === "strip") return null;
+    throw new SanitizationError(`${label} must be a JSON object`, []);
+  }
+  if (mode === "reject") {
+    assertSanitizedPayload(raw, label);
+  }
+  const clean = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!allowlist.has(key) || isForbiddenFieldName(key)) continue;
+    if (value !== null && typeof value === "object") {
+      if (mode === "reject") {
+        throw new SanitizationError(`Nested object not allowed for sanitized field "${key}"`, [key]);
+      }
+      continue;
+    }
+    clean[key] = value;
+  }
+  return clean;
+}
+
+export function sanitizeUsageRow(raw, options = {}) {
+  return sanitizeByAllowlist(raw, ALLOWED_USAGE_FIELDS, "usage row", options);
+}
+
+export function sanitizeQuotaPayload(raw, options = {}) {
+  if (raw === null || raw === undefined) return null;
+  return sanitizeByAllowlist(raw, ALLOWED_QUOTA_FIELDS, "quota payload", options);
+}
+
+export function normalizeAccountId(raw) {
+  if (typeof raw !== "string") return "default";
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : "default";
+}
+
+export function normalizeAgentId(raw) {
+  const lower = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  switch (lower) {
+    case "claude":
+    case "claude_code":
+    case "claude-code":
+      return "claude_code";
+    case "claude-desktop":
+    case "claude_desktop":
+      return "claude_desktop";
+    case "codex":
+      return "codex";
+    case "gemini":
+    case "gemini-cli":
+    case "gemini_cli":
+      return "gemini_cli";
+    case "agy":
+    case "antigravity":
+      return "antigravity";
+    case "grok":
+    case "grok_build":
+      return "grok_build";
+    case "zcode":
+    case "opencode":
+      return "zcode";
+    default:
+      return "claude_code";
+  }
+}
+
+function parseTimestampMs(rawT) {
+  if (typeof rawT === "number" && Number.isFinite(rawT)) return Math.trunc(rawT);
+  if (typeof rawT === "string" && rawT.trim().length > 0) {
+    const parsed = Date.parse(rawT.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function finiteNonNegative(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+export function parseUsageRow(raw, options = {}) {
+  const sanitizationMode = options.sanitizationMode ?? "reject";
+  const modelPrices = options.modelPrices ?? null;
+  const defaultAccount = normalizeAccountId(options.account);
+
+  const clean = sanitizeUsageRow(raw, { mode: sanitizationMode });
+  if (!clean || clean.rejected === true || clean.handed_on === true) return null;
+
+  const t = parseTimestampMs(clean.t);
+  if (t === null) return null;
+
+  const agent = normalizeAgentId(clean.agent);
+  const status =
+    typeof clean.status === "number" && Number.isFinite(clean.status)
+      ? Math.trunc(clean.status)
+      : 200;
+  const errCandidate = nonEmptyString(clean.err_type) ?? nonEmptyString(clean.err);
+  const failed = status >= 400 || errCandidate !== null;
+
+  const normalizedModel = resolveEffectiveModel(clean);
+  if (normalizedModel.length === 0 && !failed) return null;
+
+  const input = toNonNegativeInt(clean.in ?? clean.input ?? 0);
+  const output = toNonNegativeInt(clean.out ?? clean.output ?? 0);
+  const cacheRead = toNonNegativeInt(clean.cache_read ?? 0);
+  const cacheWrite = toNonNegativeInt(clean.cache_write ?? 0);
+  if (!failed && input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) return null;
+
+  const durationMs =
+    typeof clean.ms === "number" && Number.isFinite(clean.ms) && clean.ms > 0
+      ? Math.trunc(clean.ms)
+      : null;
+  const ttftMs =
+    typeof clean.ttft_ms === "number" && Number.isFinite(clean.ttft_ms) && clean.ttft_ms > 0
+      ? Math.trunc(clean.ttft_ms)
+      : null;
+  const asked = durationMs !== null ? Math.max(0, t - durationMs) : t;
+  const session =
+    (typeof clean.session === "string" && clean.session.length > 0 ? clean.session : null) ??
+    (typeof clean.native_session === "string" && clean.native_session.length > 0
+      ? clean.native_session
+      : "gateway");
+
+  const rawProvider = nonEmptyString(clean.provider);
+  const provider =
+    rawProvider && rawProvider !== "session-unknown" ? rawProvider : QUOTA_UNKNOWN;
+
+  const account = normalizeAccountId(clean.account_id ?? clean.account ?? defaultAccount);
+  const error = failed ? (errCandidate ?? "http_error") : null;
+  const cost = failed
+    ? 0.0
+    : calcCostSplit(normalizedModel, input, output, cacheRead, cacheWrite, modelPrices);
+
+  return {
+    t,
+    asked,
+    account,
+    agent,
+    provider,
+    model: failed ? "" : normalizedModel,
+    session,
+    input,
+    output,
+    cache_read: cacheRead,
+    cache_write: cacheWrite,
+    duration_ms: durationMs,
+    ttft_ms: ttftMs,
+    error,
+    cost,
+    cache_hit_ratio: calcCacheHitRatio({ input, cache_read: cacheRead, cache_write: cacheWrite }),
+  };
+}
+
+export function parseUsageJsonl(text, options = {}) {
+  if (typeof text !== "string" || text.length === 0) return [];
+  const records = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const record = parseUsageRow(parsed, options);
+    if (record !== null) records.push(record);
+  }
+  return records;
+}
+
+export function summarizeQuotaState(rawQuota, options = {}) {
+  const degraded = Boolean(options.degraded || rawQuota?.degraded);
+  const reason = nonEmptyString(options.reason ?? rawQuota?.reason);
+  const defaultAccount = normalizeAccountId(options.account);
+
+  if (degraded || rawQuota === null || rawQuota === undefined) {
+    return {
+      account: defaultAccount,
+      provider: QUOTA_UNKNOWN,
+      plan: QUOTA_UNKNOWN,
+      status: degraded ? "degraded" : QUOTA_UNKNOWN,
+      degraded,
+      reason,
+      limit: QUOTA_UNKNOWN,
+      used: QUOTA_UNKNOWN,
+      remaining: QUOTA_UNKNOWN,
+      utilization: QUOTA_UNKNOWN,
+      reset_at: QUOTA_UNKNOWN,
+      window_seconds: QUOTA_UNKNOWN,
+      unit: QUOTA_UNKNOWN,
+    };
+  }
+
+  const clean = sanitizeQuotaPayload(rawQuota, { mode: options.sanitizationMode ?? "reject" });
+  const account = normalizeAccountId(clean.account_id ?? clean.account ?? defaultAccount);
+  const limitNum = finiteNonNegative(clean.limit);
+  let usedNum = finiteNonNegative(clean.used);
+  let remainingNum = finiteNonNegative(clean.remaining);
+
+  if (limitNum !== null && usedNum !== null && remainingNum === null) {
+    remainingNum = Math.max(0, limitNum - usedNum);
+  } else if (limitNum !== null && remainingNum !== null && usedNum === null) {
+    usedNum = Math.max(0, limitNum - remainingNum);
+  }
+
+  const utilization =
+    limitNum !== null && limitNum > 0 && usedNum !== null ? usedNum / limitNum : QUOTA_UNKNOWN;
+  const knownCoreCount = [limitNum, usedNum, remainingNum].filter((v) => v !== null).length;
+  const status =
+    nonEmptyString(clean.status) ??
+    (knownCoreCount === 3 ? "ok" : knownCoreCount > 0 ? "partial" : QUOTA_UNKNOWN);
+
+  return {
+    account,
+    provider: nonEmptyString(clean.provider) ?? QUOTA_UNKNOWN,
+    plan: nonEmptyString(clean.plan ?? clean.tier) ?? QUOTA_UNKNOWN,
+    status,
+    degraded: false,
+    reason,
+    limit: limitNum ?? QUOTA_UNKNOWN,
+    used: usedNum ?? QUOTA_UNKNOWN,
+    remaining: remainingNum ?? QUOTA_UNKNOWN,
+    utilization,
+    reset_at: nonEmptyString(clean.reset_at) ?? QUOTA_UNKNOWN,
+    window_seconds: finiteNonNegative(clean.window_seconds) ?? QUOTA_UNKNOWN,
+    unit: nonEmptyString(clean.unit) ?? QUOTA_UNKNOWN,
+  };
+}
+
+export function dedupeExactRecords(records) {
+  if (!Array.isArray(records)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const r of records) {
+    if (!r || typeof r !== "object") continue;
+    const key = `${normalizeAccountId(r.account)}\0${r.t}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}\0${r.cache_write}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+export function dedupeCrossSourceRecords(localRecords, gatewayRecords, options = {}) {
+  const windowMs =
+    typeof options.windowMs === "number" && Number.isFinite(options.windowMs) && options.windowMs >= 0
+      ? options.windowMs
+      : CROSS_SOURCE_WINDOW_MS;
+
+  const merged = Array.isArray(localRecords) ? [...localRecords] : [];
+  if (!Array.isArray(gatewayRecords) || gatewayRecords.length === 0) return merged;
+
+  const index = new Map();
+  const keyOf = (r) =>
+    `${normalizeAccountId(r.account)}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}`;
+
+  for (const local of merged) {
+    const key = keyOf(local);
+    const bucket = index.get(key);
+    const entry = { session: local.session ?? "", t: local.t };
+    if (bucket) bucket.push(entry);
+    else index.set(key, [entry]);
+  }
+
+  for (const gw of gatewayRecords) {
+    const key = keyOf(gw);
+    const entries = index.get(key);
+    const gwSession = typeof gw.session === "string" ? gw.session : "";
+    const matched =
+      entries !== undefined &&
+      entries.some(
+        (entry) =>
+          (gwSession.length > 0 && entry.session === gwSession) ||
+          Math.abs(entry.t - gw.t) <= windowMs,
+      );
+    if (!matched) {
+      const entry = { session: gwSession, t: gw.t };
+      if (entries) entries.push(entry);
+      else index.set(key, [entry]);
+      merged.push(gw);
+    }
+  }
+  return merged;
+}
+
+export function periodSinceMs(period, nowMs, tzOffsetMinutes = 0) {
+  if (period === "all" || period === null || period === undefined) return Number.NEGATIVE_INFINITY;
+  const offsetMs = Math.trunc(tzOffsetMinutes) * 60_000;
+  const localDayIndex = Math.floor((nowMs + offsetMs) / DAY_MS);
+  if (period === "today") return localDayIndex * DAY_MS - offsetMs;
+
+  let days = null;
+  if (period === "7d") days = 7;
+  else if (period === "30d") days = 30;
+  else if (typeof period === "object" && typeof period.days === "number" && period.days > 0) {
+    days = Math.trunc(period.days);
+  } else if (typeof period === "string" && /^\d+d$/.test(period)) {
+    days = Number.parseInt(period.slice(0, -1), 10);
+  }
+  if (days === null || days <= 0) return Number.NEGATIVE_INFINITY;
+  return (localDayIndex - days + 1) * DAY_MS - offsetMs;
+}
+
+export function bucketStartMs(tMs, bucket = "day", tzOffsetMinutes = 0) {
+  const offsetMs = Math.trunc(tzOffsetMinutes) * 60_000;
+  const local = tMs + offsetMs;
+  if (bucket === "hour") return Math.floor(local / HOUR_MS) * HOUR_MS - offsetMs;
+  if (bucket === "week") {
+    const dayIndex = Math.floor(local / DAY_MS);
+    const mondayIndex = dayIndex - ((((dayIndex + 3) % 7) + 7) % 7);
+    return mondayIndex * DAY_MS - offsetMs;
+  }
+  return Math.floor(local / DAY_MS) * DAY_MS - offsetMs;
+}
+
+export function localDayKey(tMs, tzOffsetMinutes = 0) {
+  const d = new Date(tMs + Math.trunc(tzOffsetMinutes) * 60_000);
+  const year = d.getUTCFullYear();
+  const month = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function bucketRecordsByLocalDay(records, options = {}) {
+  const tzOffsetMinutes = options.tzOffsetMinutes ?? 0;
+  const period = options.period ?? "all";
+  const nowMs = options.nowMs ?? Date.now();
+  const sinceMs = periodSinceMs(period, nowMs, tzOffsetMinutes);
+
+  const buckets = new Map();
+  for (const r of records) {
+    if (!r || typeof r.t !== "number" || r.t < sinceMs) continue;
+    const day = localDayKey(r.t, tzOffsetMinutes);
+    let agg = buckets.get(day);
+    if (!agg) {
+      agg = {
+        day,
+        start_ms: bucketStartMs(r.t, "day", tzOffsetMinutes),
+        calls: 0,
+        failed_calls: 0,
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        tokens: 0,
+        cost: 0,
+        cache_hit_ratio: null,
+      };
+      buckets.set(day, agg);
+    }
+    agg.calls += 1;
+    if (r.error) agg.failed_calls += 1;
+    agg.input += r.input;
+    agg.output += r.output;
+    agg.cache_read += r.cache_read;
+    agg.cache_write += r.cache_write;
+    agg.tokens += r.input + r.output + r.cache_read + r.cache_write;
+    agg.cost += r.cost;
+  }
+
+  return Array.from(buckets.values())
+    .sort((a, b) => a.start_ms - b.start_ms)
+    .map((agg) => ({ ...agg, cache_hit_ratio: calcCacheHitRatio(agg) }));
+}
+
+export async function readMagpieUsageSource(source, options = {}) {
+  const account = normalizeAccountId(options.account);
+  const sanitizationMode = options.sanitizationMode ?? "reject";
+  const modelPrices = options.modelPrices ?? null;
+
+  try {
+    let usageText = "";
+    let rawQuota = null;
+
+    if (typeof source === "function") {
+      const loaded = await source();
+      if (typeof loaded === "string") {
+        usageText = loaded;
+      } else if (isPlainObject(loaded)) {
+        if (Array.isArray(loaded.rows)) {
+          const parsedRows = loaded.rows
+            .map((row) => parseUsageRow(row, { account, sanitizationMode, modelPrices }))
+            .filter((row) => row !== null);
+          return {
+            status: "ok",
+            degraded: false,
+            availability: "online",
+            reason: null,
+            error_code: null,
+            account,
+            records: parsedRows,
+            quota: summarizeQuotaState(loaded.quota ?? null, { account, sanitizationMode }),
+          };
+        }
+        if (typeof loaded.usageJsonl === "string") usageText = loaded.usageJsonl;
+        rawQuota = loaded.quota ?? null;
+      }
+    } else if (isPlainObject(source)) {
+      if (typeof source.usagePath === "string") {
+        usageText = await fs.readFile(source.usagePath, "utf8");
+      }
+      if (typeof source.quotaPath === "string") {
+        try {
+          rawQuota = JSON.parse(await fs.readFile(source.quotaPath, "utf8"));
+        } catch (quotaErr) {
+          if (quotaErr?.code !== "ENOENT") throw quotaErr;
+          rawQuota = null;
+        }
+      }
+    } else if (typeof source === "string") {
+      usageText = await fs.readFile(source, "utf8");
+    } else {
+      throw Object.assign(new Error("Unsupported read-only usage source"), {
+        code: "INVALID_SOURCE",
+      });
+    }
+
+    return {
+      status: "ok",
+      degraded: false,
+      availability: "online",
+      reason: null,
+      error_code: null,
+      account,
+      records: parseUsageJsonl(usageText, { account, sanitizationMode, modelPrices }),
+      quota: summarizeQuotaState(rawQuota, { account, sanitizationMode }),
+    };
+  } catch (err) {
+    if (err instanceof SanitizationError) throw err;
+    const reason = err instanceof Error ? err.message : String(err);
+    const errorCode =
+      err && typeof err === "object" && typeof err.code === "string"
+        ? err.code
+        : "SOURCE_UNAVAILABLE";
+    return {
+      status: "degraded",
+      degraded: true,
+      availability: QUOTA_UNKNOWN,
+      reason,
+      error_code: errorCode,
+      account,
+      records: [],
+      quota: summarizeQuotaState(null, { account, degraded: true, reason }),
+    };
+  }
+}
+
+export function aggregateMagpieUsage(input = {}, options = {}) {
+  const tzOffsetMinutes = options.tzOffsetMinutes ?? 0;
+  const period = options.period ?? "all";
+  const nowMs = options.nowMs ?? Date.now();
+  const windowMs = options.windowMs ?? CROSS_SOURCE_WINDOW_MS;
+  const sinceMs = periodSinceMs(period, nowMs, tzOffsetMinutes);
+
+  const localByAccount = new Map();
+  const gatewayByAccount = new Map();
+  const quotaByAccount = new Map();
+  const accountIds = new Set();
+
+  const pushTo = (map, record) => {
+    const account = normalizeAccountId(record.account);
+    accountIds.add(account);
+    const list = map.get(account);
+    const copy = { ...record, account };
+    if (list) list.push(copy);
+    else map.set(account, [copy]);
+  };
+
+  for (const r of input.localRecords ?? []) pushTo(localByAccount, r);
+  for (const r of input.gatewayRecords ?? input.records ?? []) pushTo(gatewayByAccount, r);
+  for (const q of input.quotas ?? []) {
+    if (!q || typeof q !== "object") continue;
+    const summary =
+      typeof q.status === "string" &&
+      Object.prototype.hasOwnProperty.call(q, "utilization") &&
+      Object.prototype.hasOwnProperty.call(q, "degraded")
+        ? { ...q, account: normalizeAccountId(q.account) }
+        : summarizeQuotaState(q, { sanitizationMode: options.sanitizationMode ?? "reject" });
+    accountIds.add(summary.account);
+    quotaByAccount.set(summary.account, summary);
+  }
+
+  const accounts = {};
+  for (const accountId of Array.from(accountIds).sort()) {
+    const crossDeduped = dedupeCrossSourceRecords(
+      localByAccount.get(accountId) ?? [],
+      gatewayByAccount.get(accountId) ?? [],
+      { windowMs },
+    );
+    const exactDeduped = dedupeExactRecords(crossDeduped)
+      .filter((r) => r.t >= sinceMs)
+      .sort((a, b) => b.t - a.t);
+
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheRead = 0;
+    let cacheWrite = 0;
+    let cost = 0;
+    let failedCalls = 0;
+    const byModel = {};
+
+    for (const r of exactDeduped) {
+      inputTokens += r.input;
+      outputTokens += r.output;
+      cacheRead += r.cache_read;
+      cacheWrite += r.cache_write;
+      cost += r.cost;
+      if (r.error) failedCalls += 1;
+
+      const modelKey = r.model || QUOTA_UNKNOWN;
+      if (!byModel[modelKey]) {
+        byModel[modelKey] = {
+          calls: 0,
+          input: 0,
+          output: 0,
+          cache_read: 0,
+          cache_write: 0,
+          tokens: 0,
+          cost: 0,
+          cache_hit_ratio: null,
+        };
+      }
+      const mAgg = byModel[modelKey];
+      mAgg.calls += 1;
+      mAgg.input += r.input;
+      mAgg.output += r.output;
+      mAgg.cache_read += r.cache_read;
+      mAgg.cache_write += r.cache_write;
+      mAgg.tokens += r.input + r.output + r.cache_read + r.cache_write;
+      mAgg.cost += r.cost;
+    }
+
+    for (const mAgg of Object.values(byModel)) {
+      mAgg.cache_hit_ratio = calcCacheHitRatio(mAgg);
+    }
+
+    accounts[accountId] = {
+      account: accountId,
+      calls: exactDeduped.length,
+      failed_calls: failedCalls,
+      input: inputTokens,
+      output: outputTokens,
+      cache_read: cacheRead,
+      cache_write: cacheWrite,
+      tokens: inputTokens + outputTokens + cacheRead + cacheWrite,
+      cost,
+      cache_hit_ratio: calcCacheHitRatio({
+        input: inputTokens,
+        cache_read: cacheRead,
+        cache_write: cacheWrite,
+      }),
+      by_model: byModel,
+      daily_buckets: bucketRecordsByLocalDay(exactDeduped, { tzOffsetMinutes, period, nowMs }),
+      quota: quotaByAccount.get(accountId) ?? summarizeQuotaState(null, { account: accountId }),
+      records: exactDeduped,
+    };
+  }
+
+  return {
+    status: "ok",
+    degraded: false,
+    tz_offset_minutes: tzOffsetMinutes,
+    period,
+    accounts,
+  };
+}

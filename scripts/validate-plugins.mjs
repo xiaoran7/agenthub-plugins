@@ -7,6 +7,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { validateMagpieUsageParity } from "./validate-magpie-usage.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const registryPath = path.join(rootDir, "registry.json");
@@ -397,6 +398,9 @@ try {
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
   console.log("PASS: Windows .cmd npm shim resolver tests");
+
+  // 5. Magpie standalone usage module & 8-rule synthetic parity fixture suite
+  await validateMagpieUsageParity({ rootDir, tmpHome, registry });
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }
