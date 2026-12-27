@@ -4,6 +4,7 @@
 
 ### Added & Changed
 
+- Share Runner manifest checks across the registry, adapter contract and auditor. Reject unsafe environment overrides, malformed arguments and unknown v1 capabilities. Tools and gateways must explicitly disable launch and resume.
 - `magpie`: compile override prices once per JSONL or row batch. Exact model keys precede wildcards, and edits to a plain price table take effect on the next batch.
 - Validate all published manifest capabilities against the six Runner v1 keys. Keep adapter-specific features in RPC negotiation. Run each new adapter's isolated fixtures from the existing validation entry point.
 - `qoder_cli`: scan transcripts asynchronously with bounded concurrency, cache unchanged summaries, and verify session identity when reading a replaced transcript. Use fixed filesystem timestamps when testing the order of cached sessions.

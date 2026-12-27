@@ -30,9 +30,9 @@ const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
 
 function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
-  if (!raw) return fallbackMs;
+  if (!/^\d+$/.test(raw)) return fallbackMs;
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallbackMs;
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
 }
 
 function formatDuration(ms) {
@@ -206,6 +206,7 @@ function ensureVibeChild(cwd) {
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
+    if (childProc !== proc) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -300,11 +301,7 @@ function childRequest(method, params, cwd) {
           // ignore
         }
       } else if (!childInitialized && childProc === proc) {
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        forceKillChild(proc);
         resetChildState(proc, timeoutMsg);
       }
       reject(new Error(timeoutMsg));
@@ -450,6 +447,7 @@ async function handleRequest(msg) {
           const out = spawnSync(probeSpec.command, probeSpec.args, {
             encoding: "utf8",
             timeout: probeTimeoutMs,
+            killSignal: "SIGKILL",
             maxBuffer: 1024 * 1024,
             ...probeSpec.options,
           });

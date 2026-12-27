@@ -25,7 +25,7 @@ vibe-acp --version
   2. `PATH`
   3. `~/.local/bin`
   4. `~/.vibe/bin`
-- **Timeout configuration** (empty, non-numeric, or non-positive values fall back to defaults):
+- **Timeout configuration** (decimal integers from `1` to `2147483647` ms; invalid values use the defaults). Probes and stalled initialization are forcibly stopped even if the process ignores SIGTERM.
   - `VIBE_PROBE_TIMEOUT_MS`: `vibe-acp --version` probe timeout (default `2500` ms, `maxBuffer: 1 MiB`).
   - `VIBE_REQUEST_TIMEOUT_MS`: control RPC timeout for `initialize`, `session/new`, `session/load`, and `session/set_config_option` (default `30000` ms). If `initialize` times out before the child is ready, the wedged child is terminated and reset so subsequent requests recover cleanly.
   - `VIBE_PROMPT_TIMEOUT_MS`: `session/prompt` turn timeout (default `600000` ms). On timeout, the adapter forwards `session/cancel` with the native `sessionId` before rejecting.

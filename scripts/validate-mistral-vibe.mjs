@@ -928,6 +928,7 @@ rl.on("line", (line) => {
     fs.writeFileSync(
       slowProbeScript,
       `if (process.argv.includes("--version")) {
+  process.on("SIGTERM", () => {});
   setTimeout(() => {
     process.stdout.write("vibe-acp 3.2.9\\n");
     process.exit(0);
@@ -946,6 +947,7 @@ rl.on("line", (line) => {
       fs.chmodSync(slowProbeBin, 0o755);
     }
 
+    const probeStartedAt = Date.now();
     const [probeTimeoutRes] = await callAdapter(
       path.join(rootDir, "plugins/mistral-vibe"),
       {
@@ -960,8 +962,9 @@ rl.on("line", (line) => {
     assert.equal(probeTimeoutRes.available, false);
     assert.equal(probeTimeoutRes.binary_path, slowProbeBin);
     assert.match(probeTimeoutRes.error || "", /category=probe_timeout/);
+    assert.ok(Date.now() - probeStartedAt < 4500, "a probe ignoring SIGTERM must be killed before its 5s sleep completes");
 
-    for (const invalidVal of ["0", "-50", "not-a-number", ""]) {
+    for (const invalidVal of ["0", "-50", "not-a-number", "", "0.5", "2147483648"]) {
       const [fallbackProbeRes] = await callAdapter(
         path.join(rootDir, "plugins/mistral-vibe"),
         {
@@ -1100,6 +1103,10 @@ try {
 } catch {}
 state.spawns += 1;
 const mySpawn = state.spawns;
+if (mySpawn === 1) {
+  process.on("SIGTERM", () => {});
+  state.firstPid = process.pid;
+}
 fs.writeFileSync(stateFile, JSON.stringify(state));
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -1143,7 +1150,7 @@ rl.on("line", (line) => {
           VIBE_HOME: vibeHomeDir,
           VIBE_ACP_BIN: initTimeoutBin,
           INIT_TIMEOUT_STATE: initTimeoutStatePath,
-          VIBE_REQUEST_TIMEOUT_MS: "150",
+          VIBE_REQUEST_TIMEOUT_MS: "500",
         },
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -1186,6 +1193,7 @@ rl.on("line", (line) => {
 
         const st = JSON.parse(fs.readFileSync(initTimeoutStatePath, "utf8"));
         assert.equal(st.spawns, 2);
+        assert.throws(() => process.kill(st.firstPid, 0), { code: "ESRCH" });
       } finally {
         adapter.stdin.end();
         await new Promise((resolve) => {
