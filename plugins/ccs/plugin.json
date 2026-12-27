@@ -13,7 +13,6 @@
   "session_prefix": "ccs_",
   "icon": "icon.svg",
   "aliases": [
-    "claude_code_switch",
     "ccs_account"
   ],
   "runtime": {
