@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -10,8 +11,33 @@ const PLUGIN_VERSION = "1.0.0";
 const SESSION_PREFIX = "qoder_";
 const DEFAULT_CONFIG_DIR_NAME = ".qoder";
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const TRANSCRIPT_IO_CONCURRENCY = 16;
 const MISSING_BINARY_ERROR =
   "Qoder CLI not found. Install it with: npm install -g @qoder-ai/qodercli (or set QODER_BINARY)";
+
+// Lightweight metadata cache keyed by canonical file path -> { mtimeMs, size, meta }.
+const transcriptSummaryCache = new Map();
+// Index from native sessionId -> canonical transcript file path for O(1) lookups.
+const sessionPathIndex = new Map();
+
+async function runWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function isMissingPathError(err) {
+  return Boolean(err && (err.code === "ENOENT" || err.code === "ENOTDIR"));
+}
 
 function homeDir(env = process.env) {
   return env.USERPROFILE || env.HOME || os.homedir();
@@ -52,17 +78,18 @@ function isContainedPath(parentDir, targetPath) {
   return resolvedTarget.startsWith(prefix);
 }
 
-function resolveContainedTranscriptFile(projectsDir, projectDirName, nativeId) {
+async function resolveContainedTranscriptFile(projectsDir, projectDirName, nativeId, realProjectsDir = null) {
   if (!isValidNativeSessionId(nativeId)) return null;
   if (!projectDirName || projectDirName === "." || projectDirName === "..") return null;
   try {
-    const realProjectsDir = fs.realpathSync(projectsDir);
+    const effectiveRealProjectsDir = realProjectsDir || (await fsp.realpath(projectsDir));
     const candidate = path.resolve(projectsDir, projectDirName, `${nativeId}.jsonl`);
     if (!isContainedPath(projectsDir, candidate)) return null;
-    const realCandidate = fs.realpathSync(candidate);
-    if (!isContainedPath(realProjectsDir, realCandidate)) return null;
-    if (!fs.statSync(realCandidate).isFile()) return null;
-    return realCandidate;
+    const realCandidate = await fsp.realpath(candidate);
+    if (!isContainedPath(effectiveRealProjectsDir, realCandidate)) return null;
+    const stat = await fsp.stat(realCandidate);
+    if (!stat.isFile()) return null;
+    return { realPath: realCandidate, stat };
   } catch {
     return null;
   }
@@ -238,11 +265,14 @@ function nonEmptyTrimmed(value) {
   return value.trim();
 }
 
-function parseTranscriptMetadata(filePath, fallbackNativeId) {
+async function parseTranscriptMetadata(filePath, fallbackNativeId, stat = null) {
   let raw;
   try {
-    raw = fs.readFileSync(filePath, "utf8");
-  } catch {
+    raw = await fsp.readFile(filePath, "utf8");
+  } catch (err) {
+    if (isMissingPathError(err)) {
+      transcriptSummaryCache.delete(filePath);
+    }
     return null;
   }
 
@@ -259,10 +289,14 @@ function parseTranscriptMetadata(filePath, fallbackNativeId) {
   let cacheReadTokens = 0;
   let requests = 0;
   let lastMs = 0;
-  try {
-    lastMs = Math.floor(fs.statSync(filePath).mtimeMs || 0);
-  } catch {
-    lastMs = 0;
+  if (stat && typeof stat.mtimeMs === "number") {
+    lastMs = Math.floor(stat.mtimeMs || 0);
+  } else {
+    try {
+      lastMs = Math.floor((await fsp.stat(filePath)).mtimeMs || 0);
+    } catch {
+      lastMs = 0;
+    }
   }
 
   for (const line of raw.split(/\r?\n/)) {
@@ -335,64 +369,133 @@ function parseTranscriptMetadata(filePath, fallbackNativeId) {
   };
 }
 
-function discoverSessions() {
+export async function discoverSessions() {
   const projectsDir = path.join(resolveQoderConfigDir(), "projects");
-  if (!fs.existsSync(projectsDir)) return [];
   let realProjectsDir;
+  let projEntries;
   try {
-    if (!fs.statSync(projectsDir).isDirectory()) return [];
-    realProjectsDir = fs.realpathSync(projectsDir);
+    const projectsStat = await fsp.stat(projectsDir);
+    if (!projectsStat.isDirectory()) {
+      transcriptSummaryCache.clear();
+      sessionPathIndex.clear();
+      return [];
+    }
+    realProjectsDir = await fsp.realpath(projectsDir);
+    projEntries = await fsp.readdir(projectsDir, { withFileTypes: true });
   } catch {
+    transcriptSummaryCache.clear();
+    sessionPathIndex.clear();
     return [];
   }
 
   const binaryAvailable = Boolean(discoverQoderBinary());
-  const seen = new Map();
+  const candidateProjEntries = projEntries.filter(
+    (projEntry) => projEntry.isDirectory() || projEntry.isSymbolicLink(),
+  );
 
-  for (const projEntry of fs.readdirSync(projectsDir, { withFileTypes: true })) {
-    if (!projEntry.isDirectory() && !projEntry.isSymbolicLink()) continue;
-    const projPath = path.join(projectsDir, projEntry.name);
-    let realProjPath;
-    try {
-      realProjPath = fs.realpathSync(projPath);
-      if (!isContainedPath(realProjectsDir, realProjPath)) continue;
-      if (!fs.statSync(realProjPath).isDirectory()) continue;
-    } catch {
-      continue;
-    }
-
-    for (const fileEntry of fs.readdirSync(realProjPath, { withFileTypes: true })) {
-      if (!fileEntry.name.endsWith(".jsonl")) continue;
-      const fallbackId = fileEntry.name.slice(0, -".jsonl".length);
-      const safeFile = resolveContainedTranscriptFile(projectsDir, projEntry.name, fallbackId);
-      if (!safeFile) continue;
-
-      const meta = parseTranscriptMetadata(safeFile, fallbackId);
-      if (!meta) continue;
-
-      const prefixed = toPrefixedId(meta.nativeId);
-      const existing = seen.get(prefixed);
-      if (!existing || meta.lastMs >= (existing.last_activity_at_ms || 0)) {
-        seen.set(prefixed, {
-          id: prefixed,
-          cwd: meta.cwd,
-          title: meta.title,
-          model: meta.model,
-          ...(meta.totalTokens > 0
-            ? {
-                prompt_tokens: meta.inputTokens,
-                completion_tokens: meta.outputTokens,
-                total_tokens: meta.totalTokens,
-                cache_read_tokens: meta.cacheReadTokens,
-              }
-            : {}),
-          request_count: Math.max(1, meta.requests),
-          last_activity_at_ms: meta.lastMs,
-          resumable: binaryAvailable,
-          status: { type: "idle" },
-        });
+  const perProjectTasks = await runWithConcurrency(
+    candidateProjEntries,
+    TRANSCRIPT_IO_CONCURRENCY,
+    async (projEntry) => {
+      const projPath = path.join(projectsDir, projEntry.name);
+      let realProjPath;
+      let fileEntries;
+      try {
+        realProjPath = await fsp.realpath(projPath);
+        if (!isContainedPath(realProjectsDir, realProjPath)) return [];
+        if (!(await fsp.stat(realProjPath)).isDirectory()) return [];
+        fileEntries = await fsp.readdir(realProjPath, { withFileTypes: true });
+      } catch {
+        return [];
       }
+
+      const tasks = [];
+      for (const fileEntry of fileEntries) {
+        if (!fileEntry.name.endsWith(".jsonl")) continue;
+        const fallbackId = fileEntry.name.slice(0, -".jsonl".length);
+        tasks.push({ projDirName: projEntry.name, fallbackId });
+      }
+      return tasks;
+    },
+  );
+
+  const fileTasks = perProjectTasks.flat();
+  const seenPaths = new Set();
+
+  const scanned = await runWithConcurrency(
+    fileTasks,
+    TRANSCRIPT_IO_CONCURRENCY,
+    async ({ projDirName, fallbackId }) => {
+      const resolved = await resolveContainedTranscriptFile(
+        projectsDir,
+        projDirName,
+        fallbackId,
+        realProjectsDir,
+      );
+      if (!resolved) return null;
+
+      const { realPath, stat } = resolved;
+      seenPaths.add(realPath);
+
+      const cached = transcriptSummaryCache.get(realPath);
+      let meta;
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        meta = cached.meta;
+      } else {
+        meta = await parseTranscriptMetadata(realPath, fallbackId, stat);
+        if (meta) {
+          transcriptSummaryCache.set(realPath, { mtimeMs: stat.mtimeMs, size: stat.size, meta });
+        } else {
+          transcriptSummaryCache.delete(realPath);
+        }
+      }
+      if (!meta) return null;
+      return { realPath, meta };
+    },
+  );
+
+  const seen = new Map();
+  const nextIndex = new Map();
+  for (const entry of scanned) {
+    if (!entry) continue;
+    const { realPath, meta } = entry;
+    const prefixed = toPrefixedId(meta.nativeId);
+    const existing = seen.get(prefixed);
+    if (!existing || meta.lastMs >= (existing.last_activity_at_ms || 0)) {
+      seen.set(prefixed, {
+        id: prefixed,
+        cwd: meta.cwd,
+        title: meta.title,
+        model: meta.model,
+        ...(meta.totalTokens > 0
+          ? {
+              prompt_tokens: meta.inputTokens,
+              completion_tokens: meta.outputTokens,
+              total_tokens: meta.totalTokens,
+              cache_read_tokens: meta.cacheReadTokens,
+            }
+          : {}),
+        request_count: Math.max(1, meta.requests),
+        last_activity_at_ms: meta.lastMs,
+        resumable: binaryAvailable,
+        status: { type: "idle" },
+      });
+      nextIndex.set(meta.nativeId, realPath);
     }
+  }
+
+  for (const cachedPath of transcriptSummaryCache.keys()) {
+    if (!seenPaths.has(cachedPath)) {
+      transcriptSummaryCache.delete(cachedPath);
+    }
+  }
+  for (const sid of sessionPathIndex.keys()) {
+    if (!nextIndex.has(sid)) {
+      sessionPathIndex.delete(sid);
+    }
+  }
+  for (const [sid, realPath] of nextIndex.entries()) {
+    sessionPathIndex.set(sid, realPath);
   }
 
   return Array.from(seen.values())
@@ -400,28 +503,80 @@ function discoverSessions() {
     .slice(0, 200);
 }
 
-function findTranscriptFile(nativeId) {
+async function findTranscriptFile(nativeId) {
   if (!isValidNativeSessionId(nativeId)) return null;
   const projectsDir = path.join(resolveQoderConfigDir(), "projects");
-  if (!fs.existsSync(projectsDir)) return null;
+  let realProjectsDir;
   try {
-    if (!fs.statSync(projectsDir).isDirectory()) return null;
+    const projectsStat = await fsp.stat(projectsDir);
+    if (!projectsStat.isDirectory()) return null;
+    realProjectsDir = await fsp.realpath(projectsDir);
   } catch {
     return null;
   }
 
-  for (const projEntry of fs.readdirSync(projectsDir, { withFileTypes: true })) {
-    if (!projEntry.isDirectory()) continue;
-    const candidate = resolveContainedTranscriptFile(projectsDir, projEntry.name, nativeId);
-    if (candidate) return candidate;
+  const indexedPath = sessionPathIndex.get(nativeId);
+  if (indexedPath) {
+    try {
+      const realCandidate = await fsp.realpath(indexedPath);
+      if (isContainedPath(realProjectsDir, realCandidate)) {
+        const stat = await fsp.stat(realCandidate);
+        if (stat.isFile()) {
+          if (realCandidate !== indexedPath) {
+            sessionPathIndex.set(nativeId, realCandidate);
+          }
+          return { realPath: realCandidate, stat };
+        }
+      }
+      if (sessionPathIndex.get(nativeId) === indexedPath) {
+        sessionPathIndex.delete(nativeId);
+      }
+    } catch (err) {
+      if (isMissingPathError(err)) {
+        transcriptSummaryCache.delete(indexedPath);
+        if (sessionPathIndex.get(nativeId) === indexedPath) {
+          sessionPathIndex.delete(nativeId);
+        }
+      }
+    }
   }
-  return null;
+
+  let projEntries;
+  try {
+    projEntries = await fsp.readdir(projectsDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const dirNames = projEntries
+    .filter((projEntry) => projEntry.isDirectory() || projEntry.isSymbolicLink())
+    .map((projEntry) => projEntry.name);
+  const matches = await runWithConcurrency(dirNames, TRANSCRIPT_IO_CONCURRENCY, (projDirName) =>
+    resolveContainedTranscriptFile(projectsDir, projDirName, nativeId, realProjectsDir),
+  );
+  const found = matches.find(Boolean) || null;
+  if (found) {
+    sessionPathIndex.set(nativeId, found.realPath);
+  }
+  return found;
 }
 
-function findSessionCwd(nativeId) {
-  const filePath = findTranscriptFile(nativeId);
-  if (!filePath) return null;
-  const meta = parseTranscriptMetadata(filePath, nativeId);
+export async function findSessionCwd(nativeId) {
+  const found = await findTranscriptFile(nativeId);
+  if (!found) return null;
+  const { realPath, stat } = found;
+  const cached = transcriptSummaryCache.get(realPath);
+  let meta;
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    meta = cached.meta;
+  } else {
+    meta = await parseTranscriptMetadata(realPath, nativeId, stat);
+    if (meta) {
+      transcriptSummaryCache.set(realPath, { mtimeMs: stat.mtimeMs, size: stat.size, meta });
+    } else {
+      transcriptSummaryCache.delete(realPath);
+    }
+  }
   return meta?.cwd && meta.cwd !== "." ? meta.cwd : null;
 }
 
@@ -438,16 +593,22 @@ function formatToolOutput(content) {
   return "";
 }
 
-function loadHistory(sessionId) {
+export async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
   if (!isValidNativeSessionId(nativeId)) return [];
-  const transcriptPath = findTranscriptFile(nativeId);
-  if (!transcriptPath) return [];
+  const found = await findTranscriptFile(nativeId);
+  if (!found) return [];
 
   let raw;
   try {
-    raw = fs.readFileSync(transcriptPath, "utf8");
-  } catch {
+    raw = await fsp.readFile(found.realPath, "utf8");
+  } catch (err) {
+    if (isMissingPathError(err)) {
+      transcriptSummaryCache.delete(found.realPath);
+      if (sessionPathIndex.get(nativeId) === found.realPath) {
+        sessionPathIndex.delete(nativeId);
+      }
+    }
     return [];
   }
 
@@ -785,7 +946,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/discover": {
-        sendResult(id, { sessions: discoverSessions() });
+        sendResult(id, { sessions: await discoverSessions() });
         break;
       }
       case "agenthub/models": {
@@ -794,7 +955,7 @@ async function handleRequest(msg) {
       }
       case "agenthub/history": {
         const sid = typeof params?.sessionId === "string" ? params.sessionId : "";
-        sendResult(id, { items: loadHistory(sid) });
+        sendResult(id, { items: await loadHistory(sid) });
         break;
       }
       case "session/new": {
@@ -817,7 +978,7 @@ async function handleRequest(msg) {
         await ensureChildInit();
         const cwd =
           (typeof params?.cwd === "string" && params.cwd.trim()) ||
-          findSessionCwd(nativeId) ||
+          (await findSessionCwd(nativeId)) ||
           ".";
         const nextParams = {
           ...params,

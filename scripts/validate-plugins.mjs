@@ -3413,6 +3413,260 @@ rl.on("line", (line) => {
   } finally {
     cancelAdapter.kill();
   }
+
+  // 5h. Async transcript cache reuse, invalidation, indexed move fallback, containment, EIO, and concurrent RPC responsiveness
+  const qCacheRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-qoder-cache-"));
+  const qOtherConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-qoder-other-"));
+  const prevQoderConfigDir = process.env.QODER_CONFIG_DIR;
+  const origQoderReadFile = fs.promises.readFile;
+  try {
+    const projA = path.join(qCacheRoot, "projects", "proj-a");
+    const projB = path.join(qCacheRoot, "projects", "proj-b");
+    fs.mkdirSync(projA, { recursive: true });
+    fs.mkdirSync(projB, { recursive: true });
+    fs.mkdirSync(path.join(qOtherConfigDir, "projects"), { recursive: true });
+
+    const qFile1 = path.join(projA, "qcache_1.jsonl");
+    const qFile2 = path.join(projA, "qcache_2.jsonl");
+    const qFile1Moved = path.join(projB, "qcache_1.jsonl");
+    const qOutsideCanary = path.join(qOtherConfigDir, "outside-canary.jsonl");
+
+    fs.writeFileSync(
+      qFile1,
+      [
+        JSON.stringify({
+          type: "user",
+          sessionId: "qcache_1",
+          cwd: "/workspace/alpha",
+          timestamp: "2026-12-26T12:00:00.000Z",
+          message: { role: "user", content: "initial prompt 1" },
+        }),
+        JSON.stringify({ customTitle: "Cache Title V1" }),
+      ].join("\n") + "\n",
+    );
+    fs.writeFileSync(
+      qFile2,
+      JSON.stringify({
+        type: "user",
+        sessionId: "qcache_2",
+        cwd: "/workspace/beta",
+        timestamp: "2026-12-26T11:00:00.000Z",
+        message: { role: "user", content: "initial prompt 2" },
+      }) + "\n",
+    );
+    fs.writeFileSync(
+      qOutsideCanary,
+      JSON.stringify({
+        type: "user",
+        sessionId: "qcache_2",
+        cwd: "/canary/escaped",
+        timestamp: "2026-12-26T13:00:00.000Z",
+        message: { role: "user", content: "ESCAPED_CANARY_HISTORY" },
+      }) + "\n",
+    );
+
+    const {
+      discoverSessions: qoderDiscoverSessions,
+      loadHistory: qoderLoadHistory,
+      findSessionCwd: qoderFindSessionCwd,
+    } = await import(pathToFileURL(path.join(rootDir, "plugins/qoder-cli/adapter.mjs")).href);
+
+    process.env.QODER_CONFIG_DIR = qCacheRoot;
+    const realQFile1 = fs.realpathSync(qFile1);
+    const realQFile2 = fs.realpathSync(qFile2);
+
+    const qReadCounts = new Map();
+    const qFailOnce = new Set();
+    fs.promises.readFile = async function patchedQoderReadFile(filePath, ...rest) {
+      const key = String(filePath);
+      qReadCounts.set(key, (qReadCounts.get(key) || 0) + 1);
+      if (qFailOnce.has(key)) {
+        qFailOnce.delete(key);
+        const err = new Error("transient qoder read failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origQoderReadFile.call(this, filePath, ...rest);
+    };
+
+    // Cold discover reads both files once
+    const disc1 = await qoderDiscoverSessions();
+    assert.equal(disc1.length, 2);
+    assert.equal(disc1[0].id, "qoder_qcache_1");
+    assert.equal(disc1[0].title, "Cache Title V1");
+    assert.equal(qReadCounts.get(realQFile1), 1);
+    assert.equal(qReadCounts.get(realQFile2), 1);
+
+    // Warm discover hits metadata cache with 0 additional reads
+    const disc2 = await qoderDiscoverSessions();
+    assert.equal(disc2.length, 2);
+    assert.equal(qReadCounts.get(realQFile1), 1);
+    assert.equal(qReadCounts.get(realQFile2), 1);
+
+    // findSessionCwd uses sessionPathIndex + transcriptSummaryCache without re-reading
+    assert.equal(await qoderFindSessionCwd("qcache_1"), "/workspace/alpha");
+    assert.equal(qReadCounts.get(realQFile1), 1);
+
+    // Config-dir switch containment: indexed path from qCacheRoot must NOT be returned under qOtherConfigDir
+    process.env.QODER_CONFIG_DIR = qOtherConfigDir;
+    assert.deepEqual(await qoderLoadHistory("qoder_qcache_1"), []);
+    assert.equal(await qoderFindSessionCwd("qcache_1"), null);
+    process.env.QODER_CONFIG_DIR = qCacheRoot;
+    await qoderDiscoverSessions();
+
+    // Modifying qFile1 invalidates only qFile1 in cache
+    fs.writeFileSync(
+      qFile1,
+      [
+        JSON.stringify({
+          type: "user",
+          sessionId: "qcache_1",
+          cwd: "/workspace/alpha-updated",
+          timestamp: "2026-12-26T12:05:00.000Z",
+          message: { role: "user", content: "updated prompt 1" },
+        }),
+        JSON.stringify({ customTitle: "Cache Title V2 Updated" }),
+      ].join("\n") + "\n",
+    );
+    const disc3 = await qoderDiscoverSessions();
+    assert.equal(disc3.find((s) => s.id === "qoder_qcache_1")?.title, "Cache Title V2 Updated");
+    assert.equal(qReadCounts.get(realQFile1), 2);
+    assert.equal(qReadCounts.get(realQFile2), 1);
+    assert.equal(await qoderFindSessionCwd("qcache_1"), "/workspace/alpha-updated");
+    assert.equal(qReadCounts.get(realQFile1), 2);
+
+    // Moving qFile1 from proj-a to proj-b: indexed loadHistory evicts stale path and falls back to scan
+    fs.renameSync(qFile1, qFile1Moved);
+    const movedHist = await qoderLoadHistory("qoder_qcache_1");
+    assert.deepEqual(movedHist, [{ id: "qoder_hist_1", type: "userMessage", text: "updated prompt 1" }]);
+    assert.equal(await qoderFindSessionCwd("qcache_1"), "/workspace/alpha-updated");
+
+    // Replacing previously indexed qFile2 with an outside symlink must be rejected by containment check
+    fs.unlinkSync(qFile2);
+    let qReplaceSymCreated = false;
+    try {
+      fs.symlinkSync(qOutsideCanary, qFile2);
+      qReplaceSymCreated = true;
+    } catch {
+      // Symlinks may require elevated privileges on Windows
+    }
+    if (qReplaceSymCreated) {
+      assert.deepEqual(await qoderLoadHistory("qoder_qcache_2"), []);
+      assert.equal(await qoderFindSessionCwd("qcache_2"), null);
+      const discAfterSym = await qoderDiscoverSessions();
+      assert.equal(discAfterSym.some((s) => s.id === "qoder_qcache_2"), false);
+    }
+
+    // Deleting moved qFile1 prunes it from discovery and returns empty history
+    fs.unlinkSync(qFile1Moved);
+    const discAfterDel = await qoderDiscoverSessions();
+    assert.equal(discAfterDel.length, 0);
+    assert.deepEqual(await qoderLoadHistory("qoder_qcache_1"), []);
+
+    // Transient EIO during discoverSessions must not poison transcriptSummaryCache
+    const qRetryFile = path.join(projB, "qcache_retry.jsonl");
+    fs.writeFileSync(
+      qRetryFile,
+      JSON.stringify({
+        type: "user",
+        sessionId: "qcache_retry",
+        cwd: "/workspace/retry",
+        timestamp: "2026-12-26T12:10:00.000Z",
+        message: { role: "user", content: "recovered after EIO" },
+      }) + "\n",
+    );
+    const realQRetryFile = fs.realpathSync(qRetryFile);
+    qReadCounts.clear();
+    qFailOnce.add(realQRetryFile);
+
+    const discEio = await qoderDiscoverSessions();
+    assert.equal(discEio.some((s) => s.id === "qoder_qcache_retry"), false);
+    assert.equal(qReadCounts.get(realQRetryFile), 1);
+
+    const discRecovered = await qoderDiscoverSessions();
+    assert.equal(
+      discRecovered.find((s) => s.id === "qoder_qcache_retry")?.title,
+      "recovered after EIO",
+    );
+    assert.equal(qReadCounts.get(realQRetryFile), 2);
+
+    // Subsequent discover hits cache
+    const discCachedAfterRecovery = await qoderDiscoverSessions();
+    assert.equal(discCachedAfterRecovery.length, 1);
+    assert.equal(qReadCounts.get(realQRetryFile), 2);
+  } finally {
+    fs.promises.readFile = origQoderReadFile;
+    if (prevQoderConfigDir === undefined) delete process.env.QODER_CONFIG_DIR;
+    else process.env.QODER_CONFIG_DIR = prevQoderConfigDir;
+    fs.rmSync(qCacheRoot, { recursive: true, force: true });
+    fs.rmSync(qOtherConfigDir, { recursive: true, force: true });
+  }
+
+  // Concurrent RPC responsiveness: agenthub/models must not stall behind a multi-transcript cold agenthub/discover
+  const qConcRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-qoder-conc-"));
+  try {
+    const qPad = "q".repeat(3000);
+    for (let p = 0; p < 5; p += 1) {
+      const pDir = path.join(qConcRoot, "projects", `proj_${p}`);
+      fs.mkdirSync(pDir, { recursive: true });
+      for (let i = 0; i < 10; i += 1) {
+        const idx = p * 10 + i;
+        const lines = Array.from({ length: 12 }, (_, t) => [
+          JSON.stringify({
+            type: "user",
+            sessionId: `qconc_${idx}`,
+            cwd: `/tmp/qconc_${p}`,
+            timestamp: "2026-12-26T10:00:00.000Z",
+            message: { role: "user", content: `prompt ${idx}-${t} ${qPad}` },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            sessionId: `qconc_${idx}`,
+            cwd: `/tmp/qconc_${p}`,
+            timestamp: "2026-12-26T10:00:01.000Z",
+            message: {
+              role: "assistant",
+              model: "qoder-pro",
+              usage: { input_tokens: 50, output_tokens: 20, cache_read_input_tokens: 5 },
+              content: [{ type: "text", text: `reply ${idx}-${t} ${qPad}` }],
+            },
+          }),
+        ]).flat();
+        fs.writeFileSync(path.join(pDir, `qconc_${idx}.jsonl`), lines.join("\n") + "\n");
+      }
+    }
+
+    const qConcSession = startAdapterSession(path.join(rootDir, "plugins/qoder-cli"), {
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      PATH: "",
+      QODER_CONFIG_DIR: qConcRoot,
+    });
+    try {
+      await qConcSession.rpc("initialize", { protocolVersion: 1 });
+      const completionOrder = [];
+      const discP = qConcSession.rpc("agenthub/discover", {}).then((res) => {
+        completionOrder.push("discover");
+        return res;
+      });
+      const modelsP = qConcSession.rpc("agenthub/models", {}).then((res) => {
+        completionOrder.push("models");
+        return res;
+      });
+      const [concDisc, concModels] = await Promise.all([discP, modelsP]);
+      assert.equal(concDisc.sessions.length, 50);
+      assert.deepEqual(concModels.models, []);
+      assert.equal(
+        completionOrder[0],
+        "models",
+        `Expected concurrent agenthub/models to complete before cold discover, got order: ${completionOrder.join(" -> ")}`,
+      );
+    } finally {
+      qConcSession.close();
+    }
+  } finally {
+    fs.rmSync(qConcRoot, { recursive: true, force: true });
+  }
   console.log("PASS: qoder_cli ACP plugin fixture, lifecycle & Windows shim tests");
 
   // 7. DSH ACP (dsh_acp) isolated fake-CLI tests
