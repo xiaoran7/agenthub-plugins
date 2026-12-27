@@ -6,6 +6,14 @@
 
 - **独立零依赖插件清单与 RPC 契约审计脚本**：新增 `scripts/check-plugin-manifests.mjs`，支持仓库全量审计、单插件目录审计（`--dir <pluginDir>`）与隔离临时目录自测（`--self-test`）；单遍收集全部错误并按 `<file>:<field> - <reason>. Fix: <hint>` 格式输出，覆盖重复插件 ID、跨插件别名/会话前缀碰撞、AgentHub Runner 标识符/路径/符号链接与 `registry.json` 哈希字节数一致性、运行时 `runtime.env`（键名/字符串值及禁用键）/Node 参数与入口/图标文件安全校验，以及最小隔离运行环境与临时目录下的实时 stdio `initialize` 与 `agenthub/*` 能力契约探测（不继承宿主无关环境变量、屏蔽子进程原始 `stderr`，并包含合成标记不下传自测断言）；并接入 `.github/workflows/ci.yml`、`.githooks/pre-commit` 与 `AGENTS.md`。
 
+### Fixed & Improved
+
+- **Adapter child-process and probe diagnostics (`gemini_cli`, `zcode`, `grok_build`)**:
+  - Captured child `stderr` in bounded 4 KiB buffers for safe local error classification, attached child `error` and `close` handlers to prevent uncaught `EACCES`/`EPIPE` crashes, and replaced raw internal snake_case error codes with plain-language diagnostics including exit codes/signals, error categories, and recovery steps without echoing raw `stderr` into JSON-RPC responses.
+  - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
+  - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
+  - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
+
 ### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
 
 - **零依赖注册表契约模块 (`scripts/registry-contract.mjs`)**：提取与 AgentHub Runner 对齐的纯校验函数，校验 `category`（`agent` / `gateway` / `tool`，缺省兼容 `"agent"`）、分类与能力一致性（`tool` / `gateway` 强制显式声明 `capabilities.launch: false` 与 `capabilities.resume: false`）、`version` / `min_runner_version` SemVer、原生保留 ID 与前缀/别名、`runtime`（`acp` 协议、`node` 入口安全相对路径、16 项禁用环境变量与 10 项禁用 Node 参数及其 `=` 变体）。
