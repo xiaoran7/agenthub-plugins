@@ -1,0 +1,57 @@
+# OpenClaw ACP Plugin for AgentHub
+
+Official zero-dependency ACP (Agent Client Protocol) bridge plugin connecting [AgentHub](https://github.com/xiaoran7/agenthub) (`>= 2.8.0`) to a user's already-configured local [OpenClaw](https://github.com/openclaw/openclaw) (`v2026.12.21`) Gateway via `openclaw acp`.
+
+## How It Works
+
+- Spawns `openclaw acp` over stdio with `OPENCLAW_HIDE_BANNER=1` and `OPENCLAW_SUPPRESS_NOTES=1` so stdout carries clean ACP JSON-RPC 2.0 frames while diagnostics stay on stderr.
+- Bridges strictly to your existing local OpenClaw Gateway. It **never** opens listening network ports, never starts the Gateway daemon on its own, and never modifies OpenClaw Gateway configuration files.
+- Normalizes relative `cwd` paths via `path.resolve(...)` on `session/new`, `session/load`, `session/resume`, and `session/list`, and forces `mcpServers: []` on session creation and load calls (matching OpenClaw `v2026.12.21` ACP translator requirements).
+- Prefixes session IDs with `openclaw_` for AgentHub routing and strips the prefix when forwarding upstream.
+
+## Prerequisites & Setup
+
+1. Install OpenClaw (`v2026.12.21` or compatible) so `openclaw` is available in `PATH`, `~/.local/bin`, `~/.openclaw/bin`, or `%USERPROFILE%\AppData\Roaming\npm\openclaw.cmd`.
+   - You can also point directly to a binary using the `OPENCLAW_BINARY` environment variable.
+2. Ensure your local OpenClaw Gateway is configured and running before launching or prompting sessions.
+
+## Capabilities
+
+| Capability | Supported | Notes |
+| --- | --- | --- |
+| `discover` | Yes | Bridges `agenthub/discover` to upstream `session/list` with an absolute `cwd`; falls back gracefully to `{ sessions: [] }` if the CLI is missing or the local Gateway is offline. |
+| `launch` | Yes | `session/new` with normalized absolute `cwd` and `mcpServers: []`. |
+| `resume` | Yes | `session/load` (and `session/resume`) with `openclaw_` prefix mapping. |
+| `approvals` | Yes | Bidirectional `session/request_permission` relay. |
+| `models` | No | OpenClaw `v2026.12.21` does not expose ACP model selection config options. |
+| `history` | No | OpenClaw `v2026.12.21` does not expose a standalone local history file format for out-of-band replay. |
+
+## Session Routing Options
+
+Explicit `_meta` routing keys passed on `session/new`, `session/load`, or `session/resume` are preserved verbatim:
+
+- `sessionKey`
+- `sessionLabel`
+- `resetSession`
+- `requireExisting`
+
+Optional environment defaults (applied only when not explicitly set in `_meta`):
+
+- `AGENTHUB_OPENCLAW_SESSION`: default `_meta.sessionKey`
+- `AGENTHUB_OPENCLAW_SESSION_LABEL`: default `_meta.sessionLabel`
+
+## Offline Diagnostics & Disconnect Recovery
+
+- **Gateway offline at startup**: When `openclaw acp` exits with code 1 before `initialize` (or fails to spawn), the adapter returns a sanitized JSON-RPC error with a fixed error category (`openclaw_acp_startup_failed` / `openclaw_acp_spawn_error`), exit/error code, and a local Gateway check hint — without leaking raw child stderr or local host paths. `agenthub/discover` degrades gracefully to `{ sessions: [] }`.
+- **Transient disconnects**: The adapter does not impose a premature RPC timeout, allowing upstream `openclaw acp` to buffer transient Gateway disconnects across its 5000 ms grace window (`ACP_GATEWAY_DISCONNECT_GRACE_MS`).
+- **Interruptions & respawn**: Upstream `[OpenClaw interruption]` updates and `Gateway disconnected:` errors are forwarded verbatim. If the `openclaw acp` child exits unexpectedly, the adapter returns a sanitized `openclaw_acp_exited` error (with exit code/signal and Gateway hint, without raw stderr), clears child state, and automatically respawns and re-initializes on the next request.
+
+## Verification Scope
+
+- **Verified automatically**:
+  - `node scripts/check-syntax.mjs` and `node scripts/check-hygiene.mjs` (UTF-8, LF).
+  - `node scripts/build-registry.mjs` deterministic SHA-256 and byte-size generation.
+  - `node scripts/validate-plugins.mjs` isolated fake-CLI fixture tests covering missing CLI probe, sanitized gateway-offline startup / mid-run exit / spawn-error diagnostics (asserting no raw stderr or host path leakage), graceful offline discovery, relative `cwd` normalization, forced `mcpServers: []`, online `agenthub/discover`, two-turn streaming, `session/cancel`, `session/request_permission` round-trip, Gateway disconnect and child respawn recovery, `_meta` and environment session routing, and Windows `.cmd` shim resolution.
+- **Manual / not verified in CI**:
+  - Live end-to-end execution against a real running local OpenClaw `v2026.12.21` Gateway daemon.
+  - Native Windows runtime execution (Windows `.cmd` shim resolution is unit-tested via `resolveSpawnSpec(..., "win32")`).
