@@ -498,6 +498,40 @@ function extractRows(payload, view) {
   return { matched: false, rows: [], totals };
 }
 
+function parseUsageRow(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    return null;
+  }
+  const rawInput = readNumber(row, ["inputTokens", "input_tokens", "input"]);
+  const rawOutput = readNumber(row, ["outputTokens", "output_tokens", "output"]);
+  const rawCacheRead = readNumber(row, ["cacheReadTokens", "cache_read_tokens"]);
+  const rawCacheCreate = readNumber(row, ["cacheCreationTokens", "cache_creation_tokens"]);
+  const rawTotal = readNumber(row, ["totalTokens", "total_tokens"]);
+  const rawCost = readNumber(row, ["totalCost", "total_cost", "costUSD", "cost"]);
+
+  const hasUsageMetric =
+    rawInput !== null ||
+    rawOutput !== null ||
+    rawCacheRead !== null ||
+    rawCacheCreate !== null ||
+    rawTotal !== null ||
+    rawCost !== null;
+
+  if (!hasUsageMetric) {
+    return null;
+  }
+
+  const input = rawInput ?? 0;
+  const output = rawOutput ?? 0;
+  const cacheRead = rawCacheRead ?? 0;
+  const cacheCreate = rawCacheCreate ?? 0;
+  const cache = cacheRead + cacheCreate;
+  const total = rawTotal ?? input + output + cache;
+  const cost = rawCost ?? 0;
+
+  return { input, output, cache, total, cost };
+}
+
 function formatReportMarkdown(view, payload) {
   const { matched, rows, totals } = extractRows(payload, view);
   if (!matched) {
@@ -513,6 +547,18 @@ function formatReportMarkdown(view, payload) {
   if (rows.length === 0) {
     return sanitizeText(
       `## ${view.title}\n\nNo local usage records found for this report window.`,
+    );
+  }
+
+  const invalidRows = rows.filter((row) => parseUsageRow(row) === null);
+  if (invalidRows.length > 0) {
+    const firstInvalid = invalidRows[0];
+    const sampleKeys =
+      firstInvalid && typeof firstInvalid === "object" && !Array.isArray(firstInvalid)
+        ? Object.keys(firstInvalid).slice(0, 8).join(", ")
+        : typeof firstInvalid;
+    return sanitizeText(
+      `## ${view.title}\n\nUnexpected \`ccusage\` JSON schema (schema drift): ${invalidRows.length} of ${rows.length} row(s) missing recognizable usage metrics. Sample row keys: ${sampleKeys || "(none)"}.`,
     );
   }
 
@@ -536,13 +582,7 @@ function formatReportMarkdown(view, payload) {
   let sumCost = 0;
 
   boundedRows.forEach((row, index) => {
-    const input = readNumber(row, ["inputTokens", "input_tokens", "input"]) ?? 0;
-    const output = readNumber(row, ["outputTokens", "output_tokens", "output"]) ?? 0;
-    const cacheRead = readNumber(row, ["cacheReadTokens", "cache_read_tokens"]) ?? 0;
-    const cacheCreate = readNumber(row, ["cacheCreationTokens", "cache_creation_tokens"]) ?? 0;
-    const cache = cacheRead + cacheCreate;
-    const total = readNumber(row, ["totalTokens", "total_tokens"]) ?? input + output + cache;
-    const cost = readNumber(row, ["totalCost", "total_cost", "costUSD", "cost"]) ?? 0;
+    const { input, output, cache, total, cost } = parseUsageRow(row);
     const models = extractModels(row);
     const modelCell = models.length > 0 ? models.join(", ") : "-";
 

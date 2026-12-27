@@ -410,6 +410,22 @@ if (mode === "empty") {
   process.stdout.end("{ not valid json [[[");
 } else if (mode === "drift") {
   process.stdout.end(JSON.stringify({ unexpectedSchema: { foo: "bar" } }));
+} else if (mode === "row_drift_no_metrics") {
+  process.stdout.end(JSON.stringify({ daily: [{ unexpected: "new-schema" }] }));
+} else if (mode === "row_valid_zero") {
+  process.stdout.end(JSON.stringify({
+    daily: [
+      { period: "2026-12-26", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 0, totalCost: 0 },
+    ],
+    totals: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 0, totalCost: 0 },
+  }));
+} else if (mode === "row_mixed_drift") {
+  process.stdout.end(JSON.stringify({
+    daily: [
+      { period: "2026-12-26", inputTokens: 1200, outputTokens: 300, totalTokens: 1500, totalCost: 0.0425 },
+      { unexpected: "new-schema" },
+    ],
+  }));
 } else if (mode === "exit_error") {
   process.stderr.write(
     [
@@ -681,6 +697,42 @@ if (mode === "empty") {
     [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
   );
   assert.match(ccDrift.items[0].text, /schema drift|Unexpected/i);
+
+  // 4c1. Row-level schema drift regressions: no-metric rows, valid zero-usage rows, and mixed rows
+  const [ccRowNoMetrics] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "row_drift_no_metrics" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const rowNoMetricsText = ccRowNoMetrics.items[0].text;
+  assert.match(rowNoMetricsText, /schema drift/i, "Rows lacking parseable usage metrics must report schema drift");
+  assert.match(rowNoMetricsText, /1 of 1 row\(s\) missing recognizable usage metrics/);
+  assert.ok(!rowNoMetricsText.includes("Row #1"), "Drifted row must not render as Row #1");
+  assert.ok(!rowNoMetricsText.includes("$0.0000"), "Drifted row must not render fake $0.0000 usage");
+
+  const [ccRowValidZero] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "row_valid_zero" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const rowValidZeroText = ccRowValidZero.items[0].text;
+  assert.ok(!/schema drift/i.test(rowValidZeroText), "Legitimate zero-usage row must not trigger schema drift");
+  assert.match(rowValidZeroText, /\| 2026-12-26 \| 0 \| 0 \| 0 \| 0 \| \$0\.0000 \| - \|/);
+  assert.match(
+    rowValidZeroText,
+    /\*\*Totals\*\*: 0 tokens \(in: 0, out: 0, cache: 0\) · \*\*Cost\*\*: \$0\.0000/,
+  );
+
+  const [ccRowMixed] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "row_mixed_drift" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const rowMixedText = ccRowMixed.items[0].text;
+  assert.match(rowMixedText, /schema drift/i, "Mixed valid and no-metric rows must report schema drift");
+  assert.match(rowMixedText, /1 of 2 row\(s\) missing recognizable usage metrics/);
+  assert.ok(!rowMixedText.includes("Row #2"), "Mixed drifted row must not render as Row #2");
+  assert.ok(!rowMixedText.includes("$0.0000"), "Mixed drifted row must not render fake $0.0000 usage");
 
   // 4c2. Non-zero exit failure branch must only return exit status + controlled category (never raw stderr/paths/IDs)
   const [ccExitErr] = await callAdapter(
