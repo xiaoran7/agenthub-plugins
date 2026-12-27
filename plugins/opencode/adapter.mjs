@@ -18,7 +18,7 @@ function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
   if (!raw) return fallbackMs;
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallbackMs;
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
 }
 
 function formatDuration(ms) {
@@ -281,6 +281,7 @@ function probeOpencodeBinary(bin) {
   const out = spawnSync(probeSpec.command, probeSpec.args, {
     encoding: "utf8",
     timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
     maxBuffer: 1024 * 1024,
     ...probeSpec.options,
   });

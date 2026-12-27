@@ -830,7 +830,7 @@ rl.on("line", (line) => {
     "fail-generic",
     `process.stderr.write("Unexpected internal failure\\nAccount: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n");\nprocess.exit(2);\n`,
   );
-  const hangBin = makeRunnableFixture("hang", `setInterval(() => {}, 60_000);\n`);
+  const hangBin = makeRunnableFixture("hang", `if (process.argv.includes("--version")) process.on("SIGTERM", () => {});\nsetInterval(() => {}, 60_000);\n`);
 
   // Probe exit-2 without stderr canary leaks
   const [ocProbeExit2] = await callAdapter(
