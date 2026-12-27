@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed & Improved
+
+- **Adapter child-process and probe diagnostics (`gemini_cli`, `zcode`, `grok_build`)**:
+  - Captured child `stderr` in bounded 4 KiB buffers for safe local error classification, attached child `error` and `close` handlers to prevent uncaught `EACCES`/`EPIPE` crashes, and replaced raw internal snake_case error codes with plain-language diagnostics including exit codes/signals, error categories, and recovery steps without echoing raw `stderr` into JSON-RPC responses.
+  - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
+  - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
+  - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
+
 ### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
 
 - **零依赖注册表契约模块 (`scripts/registry-contract.mjs`)**：提取与 AgentHub Runner 对齐的纯校验函数，校验 `category`（`agent` / `gateway` / `tool`，缺省兼容 `"agent"`）、分类与能力一致性（`tool` / `gateway` 强制显式声明 `capabilities.launch: false` 与 `capabilities.resume: false`）、`version` / `min_runner_version` SemVer、原生保留 ID 与前缀/别名、`runtime`（`acp` 协议、`node` 入口安全相对路径、16 项禁用环境变量与 10 项禁用 Node 参数及其 `=` 变体）。
