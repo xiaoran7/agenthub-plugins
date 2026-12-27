@@ -23,89 +23,52 @@ export const HOUR_MS = 3_600_000;
 
 export const ALLOWED_USAGE_FIELDS = Object.freeze(
   new Set([
-    "rejected",
-    "handed_on",
-    "t",
-    "agent",
-    "status",
-    "err_type",
-    "err",
-    "served",
-    "model",
-    "req",
-    "in",
-    "input",
-    "out",
-    "output",
-    "cache_read",
-    "cache_write",
-    "ms",
-    "ttft_ms",
-    "session",
-    "native_session",
-    "provider",
-    "account",
-    "account_id",
+    "rejected", "handed_on", "t", "agent", "status", "err_type", "err",
+    "served", "model", "req", "in", "input", "out", "output",
+    "cache_read", "cache_write", "ms", "ttft_ms", "session", "native_session",
+    "provider", "account", "account_id",
   ]),
 );
 
 export const ALLOWED_QUOTA_FIELDS = Object.freeze(
   new Set([
-    "account",
-    "account_id",
-    "provider",
-    "plan",
-    "tier",
-    "status",
-    "remaining",
-    "limit",
-    "used",
-    "reset_at",
-    "window_seconds",
-    "unit",
-    "updated_at",
-    "degraded",
-    "reason",
+    "account", "account_id", "provider", "plan", "tier", "status",
+    "remaining", "limit", "used", "reset_at", "window_seconds", "unit",
+    "updated_at", "degraded", "reason",
   ]),
 );
 
+export const ALLOWED_QUOTA_SUMMARY_FIELDS = Object.freeze(
+  new Set([...ALLOWED_QUOTA_FIELDS, "utilization"]),
+);
+
+const PLACEHOLDER_SESSIONS = new Set(["gateway", "unknown", "session-unknown"]);
+
+export const ALLOWED_SOURCE_ERROR_SUMMARIES = Object.freeze({
+  ENOENT: "usage source not found",
+  EACCES: "usage source permission denied",
+  EPERM: "usage source permission denied",
+  EISDIR: "usage source is a directory",
+  ENOTDIR: "usage source path is invalid",
+  ECONNREFUSED: "usage source connection refused",
+  ECONNRESET: "usage source connection reset",
+  ETIMEDOUT: "usage source timed out",
+  EHOSTUNREACH: "usage source host unreachable",
+  ENETUNREACH: "usage source network unreachable",
+  ENOTFOUND: "usage source host not found",
+  EAI_AGAIN: "usage source lookup failed",
+  INVALID_SOURCE: "unsupported read-only usage source",
+  INVALID_JSON: "usage source returned invalid JSON",
+  SOURCE_UNAVAILABLE: "usage source unavailable",
+});
+
 const FORBIDDEN_FIELD_NAMES = new Set([
-  "prompt",
-  "prompts",
-  "system_prompt",
-  "user_prompt",
-  "messages",
-  "message",
-  "content",
-  "secret",
-  "secrets",
-  "token",
-  "tokens_raw",
-  "access_token",
-  "refresh_token",
-  "id_token",
-  "auth_token",
-  "bearer",
-  "api_key",
-  "apikey",
-  "authorization",
-  "auth",
-  "cookie",
-  "cookies",
-  "password",
-  "passwd",
-  "credential",
-  "credentials",
-  "headers",
-  "raw_headers",
-  "request_headers",
-  "response_headers",
-  "raw_body",
-  "request_body",
-  "response_body",
-  "body",
-  "private_key",
-  "client_secret",
+  "prompt", "prompts", "system_prompt", "user_prompt", "messages", "message", "content",
+  "secret", "secrets", "token", "tokens_raw", "access_token", "refresh_token", "id_token",
+  "auth_token", "bearer", "api_key", "apikey", "authorization", "auth", "cookie", "cookies",
+  "password", "passwd", "credential", "credentials", "headers", "raw_headers",
+  "request_headers", "response_headers", "raw_body", "request_body", "response_body",
+  "body", "private_key", "client_secret",
 ]);
 
 const FORBIDDEN_KEY_PATTERN =
@@ -342,14 +305,21 @@ export function parseUsageJsonl(text, options = {}) {
   return records;
 }
 
-export function summarizeQuotaState(rawQuota, options = {}) {
-  const degraded = Boolean(options.degraded || rawQuota?.degraded);
-  const reason = nonEmptyString(options.reason ?? rawQuota?.reason);
+function buildQuotaSummary(rawQuota, allowlist, options = {}) {
   const defaultAccount = normalizeAccountId(options.account);
+  const sanitizationMode = options.sanitizationMode ?? "reject";
+  const allowPrecomputedUtilization = Boolean(options.allowPrecomputedUtilization);
+  const clean =
+    rawQuota === null || rawQuota === undefined
+      ? null
+      : sanitizeByAllowlist(rawQuota, allowlist, "quota payload", { mode: sanitizationMode });
+  const degraded = Boolean(options.degraded || clean?.degraded);
+  const reason = nonEmptyString(options.reason ?? clean?.reason);
+  const account = normalizeAccountId(clean?.account_id ?? clean?.account ?? defaultAccount);
 
-  if (degraded || rawQuota === null || rawQuota === undefined) {
+  if (degraded || clean === null) {
     return {
-      account: defaultAccount,
+      account,
       provider: QUOTA_UNKNOWN,
       plan: QUOTA_UNKNOWN,
       status: degraded ? "degraded" : QUOTA_UNKNOWN,
@@ -365,30 +335,34 @@ export function summarizeQuotaState(rawQuota, options = {}) {
     };
   }
 
-  const clean = sanitizeQuotaPayload(rawQuota, { mode: options.sanitizationMode ?? "reject" });
-  const account = normalizeAccountId(clean.account_id ?? clean.account ?? defaultAccount);
   const limitNum = finiteNonNegative(clean.limit);
   let usedNum = finiteNonNegative(clean.used);
   let remainingNum = finiteNonNegative(clean.remaining);
-
   if (limitNum !== null && usedNum !== null && remainingNum === null) {
     remainingNum = Math.max(0, limitNum - usedNum);
   } else if (limitNum !== null && remainingNum !== null && usedNum === null) {
     usedNum = Math.max(0, limitNum - remainingNum);
   }
 
-  const utilization =
+  const computedUtil =
     limitNum !== null && limitNum > 0 && usedNum !== null ? usedNum / limitNum : QUOTA_UNKNOWN;
+  const utilization = allowPrecomputedUtilization
+    ? (finiteNonNegative(clean.utilization) ?? computedUtil)
+    : computedUtil;
   const knownCoreCount = [limitNum, usedNum, remainingNum].filter((v) => v !== null).length;
-  const status =
-    nonEmptyString(clean.status) ??
-    (knownCoreCount === 3 ? "ok" : knownCoreCount > 0 ? "partial" : QUOTA_UNKNOWN);
+  const fallbackStatus = allowPrecomputedUtilization
+    ? QUOTA_UNKNOWN
+    : knownCoreCount === 3
+      ? "ok"
+      : knownCoreCount > 0
+        ? "partial"
+        : QUOTA_UNKNOWN;
 
   return {
     account,
     provider: nonEmptyString(clean.provider) ?? QUOTA_UNKNOWN,
     plan: nonEmptyString(clean.plan ?? clean.tier) ?? QUOTA_UNKNOWN,
-    status,
+    status: nonEmptyString(clean.status) ?? fallbackStatus,
     degraded: false,
     reason,
     limit: limitNum ?? QUOTA_UNKNOWN,
@@ -399,6 +373,10 @@ export function summarizeQuotaState(rawQuota, options = {}) {
     window_seconds: finiteNonNegative(clean.window_seconds) ?? QUOTA_UNKNOWN,
     unit: nonEmptyString(clean.unit) ?? QUOTA_UNKNOWN,
   };
+}
+
+export function summarizeQuotaState(rawQuota, options = {}) {
+  return buildQuotaSummary(rawQuota, ALLOWED_QUOTA_FIELDS, options);
 }
 
 export function dedupeExactRecords(records) {
@@ -414,6 +392,13 @@ export function dedupeExactRecords(records) {
     }
   }
   return out;
+}
+
+function normalizeRealSession(session) {
+  if (typeof session !== "string") return "";
+  const trimmed = session.trim();
+  if (trimmed.length === 0 || PLACEHOLDER_SESSIONS.has(trimmed.toLowerCase())) return "";
+  return trimmed;
 }
 
 export function dedupeCrossSourceRecords(localRecords, gatewayRecords, options = {}) {
@@ -432,7 +417,7 @@ export function dedupeCrossSourceRecords(localRecords, gatewayRecords, options =
   for (const local of merged) {
     const key = keyOf(local);
     const bucket = index.get(key);
-    const entry = { session: local.session ?? "", t: local.t };
+    const entry = { session: normalizeRealSession(local.session), t: local.t };
     if (bucket) bucket.push(entry);
     else index.set(key, [entry]);
   }
@@ -440,7 +425,7 @@ export function dedupeCrossSourceRecords(localRecords, gatewayRecords, options =
   for (const gw of gatewayRecords) {
     const key = keyOf(gw);
     const entries = index.get(key);
-    const gwSession = typeof gw.session === "string" ? gw.session : "";
+    const gwSession = normalizeRealSession(gw.session);
     const matched =
       entries !== undefined &&
       entries.some(
@@ -449,9 +434,6 @@ export function dedupeCrossSourceRecords(localRecords, gatewayRecords, options =
           Math.abs(entry.t - gw.t) <= windowMs,
       );
     if (!matched) {
-      const entry = { session: gwSession, t: gw.t };
-      if (entries) entries.push(entry);
-      else index.set(key, [entry]);
       merged.push(gw);
     }
   }
@@ -538,6 +520,38 @@ export function bucketRecordsByLocalDay(records, options = {}) {
     .map((agg) => ({ ...agg, cache_hit_ratio: calcCacheHitRatio(agg) }));
 }
 
+function classifySourceError(err) {
+  const rawCode =
+    err && typeof err === "object" && typeof err.code === "string"
+      ? err.code.trim().toUpperCase()
+      : "";
+  if (Object.prototype.hasOwnProperty.call(ALLOWED_SOURCE_ERROR_SUMMARIES, rawCode)) {
+    return { errorCode: rawCode, reason: ALLOWED_SOURCE_ERROR_SUMMARIES[rawCode] };
+  }
+  if (err instanceof SyntaxError) {
+    return { errorCode: "INVALID_JSON", reason: ALLOWED_SOURCE_ERROR_SUMMARIES.INVALID_JSON };
+  }
+  return {
+    errorCode: "SOURCE_UNAVAILABLE",
+    reason: ALLOWED_SOURCE_ERROR_SUMMARIES.SOURCE_UNAVAILABLE,
+  };
+}
+
+function normalizeQuotaEntry(rawQuota, options = {}) {
+  const isPreSummarized =
+    typeof rawQuota.status === "string" &&
+    Object.prototype.hasOwnProperty.call(rawQuota, "utilization") &&
+    Object.prototype.hasOwnProperty.call(rawQuota, "degraded");
+  return buildQuotaSummary(
+    rawQuota,
+    isPreSummarized ? ALLOWED_QUOTA_SUMMARY_FIELDS : ALLOWED_QUOTA_FIELDS,
+    {
+      sanitizationMode: options.sanitizationMode ?? "reject",
+      allowPrecomputedUtilization: isPreSummarized,
+    },
+  );
+}
+
 export async function readMagpieUsageSource(source, options = {}) {
   const account = normalizeAccountId(options.account);
   const sanitizationMode = options.sanitizationMode ?? "reject";
@@ -602,11 +616,7 @@ export async function readMagpieUsageSource(source, options = {}) {
     };
   } catch (err) {
     if (err instanceof SanitizationError) throw err;
-    const reason = err instanceof Error ? err.message : String(err);
-    const errorCode =
-      err && typeof err === "object" && typeof err.code === "string"
-        ? err.code
-        : "SOURCE_UNAVAILABLE";
+    const { errorCode, reason } = classifySourceError(err);
     return {
       status: "degraded",
       degraded: true,
@@ -643,14 +653,10 @@ export function aggregateMagpieUsage(input = {}, options = {}) {
 
   for (const r of input.localRecords ?? []) pushTo(localByAccount, r);
   for (const r of input.gatewayRecords ?? input.records ?? []) pushTo(gatewayByAccount, r);
+  const sanitizationMode = options.sanitizationMode ?? "reject";
   for (const q of input.quotas ?? []) {
     if (!q || typeof q !== "object") continue;
-    const summary =
-      typeof q.status === "string" &&
-      Object.prototype.hasOwnProperty.call(q, "utilization") &&
-      Object.prototype.hasOwnProperty.call(q, "degraded")
-        ? { ...q, account: normalizeAccountId(q.account) }
-        : summarizeQuotaState(q, { sanitizationMode: options.sanitizationMode ?? "reject" });
+    const summary = normalizeQuotaEntry(q, { sanitizationMode });
     accountIds.add(summary.account);
     quotaByAccount.set(summary.account, summary);
   }

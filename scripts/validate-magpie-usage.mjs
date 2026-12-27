@@ -322,6 +322,58 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
     ["sess_local_1", "sess_other"],
   );
 
+  // 6b. Cross-source index must not dedupe within a single source or treat placeholder "gateway" as a real session
+  const failCodexA = magpie.parseUsageRow({
+    t: "2026-12-20T15:59:30.000Z",
+    agent: "codex",
+    status: 503,
+    account: "acct_fail_iso",
+  });
+  const failCodexB = magpie.parseUsageRow({
+    t: "2026-12-20T16:00:30.000Z",
+    agent: "codex",
+    status: 503,
+    account: "acct_fail_iso",
+  });
+  assert.equal(failCodexA.session, "gateway");
+  assert.equal(failCodexB.session, "gateway");
+
+  const aggFailLocalOnly = magpie.aggregateMagpieUsage(
+    { localRecords: [failCodexA, failCodexB] },
+    { tzOffsetMinutes: 480 },
+  );
+  const aggFailGatewayOnly = magpie.aggregateMagpieUsage(
+    { gatewayRecords: [failCodexA, failCodexB] },
+    { tzOffsetMinutes: 480 },
+  );
+  const aggFailCrossPlaceholder = magpie.aggregateMagpieUsage(
+    { localRecords: [failCodexA], gatewayRecords: [failCodexB] },
+    { tzOffsetMinutes: 480 },
+  );
+  const aggFailGatewayWithExactDup = magpie.aggregateMagpieUsage(
+    { gatewayRecords: [failCodexA, { ...failCodexA }, failCodexB] },
+    { tzOffsetMinutes: 480 },
+  );
+
+  for (const [label, result] of [
+    ["localRecords only", aggFailLocalOnly],
+    ["gatewayRecords only", aggFailGatewayOnly],
+    ["local+gateway placeholder >15s", aggFailCrossPlaceholder],
+    ["gatewayRecords with exact dup", aggFailGatewayWithExactDup],
+  ]) {
+    const acct = result.accounts.acct_fail_iso;
+    assert.equal(acct.calls, 2, `${label}: calls must be 2`);
+    assert.equal(acct.failed_calls, 2, `${label}: failed_calls must be 2`);
+    assert.deepEqual(
+      acct.daily_buckets.map((b) => [b.day, b.calls, b.failed_calls]),
+      [
+        ["2026-12-20", 1, 1],
+        ["2026-12-21", 1, 1],
+      ],
+      `${label}: cross-day failed_calls must split across UTC+8 midnight`,
+    );
+  }
+
   // 7. Local timezone day-rollover bucketing (explicit tzOffsetMinutes)
   // 2026-12-20T22:30:00Z is:
   //   - 2026-12-21 06:30 in UTC+8 (+480)
@@ -377,17 +429,25 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
   );
 
   // 8. Offline degraded handling & multi-account isolation (with isolated temp directory fixtures)
-  const missingSource = await magpie.readMagpieUsageSource(
-    path.join(tmpHome, "nonexistent-magpie", "usage.jsonl"),
-    { account: "acct_offline" },
-  );
+  const missingPath = path.join(tmpHome, "nonexistent-magpie", "usage.jsonl");
+  const missingSource = await magpie.readMagpieUsageSource(missingPath, {
+    account: "acct_offline",
+  });
   assert.equal(missingSource.status, "degraded");
   assert.equal(missingSource.degraded, true);
   assert.equal(missingSource.availability, "unknown");
   assert.equal(missingSource.error_code, "ENOENT");
+  assert.equal(missingSource.reason, "usage source not found");
+  assert.equal(missingSource.quota.reason, "usage source not found");
   assert.deepEqual(missingSource.records, []);
   assert.equal(missingSource.quota.status, "degraded");
   assert.equal(missingSource.quota.remaining, "unknown");
+  const missingSerialized = JSON.stringify(missingSource);
+  assert.equal(
+    missingSerialized.includes(tmpHome) || missingSerialized.includes("nonexistent-magpie"),
+    false,
+    "degraded ENOENT output must not leak local filesystem paths",
+  );
 
   const unreachableSource = await magpie.readMagpieUsageSource(
     async () => {
@@ -401,7 +461,37 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
   assert.equal(unreachableSource.degraded, true);
   assert.equal(unreachableSource.availability, "unknown");
   assert.equal(unreachableSource.error_code, "ECONNREFUSED");
+  assert.equal(unreachableSource.reason, "usage source connection refused");
   assert.equal(unreachableSource.quota.limit, "unknown");
+  assert.equal(
+    JSON.stringify(unreachableSource).includes("127.0.0.1:4319"),
+    false,
+    "degraded ECONNREFUSED output must not leak raw error message",
+  );
+
+  const privateMarker = "SYNTHETIC_PRIVATE_MARKER_DO_NOT_LEAK";
+  const unknownCodeMarker = "UNKNOWN_CUSTOM_LEAK_CODE";
+  const secretErrSource = await magpie.readMagpieUsageSource(
+    async () => {
+      throw Object.assign(new Error(`upstream failed: ${privateMarker} at /var/private/path`), {
+        code: unknownCodeMarker,
+      });
+    },
+    { account: "acct_secret_err" },
+  );
+  assert.equal(secretErrSource.status, "degraded");
+  assert.equal(secretErrSource.degraded, true);
+  assert.equal(secretErrSource.error_code, "SOURCE_UNAVAILABLE");
+  assert.equal(secretErrSource.reason, "usage source unavailable");
+  assert.equal(secretErrSource.quota.reason, "usage source unavailable");
+  const secretErrSerialized = JSON.stringify(secretErrSource);
+  assert.equal(
+    secretErrSerialized.includes(privateMarker) ||
+      secretErrSerialized.includes(unknownCodeMarker) ||
+      secretErrSerialized.includes("/var/private/path"),
+    false,
+    "degraded unknown error output must redact raw message, paths, and unknown error codes",
+  );
 
   // Multi-account isolation via synthetic temp JSONL fixtures
   const magpieTmpDir = path.join(tmpHome, "magpie-synthetic");
@@ -473,6 +563,74 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
   assert.equal(agg.accounts.acct_alpha.quota.remaining, 400);
   assert.equal(agg.accounts.acct_beta.quota.status, "unknown");
   assert.equal(agg.accounts.acct_beta.quota.remaining, "unknown");
+
+  // 8b. Pre-summarized & raw quota sanitization in aggregateMagpieUsage (reject and strip modes)
+  const taintedPreSummarizedQuota = {
+    account: "sample",
+    status: "ok",
+    utilization: 0,
+    degraded: false,
+    token: "synthetic-pre-summary-secret",
+    extra_unapproved: "should-not-pass",
+  };
+  assert.throws(
+    () => magpie.aggregateMagpieUsage({ quotas: [taintedPreSummarizedQuota] }),
+    (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes("token"),
+    "aggregateMagpieUsage must reject tainted pre-summarized quota by default",
+  );
+  const strippedAggPre = magpie.aggregateMagpieUsage(
+    { quotas: [taintedPreSummarizedQuota] },
+    { sanitizationMode: "strip" },
+  );
+  assert.equal(strippedAggPre.accounts.sample.quota.status, "ok");
+  assert.equal(strippedAggPre.accounts.sample.quota.utilization, 0);
+  assert.equal(strippedAggPre.accounts.sample.quota.degraded, false);
+  const strippedAggPreJson = JSON.stringify(strippedAggPre);
+  assert.equal(
+    strippedAggPreJson.includes("synthetic-pre-summary-secret") ||
+      strippedAggPreJson.includes("extra_unapproved") ||
+      strippedAggPreJson.includes("should-not-pass"),
+    false,
+    "strip mode must construct pre-summarized quota strictly from summary allowlist",
+  );
+
+  const taintedRawQuota = {
+    account: "sample_raw",
+    provider: "anthropic",
+    limit: 100,
+    used: 20,
+    token: "synthetic-raw-quota-secret",
+    extra_unapproved: "drop-raw-extra",
+  };
+  assert.throws(
+    () => magpie.aggregateMagpieUsage({ quotas: [taintedRawQuota] }),
+    (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes("token"),
+    "aggregateMagpieUsage must reject tainted raw quota by default",
+  );
+  const strippedAggRaw = magpie.aggregateMagpieUsage(
+    { quotas: [taintedRawQuota] },
+    { sanitizationMode: "strip" },
+  );
+  assert.equal(strippedAggRaw.accounts.sample_raw.quota.status, "ok");
+  assert.equal(strippedAggRaw.accounts.sample_raw.quota.remaining, 80);
+  const strippedAggRawJson = JSON.stringify(strippedAggRaw);
+  assert.equal(
+    strippedAggRawJson.includes("synthetic-raw-quota-secret") ||
+      strippedAggRawJson.includes("extra_unapproved"),
+    false,
+    "strip mode must drop forbidden and non-allowlisted fields from raw quota",
+  );
+
+  assert.throws(
+    () =>
+      magpie.summarizeQuotaState({
+        account: "sample_degraded",
+        degraded: true,
+        token: "synthetic-degraded-secret",
+      }),
+    (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes("token"),
+    "summarizeQuotaState must reject forbidden fields even when degraded is true",
+  );
 
   console.log("PASS: magpie standalone usage module & 8-rule synthetic parity suite");
 }
