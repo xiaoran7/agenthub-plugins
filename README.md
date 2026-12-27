@@ -15,6 +15,8 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `zcode` | [ZCode](plugins/zcode) | `agent` | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `agent` | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `agent` | `gemini_` | discover, launch, resume, models, history, approvals |
+| `augment_code` | [Augment Code](plugins/augment-code) | `agent` | `augment_` | discover, launch, resume, models, history, approvals |
+| `openclaw` | [OpenClaw](plugins/openclaw) | `agent` | `openclaw_` | discover, launch, resume, approvals |
 | `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `agent` | `qoder_` | discover, launch, resume, history, approvals |
 | `magpie` | [Magpie Gateway](plugins/magpie) | `gateway` | — *(read-only gateway)* | models (read-only) |
 | `ccusage` | [ccusage](plugins/ccusage) | `tool` | `ccusage_` | discover, history (read-only) |
