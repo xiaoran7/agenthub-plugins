@@ -4,8 +4,16 @@
 
 ### Added
 
-- **`magpie` 官方只读网关插件 (`plugins/magpie/`)**：新增零依赖 Node 24+ ACP 只读网关插件（`category: "gateway"`，非会话能力集 `discover/launch/resume/history/approvals: false`、`models: true`），支持显式数据面配置下的 `initialize`、`agenthub/probe` 健康探测、`agenthub/models` 模型目录（含上下文长度/模态/推理/工具/视觉能力分级与路由元数据），显式以 `-32601` 拒绝 `session/new`、`session/load`、`session/prompt`，并内置防 3xx 重定向、超时中止、401/403 不缓存 fail-closed、512 KiB 响应体上限、跨源凭证剥离（显式非空但无效的 `MAGPIE_CREDENTIAL_ORIGIN` 禁止回退 base origin、抑制凭据发送并以 `invalid_config` fail-closed）与禁用/未配置零请求保障；同步在 `README.md` 说明只读能力、端点与凭据作用域及配置错误行为；严格遵守已合并契约门禁（不引入未合并的 A1/A3/P1 推测字段或 MCP 工具执行）。
-- **本地隔离 HTTP 安全测试套件 (`scripts/validate-plugins.mjs`)**：新增基于临时本地 `node:http` 假服务器的 Magpie 网关安全回归测试，覆盖健康探测、模型能力分级与路由元数据、会话 RPC 拒绝、禁用/未配置零请求、HTTP 403 fail-closed 与非缓存、超时中止、HTTP 3xx 重定向拒绝、跨源凭证剥离、`MAGPIE_CREDENTIAL_ORIGIN` 未配置/合法异源/无效非空三组凭据作用域与 `invalid_config` 校验以及响应体大小上限校验。
+- **`magpie` 官方只读网关插件 (`plugins/magpie/`)**：新增零依赖 Node 24+ ACP 只读网关插件（`category: "gateway"`，非会话能力集 `discover/launch/resume/history/approvals: false`、`models: true`），支持显式数据面配置下的 `initialize`、`agenthub/probe` 健康探测、`agenthub/models` 模型目录（含上下文长度/模态/推理/工具/视觉能力分级与路由元数据），显式以 `-32601` 拒绝 `session/new`、`session/load`、`session/prompt`，并内置防 3xx 重定向、超时中止、401/403 不缓存 fail-closed、512 KiB 响应体上限、IPv6 字面量地址请求支持（如 `http://[::1]:<port>`）、跨源凭证剥离（显式非空但无效的 `MAGPIE_CREDENTIAL_ORIGIN` 禁止回退 base origin、抑制凭据发送并以 `invalid_config` fail-closed）与禁用/未配置零请求保障；同步在 `README.md` 说明只读能力、端点与凭据作用域及配置错误行为；严格遵守已合并契约门禁（不引入未合并的 A1/A3/P1 推测字段或 MCP 工具执行）。
+- **本地隔离 HTTP 安全测试套件 (`scripts/validate-plugins.mjs`)**：新增基于临时本地 `node:http` 假服务器的 Magpie 网关安全回归测试，覆盖健康探测、模型能力分级与路由元数据、会话 RPC 拒绝、禁用/未配置零请求、HTTP 403 fail-closed 与非缓存、超时中止、HTTP 3xx 重定向拒绝、跨源凭证剥离、`MAGPIE_CREDENTIAL_ORIGIN` 未配置/合法异源/无效非空三组凭据作用域与 `invalid_config` 校验、IPv6 回环（`[::1]`）请求与同源/异源凭据校验以及响应体大小上限校验。
+
+### Fixed & Improved
+
+- **Adapter child-process and probe diagnostics (`gemini_cli`, `zcode`, `grok_build`)**:
+  - Captured child `stderr` in bounded 4 KiB buffers for safe local error classification, attached child `error` and `close` handlers to prevent uncaught `EACCES`/`EPIPE` crashes, and replaced raw internal snake_case error codes with plain-language diagnostics including exit codes/signals, error categories, and recovery steps without echoing raw `stderr` into JSON-RPC responses.
+  - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
+  - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
+  - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
 
 ### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
 

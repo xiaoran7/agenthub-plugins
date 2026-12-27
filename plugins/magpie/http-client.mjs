@@ -179,7 +179,7 @@ export function createReadOnlyHttpClient(defaults = {}) {
       req = transport.request(
         {
           protocol: parsed.protocol,
-          hostname: parsed.hostname,
+          hostname: stripIpv6Brackets(parsed.hostname),
           port: parsed.port || undefined,
           path: `${parsed.pathname}${parsed.search}`,
           method: "GET",
