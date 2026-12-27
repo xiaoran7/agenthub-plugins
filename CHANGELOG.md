@@ -6,6 +6,10 @@
 
 - **`goose` (`plugins/goose`)**：新增零依赖 Goose 原生 ACP 适配插件（基于上游 `aaif-goose/goose` `v1.64.0` `goose acp` / `goose-acp`），默认注入 `_meta.enabledExtensions: []` 与 `mcpServers: []` 禁用外部扩展（支持 `GOOSE_ACP_ENABLED_EXTENSIONS` 显式开启），实现完整 ACP stdio 桥接、`session/request_permission` 双向审批、`session/cancel` 与子进程异常退出后的确定性状态收敛、6 秒预算内的 `agenthub/probe`/`discover`/`history`/`models` 元数据扩展及 Windows `.cmd` shim 解析，并在 `scripts/validate-plugins.mjs` 补齐隔离 fake-CLI 端到端回归测试。
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
