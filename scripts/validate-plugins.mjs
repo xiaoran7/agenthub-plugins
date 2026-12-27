@@ -9,6 +9,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { validateMagpieUsageParity } from "./validate-magpie-usage.mjs";
 
 import { buildRegistry } from "./build-registry.mjs";
 import {
@@ -5764,6 +5765,9 @@ rl.on("line", (line) => {
   assert.equal(subdirCheck.status, 0, subdirCheck.stderr);
 
   console.log("PASS: negative contract & integrity fixtures (G01-G12, code-point ordering, --check CLI)");
+
+  // 9. Magpie standalone usage module & 8-rule synthetic parity fixture suite
+  await validateMagpieUsageParity({ rootDir, tmpHome, registry });
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }
