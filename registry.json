@@ -42,8 +42,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/gemini-cli/adapter.mjs",
-          "sha256": "fae88d1cf9de39e29134251ef3f8870da911d55830358e1da6a647fb264ee2fb",
-          "size": 31671
+          "sha256": "cd2ea48dff9ca3d96941d77f112e9b193c3509be7d98fea800e79884331220f2",
+          "size": 32145
         },
         {
           "path": "icon.svg",

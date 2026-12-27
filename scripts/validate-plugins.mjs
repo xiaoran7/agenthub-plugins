@@ -658,6 +658,7 @@ try {
   const retryHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-retry-"));
   const prevGeminiHome = process.env.GEMINI_CLI_HOME;
   const origReadFile = fs.promises.readFile;
+  const origStat = fs.promises.stat;
   try {
     const retryChatsDir = path.join(retryHome, ".gemini", "tmp", "proj_retry", "chats");
     fs.mkdirSync(retryChatsDir, { recursive: true });
@@ -688,6 +689,7 @@ try {
 
     const readCounts = new Map();
     const failOnce = new Set([retryDiscoverFile, retryHistoryFile]);
+    const failStatOnce = new Set();
     fs.promises.readFile = async function patchedReadFile(filePath, ...rest) {
       const key = String(filePath);
       readCounts.set(key, (readCounts.get(key) || 0) + 1);
@@ -698,6 +700,16 @@ try {
         throw err;
       }
       return origReadFile.call(this, filePath, ...rest);
+    };
+    fs.promises.stat = async function patchedStat(filePath, ...rest) {
+      const key = String(filePath);
+      if (failStatOnce.has(key)) {
+        failStatOnce.delete(key);
+        const err = new Error("transient stat failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origStat.call(this, filePath, ...rest);
     };
 
     // 1) Transient EIO during indexed loadHistory must not poison cache for subsequent discover/history
@@ -800,17 +812,32 @@ try {
       { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
     ]);
 
-    // Inject a single transient EIO on A: must fall back to B once, then recover to A on the next two history calls without discover
-    failOnce.add(dupA);
-    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
-      { id: "gem_hist_1", type: "userMessage", text: "dup body B" },
-    ]);
-    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
-      { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
-    ]);
-    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
-      { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
-    ]);
+    // Inject a single transient EIO on A (both readFile and stat paths):
+    // must follow new -> old -> new -> new -> (after discover) new
+    for (const faultTarget of ["readFile", "stat"]) {
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+      if (faultTarget === "readFile") {
+        failOnce.add(dupA);
+      } else {
+        failStatOnce.add(dupA);
+      }
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body B" },
+      ]);
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+      const redisp = await gemDiscoverSessions();
+      assert.equal(redisp.find((s) => s.id === "gemini_dup_hot")?.title, "dup body A v2");
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+    }
 
     // Unique sessionId retains O(1) fast path: reads only its own file without re-reading other transcripts
     readCounts.clear();
@@ -821,6 +848,7 @@ try {
     assert.equal(readCounts.size, 1);
   } finally {
     fs.promises.readFile = origReadFile;
+    fs.promises.stat = origStat;
     if (prevGeminiHome === undefined) delete process.env.GEMINI_CLI_HOME;
     else process.env.GEMINI_CLI_HOME = prevGeminiHome;
     fs.rmSync(retryHome, { recursive: true, force: true });

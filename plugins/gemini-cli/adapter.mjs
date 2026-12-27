@@ -147,6 +147,10 @@ function isTranscriptFileName(name) {
   return name.startsWith("session-") && (name.endsWith(".json") || name.endsWith(".jsonl"));
 }
 
+function isMissingPathError(err) {
+  return Boolean(err && (err.code === "ENOENT" || err.code === "ENOTDIR"));
+}
+
 async function loadProjectsHashToPathMap() {
   const map = new Map();
   const projectsJson = await readJsonSafeAsync(path.join(geminiRoot(), "projects.json"));
@@ -323,7 +327,11 @@ export async function discoverSessions() {
     let stat;
     try {
       stat = await fsp.stat(fullPath);
-    } catch {
+    } catch (err) {
+      if (!isMissingPathError(err)) {
+        seenPaths.add(fullPath);
+        transcriptSummaryCache.delete(fullPath);
+      }
       return null;
     }
     seenPaths.add(fullPath);
@@ -435,8 +443,11 @@ export async function loadHistory(sessionId) {
     let stat = null;
     try {
       stat = await fsp.stat(indexedPath);
-    } catch {
+    } catch (err) {
       transcriptSummaryCache.delete(indexedPath);
+      if (!isMissingPathError(err)) {
+        retainedTransientPaths.push(indexedPath);
+      }
     }
     if (stat) {
       let parsed = null;
@@ -476,9 +487,12 @@ export async function loadHistory(sessionId) {
       let stat;
       try {
         stat = await fsp.stat(fullPath);
-      } catch {
+      } catch (err) {
         transcriptSummaryCache.delete(fullPath);
-        return { fullPath, order, exists: false, matchesId: false };
+        if (isMissingPathError(err)) {
+          return { fullPath, order, exists: false, matchesId: false };
+        }
+        return { fullPath, order, exists: true, matchesId: null };
       }
       const cached = transcriptSummaryCache.get(fullPath);
       if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
