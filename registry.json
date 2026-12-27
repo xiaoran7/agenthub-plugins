@@ -131,8 +131,7 @@
       "icon": "icon.svg",
       "aliases": [
         "openhands-cli",
-        "openhands_cli",
-        "oh"
+        "openhands_cli"
       ],
       "capabilities": {
         "discover": true,
@@ -169,8 +168,8 @@
         {
           "path": "plugin.json",
           "url": "plugins/openhands/plugin.json",
-          "sha256": "56ed7b4812f9f94ea84b4431c3a18d3e61c8694823d557c6161e2a13bfbdb0fc",
-          "size": 934
+          "sha256": "9fff924c5d360227dea2576d73b0a08f1455057bfc80f98bf60f6c24e1ba217d",
+          "size": 924
         }
       ]
     },

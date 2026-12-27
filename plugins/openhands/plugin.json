@@ -14,8 +14,7 @@
   "icon": "icon.svg",
   "aliases": [
     "openhands-cli",
-    "openhands_cli",
-    "oh"
+    "openhands_cli"
   ],
   "runtime": {
     "protocol": "acp",
