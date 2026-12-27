@@ -876,8 +876,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/kimi-cli/adapter.mjs",
-          "sha256": "9611a7ecba0a67b51efd4324afd4c46ce609f8116efb7ab99e2c3ffe1efe3ae3",
-          "size": 14772
+          "sha256": "05048df7aea1d29e822d66ec0fb8bd648cf3b565f2661c67832d88a887779979",
+          "size": 24216
         },
         {
           "path": "icon.svg",

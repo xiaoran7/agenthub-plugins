@@ -15,7 +15,16 @@ Install the Kimi CLI so `kimi` is available in `PATH` or `~/.local/bin`:
 npm install -g @moonshot-ai/kimi-code
 ```
 
-You can also point the adapter to a specific executable via the `KIMI_BINARY` environment variable.
+You can also point the adapter to a specific executable via the `KIMI_BINARY` environment variable. Invalid `KIMI_BINARY` overrides (missing path, directory, or inaccessible file) are reported explicitly by `agenthub/probe` and child startup.
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `KIMI_BINARY` | auto-discovered | Explicit path to the `kimi` executable (overrides `~/.local/bin` and `PATH` discovery). |
+| `KIMI_PROBE_TIMEOUT_MS` | `2500` | Timeout in milliseconds for the `kimi --version` check during `agenthub/probe`. |
+| `KIMI_ACP_REQUEST_TIMEOUT_MS` | `30000` | Timeout in milliseconds for control JSON-RPC calls (`initialize`, `session/new`, `session/load`, `session/resume`). |
+| `KIMI_ACP_PROMPT_TIMEOUT_MS` | `600000` | Timeout in milliseconds for `session/prompt` turns; sends `session/cancel` to `kimi acp` when exceeded. |
 
 ## Capabilities
 
@@ -41,8 +50,12 @@ You can also point the adapter to a specific executable via the `KIMI_BINARY` en
 
 - **Verified**:
   - Manifest v1 structure, capability flags, and deterministic SHA-256 `registry.json` packaging.
-  - Isolated fake-CLI ACP contract tests in `scripts/validate-plugins.mjs` covering `agenthub/probe` (present and missing CLI), numeric `protocolVersion: 1` handshake, real `session/new` IDs, `-32602` invalid session ID rejection, multi-turn `session/prompt`, restart recovery across a fresh adapter process (both `session/resume` and replay-suppressed `session/load` fallback), separated non-duplicated `agent_thought_chunk` and `agent_message_chunk`, `session/cancel`, bidirectional `session/request_permission`, and Windows `.cmd` npm shim resolution.
+  - Isolated fake-CLI ACP contract tests in `scripts/validate-kimi-cli.mjs` (invoked by `scripts/validate-plugins.mjs`) covering:
+    - `agenthub/probe` healthy detection, missing CLI fallback, explicit missing/directory `KIMI_BINARY` override errors, `0644` non-executable `EACCES` (POSIX), non-zero exit and `SIGTERM` probes without `stderr` canary leaks, and `KIMI_PROBE_TIMEOUT_MS` timeout handling.
+    - Numeric `protocolVersion: 1` handshake, real `session/new` IDs, opaque `kimi_` prefix isolation, `-32602` invalid session ID rejection, multi-turn `session/prompt`, restart recovery across a fresh adapter process (both `session/resume` and replay-suppressed `session/load` fallback), separated non-duplicated `agent_thought_chunk` and `agent_message_chunk`, immediate and in-flight `session/cancel`, and bidirectional `session/request_permission`.
+    - Spawn `EACCES` resilience (POSIX), bounded 4 KiB child `stderr` classification into sanitized categories (`authentication error`, `process exit error`, etc.) without leaking raw `stderr` or bare `kimi_acp_exited`, and configurable `KIMI_ACP_REQUEST_TIMEOUT_MS` (with uninitialized-child `SIGTERM` recovery) and `KIMI_ACP_PROMPT_TIMEOUT_MS` (with `session/cancel` forwarding and follow-up recovery).
+    - Windows `.cmd` npm shim resolution (`resolveSpawnSpec`).
 - **Not tested in CI**:
   - Live or paid Moonshot API calls and real user authentication flows.
-  - Native Windows host execution (Windows `.cmd` resolution is unit-tested cross-platform by passing `platform = "win32"`).
+  - Native Windows host execution (Windows `.cmd` resolution is unit-tested cross-platform by passing `platform = "win32"`, and POSIX `chmod 0644` / `SIGTERM` fixtures are skipped on `win32`).
   - Undocumented `~/.kimi-code` local session discovery, history projection, or model catalog parsing (explicitly out of scope).
