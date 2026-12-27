@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "cursor_cli",
+  "name": "Cursor CLI",
+  "display_name": "Cursor CLI",
+  "version": "1.0.0",
+  "category": "agent",
+  "description": "Cursor CLI 原生 ACP 适配插件，通过官方 cursor-agent acp stdio 服务支持工作区会话创建、恢复、流式工具状态与双向审批",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/cursor-cli",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "cursor_",
+  "icon": "icon.svg",
+  "aliases": [
+    "cursor",
+    "cursor-agent",
+    "cursor_agent"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "cursor-agent"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": false,
+    "launch": true,
+    "resume": true,
+    "models": false,
+    "history": false,
+    "approvals": true
+  }
+}

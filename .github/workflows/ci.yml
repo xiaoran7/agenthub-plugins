@@ -30,6 +30,9 @@ jobs:
           node scripts/check-syntax.mjs
           node scripts/check-hygiene.mjs
 
+      - name: Test Minimal ACP Starter Contract
+        run: node scripts/test-adapter-contract.mjs --dir examples/minimal-acp
+
       - name: Audit Plugin Manifests & RPC Contracts
         run: |
           node scripts/check-plugin-manifests.mjs

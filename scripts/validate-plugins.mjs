@@ -41,9 +41,22 @@ function validateRegistryOnDisk(repoRoot, { minPlugins = 1 } = {}) {
   assert.equal(reg.schema_version, 1);
   assert.ok(Array.isArray(reg.plugins) && reg.plugins.length >= minPlugins);
 
+  const seenPrefixes = new Map();
   for (const plugin of reg.plugins) {
     assert.match(plugin.id, /^[a-z][a-z0-9_-]{1,63}$/);
+    assert.ok(plugin.session_prefix, `Missing session_prefix for ${plugin.id}`);
     assert.ok(Array.isArray(plugin.files) && plugin.files.length >= 2);
+    const prefixes = [
+      plugin.session_prefix,
+      ...(Array.isArray(plugin.session_prefixes) ? plugin.session_prefixes : []),
+    ].filter(Boolean);
+    for (const prefix of new Set(prefixes)) {
+      assert.ok(
+        !seenPrefixes.has(prefix),
+        `Duplicate session_prefix "${prefix}" shared by ${seenPrefixes.get(prefix)} and ${plugin.id}`,
+      );
+      seenPrefixes.set(prefix, plugin.id);
+    }
     const pluginDir = resolvePluginDir(repoRoot, plugin);
     validateRegistryEntry(plugin, { pluginDir });
     for (const file of plugin.files) {
@@ -66,7 +79,7 @@ function validateRegistryOnDisk(repoRoot, { minPlugins = 1 } = {}) {
 }
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const registry = validateRegistryOnDisk(rootDir, { minPlugins: 3 });
+const registry = validateRegistryOnDisk(rootDir, { minPlugins: 4 });
 console.log("PASS: registry.json SHA-256, contract & deterministic rebuild validation");
 
 function startAdapterSession(pluginDir, envOverrides = {}) {
@@ -182,6 +195,45 @@ async function callAdapter(pluginDir, envOverrides, requests) {
     if (msg.error) throw new Error(msg.error.message);
     return msg.result;
   });
+}
+
+function createAdapterClient(pluginDir, envOverrides) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+  const child = spawn(process.execPath, manifest.runtime.args, {
+    cwd: pluginDir,
+    env: { ...process.env, ...envOverrides },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const pending = new Map();
+  const notifications = [];
+  let nextId = 1;
+  rl.on("line", (line) => {
+    const t = line.trim();
+    if (!t.startsWith("{")) return;
+    const msg = JSON.parse(t);
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      p.resolve(msg);
+    } else if (msg.method) {
+      notifications.push(msg);
+    }
+  });
+  const rpc = (method, params = {}) =>
+    new Promise((resolve) => {
+      const id = nextId++;
+      pending.set(id, { resolve });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  const notify = (method, params = {}) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  };
+  const close = () => {
+    rl.close();
+    child.kill();
+  };
+  return { rpc, notify, notifications, close };
 }
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-plugins-test-"));
@@ -300,6 +352,8 @@ try {
   assert.equal(zHistLegacy.items[0].text, "hello zcode");
   const zEntry = registry.plugins.find((p) => p.id === "zcode");
   assert.ok(zEntry?.session_prefixes?.includes("sess_"));
+  assert.ok(!zEntry?.aliases?.includes("opencode"), "zcode must no longer claim opencode alias");
+  assert.ok(zEntry?.aliases?.includes("z_code"));
   console.log("PASS: zcode ACP plugin fixture test");
 
   // 2. Grok Build synthetic fixture
@@ -771,6 +825,17 @@ try {
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
 
+  await (await import("./validate-opencode.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-ccusage.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-pi-coding-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-kimi-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-hermes-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-repomix.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-mistral-vibe.mjs")).default({ rootDir, tmpHome, callAdapter });
+  await (await import("./validate-openhands.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-kiro-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-factory-droid.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw });
+  await (await import("./validate-qwen-code.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   // 3b. Gemini CLI async cache, invalidation, history fallback, and concurrent initialize tests
   const gemProj2Dir = path.join(tmpHome, ".gemini", "tmp", "hash2");
   const gemChats2Dir = path.join(gemProj2Dir, "chats");
@@ -1256,8 +1321,11 @@ try {
   // 4. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
+  const vibeEntry = registry.plugins.find((p) => p.id === "mistral_vibe");
   assert.equal(gemEntry?.version, "1.0.1");
   assert.equal(grokEntry?.version, "1.0.1");
+  assert.equal(vibeEntry?.version, "1.0.0");
+  assert.equal(vibeEntry?.session_prefix, "vibe_");
 
   const shimDir = path.join(tmpHome, "npm-shims");
   const targetScriptDir = path.join(shimDir, "node_modules", "@acme", "cli", "dist");
@@ -1269,11 +1337,185 @@ try {
     cmdShim,
     '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@acme\\cli\\dist\\index.js" %*\r\n',
   );
+  const repomixBinDir = path.join(shimDir, "node_modules", "repomix", "bin");
+  fs.mkdirSync(repomixBinDir, { recursive: true });
+  const repomixCjsTarget = path.join(repomixBinDir, "repomix.cjs");
+  fs.writeFileSync(repomixCjsTarget, "console.log('1.19.0');\n");
+  const repomixCmdShim = path.join(shimDir, "repomix.cmd");
+  fs.writeFileSync(
+    repomixCmdShim,
+    '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\repomix\\bin\\repomix.cjs" %*\r\n',
+  );
   const { resolveSpawnSpec: resolveGemSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/gemini-cli/adapter.mjs")).href
   );
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveOpencodeSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/opencode/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveCcusageSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/ccusage/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolvePiSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/pi-coding-agent/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveKimiSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/kimi-cli/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveHermesSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/hermes-agent/adapter.mjs")).href
+  );
+  const {
+    resolveSpawnSpec: resolveRepomixSpawn,
+    evaluateTokenBudget: evaluateRepomixBudget,
+    formatRepomixExitError,
+  } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/repomix/adapter.mjs")).href
+  );
+  const signalExitErr = formatRepomixExitError(null, "SIGTERM", "PRIVATE_SIGNAL_MARKER_8811");
+  assert.ok(!signalExitErr.message.includes("PRIVATE_SIGNAL_MARKER_8811"));
+  assert.match(signalExitErr.message, /terminated by signal SIGTERM/i);
+  assert.match(signalExitErr.message, /signal termination/i);
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Total Tokens: 15\n",
+      stdoutTruncated: false,
+      tokenBudget: 20,
+      maxStdoutBytes: 600,
+    }).status,
+    "verified",
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Total Tokens: 500\n",
+      stdoutTruncated: false,
+      tokenBudget: 20,
+      maxStdoutBytes: 600,
+    }).status,
+    "exceeded",
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Total Tokens: 5",
+      stdoutTruncated: true,
+      tokenBudget: 20,
+      maxStdoutBytes: 100,
+    }).status,
+    "unverified",
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Repomix Token Count Tree\n├── src/index.js (10 tokens)\n",
+      stdoutTruncated: false,
+      tokenBudget: 20,
+      maxStdoutBytes: 600,
+    }).status,
+    "unverified",
+  );
+  const spoofedThenOver = evaluateRepomixBudget({
+    stdout: "src/Total Tokens: 2.txt\nTotal Tokens: 500\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(spoofedThenOver.status, "exceeded");
+  assert.equal(spoofedThenOver.tokens, 500);
+
+  const spoofedOnly = evaluateRepomixBudget({
+    stdout: "src/Token count: 2.txt",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(spoofedOnly.status, "unverified");
+  assert.equal(spoofedOnly.tokens, null);
+
+  const suffixedCount = evaluateRepomixBudget({
+    stdout: "Total Tokens: 5k",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(suffixedCount.status, "unverified");
+  assert.equal(suffixedCount.tokens, null);
+
+  const malformedComma = evaluateRepomixBudget({
+    stdout: "Total Tokens: 1,23\n",
+    stdoutTruncated: false,
+    tokenBudget: 2000,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(malformedComma.status, "unverified");
+  assert.equal(malformedComma.tokens, null);
+
+  const conflictingTotals = evaluateRepomixBudget({
+    stdout: "Total Tokens: 10\nTotal Tokens: 500\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(conflictingTotals.status, "unverified");
+  assert.equal(conflictingTotals.tokens, null);
+  assert.match(conflictingTotals.reason || "", /conflicting total token counts/i);
+
+  const conflictingLabels = evaluateRepomixBudget({
+    stdout: "Total Tokens: 10\nToken count: 500\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(conflictingLabels.status, "unverified");
+  assert.equal(conflictingLabels.tokens, null);
+
+  const validAndMalformed = evaluateRepomixBudget({
+    stdout: "Total Tokens: 10\nTotal Tokens: 5k\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(validAndMalformed.status, "unverified");
+  assert.equal(validAndMalformed.tokens, null);
+
+  const thousandsOk = evaluateRepomixBudget({
+    stdout: "Total Tokens: 1,234\n",
+    stdoutTruncated: false,
+    tokenBudget: 2000,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(thousandsOk.status, "verified");
+  assert.equal(thousandsOk.tokens, 1234);
+
+  const thousandsOver = evaluateRepomixBudget({
+    stdout: "  Total Tokens: 1,234,567 tokens\n",
+    stdoutTruncated: false,
+    tokenBudget: 2000,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(thousandsOver.status, "exceeded");
+  assert.equal(thousandsOver.tokens, 1234567);
+
+  const agreeingDuplicates = evaluateRepomixBudget({
+    stdout: "Total Tokens: 15\nTotal token count: 15\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(agreeingDuplicates.status, "verified");
+  assert.equal(agreeingDuplicates.tokens, 15);
+  const {
+    resolveSpawnSpec: resolveDroidSpawn,
+    mapPermissionModeToAutonomyLevel,
+    mapExitCodeToError,
+  } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/factory-droid/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveQwenSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/qwen-code/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveCcsSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/ccs/adapter.mjs")).href
   );
   const { resolveSpawnSpec: resolveCopilotSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/copilot-cli/adapter.mjs")).href
@@ -1281,13 +1523,81 @@ try {
   const { resolveSpawnSpec: resolveDshSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/dsh-acp/adapter.mjs")).href
   );
+  const { resolveSpawnSpec: resolveOhSpawn } = await import("../plugins/openhands/adapter.mjs");
+  const { resolveSpawnSpec: resolveKiroSpawn } = await import("../plugins/kiro-cli/adapter.mjs");
+  const { resolveSpawnSpec: resolveClineSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/cline-cli/adapter.mjs")).href
+  );
   const { resolveSpawnSpec: resolveAugmentSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/augment-code/adapter.mjs")).href
   );
   const { resolveSpawnSpec: resolveOpenClawSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/openclaw/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveAugmentSpawn, resolveCopilotSpawn, resolveDshSpawn, resolveOpenClawSpawn]) {
+  const { resolveSpawnSpec: resolveGooseSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/goose/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveVibeSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/mistral-vibe/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveMcpInspectorSpawn, discoverInspectorBinary } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/mcp-inspector/adapter.mjs")).href
+  );
+  const fallbackBinDir = path.join(tmpHome, "mcp-fallback-bin");
+  fs.mkdirSync(fallbackBinDir, { recursive: true });
+  const fallbackInspectorBin = path.join(fallbackBinDir, "inspector");
+  fs.writeFileSync(fallbackInspectorBin, "#!/bin/sh\necho 2.21.0\n", "utf8");
+  assert.equal(
+    discoverInspectorBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: fallbackBinDir }, "linux"),
+    fallbackInspectorBin,
+  );
+  assert.equal(mapPermissionModeToAutonomyLevel(undefined), "off");
+  assert.equal(mapPermissionModeToAutonomyLevel("readOnly"), "off");
+  assert.equal(mapPermissionModeToAutonomyLevel("acceptEdits"), "low");
+  assert.equal(mapPermissionModeToAutonomyLevel("bypassPermissions"), "medium");
+  assert.equal(mapPermissionModeToAutonomyLevel("high"), "high");
+
+  const droidSyntheticEmail = "exit-test@example.invalid";
+  const droidSyntheticPrivateNote = "PRIVATE_EXIT_DETAIL";
+  for (const [code, signal, expectedRpcCode, expectedCategory] of [
+    [1, null, -32000, "runtime_error"],
+    [2, null, -32602, "invalid_arguments"],
+    [129, "SIGHUP", -32800, "signal_terminated"],
+    [130, "SIGINT", -32800, "signal_terminated"],
+    [143, "SIGTERM", -32800, "signal_terminated"],
+    [42, null, -32000, "process_exit"],
+  ]) {
+    const mapped = mapExitCodeToError(code, signal, `${droidSyntheticEmail} ${droidSyntheticPrivateNote}`);
+    assert.equal(mapped.code, expectedRpcCode);
+    assert.equal(mapped.data?.category, expectedCategory);
+    assert.equal(mapped.data?.exitCode, code);
+    assert.ok(!mapped.message.includes(droidSyntheticEmail));
+    assert.ok(!mapped.message.includes(droidSyntheticPrivateNote));
+  }
+
+  for (const resolver of [
+    resolveGemSpawn,
+    resolveGrokSpawn,
+    resolveOpencodeSpawn,
+    resolveCcusageSpawn,
+    resolvePiSpawn,
+    resolveKimiSpawn,
+    resolveHermesSpawn,
+    resolveDroidSpawn,
+    resolveQwenSpawn,
+    resolveCcsSpawn,
+    resolveAugmentSpawn,
+    resolveCopilotSpawn,
+    resolveOhSpawn,
+    resolveKiroSpawn,
+    resolveDshSpawn,
+    resolveOpenClawSpawn,
+    resolveGooseSpawn,
+    resolveRepomixSpawn,
+    resolveVibeSpawn,
+    resolveClineSpawn,
+    resolveMcpInspectorSpawn,
+  ]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -1300,6 +1610,31 @@ try {
     assert.equal(fallback.options.windowsHide, true);
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
+  const resolvedRepomix = resolveRepomixSpawn(repomixCmdShim, ["--version"], "win32");
+  assert.equal(resolvedRepomix.command, process.execPath);
+  assert.deepEqual(resolvedRepomix.args, [repomixCjsTarget, "--version"]);
+  assert.equal(resolvedRepomix.options.shell, undefined);
+  assert.equal(resolvedRepomix.options.windowsHide, true);
+  const vibeExe = resolveVibeSpawn("C:\\Users\\dev\\.local\\bin\\vibe-acp.exe", ["--version"], "win32");
+  assert.equal(vibeExe.command, "C:\\Users\\dev\\.local\\bin\\vibe-acp.exe");
+  assert.deepEqual(vibeExe.args, ["--version"]);
+  assert.equal(vibeExe.options.shell, undefined);
+  assert.equal(vibeExe.options.windowsHide, true);
+  // Cline-specific extensionless npm bin shim: node_modules/cline/bin/cline
+  const clineBinDir = path.join(shimDir, "node_modules", "cline", "bin");
+  fs.mkdirSync(clineBinDir, { recursive: true });
+  const clineBinTarget = path.join(clineBinDir, "cline");
+  fs.writeFileSync(clineBinTarget, "#!/usr/bin/env node\nconsole.log('3.0.77');\n");
+  const clineCmdShim = path.join(shimDir, "cline.cmd");
+  fs.writeFileSync(
+    clineCmdShim,
+    '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\cline\\bin\\cline" %*\r\n',
+  );
+  const resolvedCline = resolveClineSpawn(clineCmdShim, ["--acp"], "win32");
+  assert.equal(resolvedCline.command, process.execPath);
+  assert.deepEqual(resolvedCline.args, [clineBinTarget, "--acp"]);
+  assert.equal(resolvedCline.options.shell, undefined);
+  assert.equal(resolvedCline.options.windowsHide, true);
 
   // 4b. Copilot CLI npm-loader.js .cmd shim and native executable resolution
   const copilotLoaderDir = path.join(shimDir, "node_modules", "@github", "copilot");
@@ -3594,6 +3929,13 @@ rl.on("line", (line) => {
     const discCachedAfterRecovery = await qoderDiscoverSessions();
     assert.equal(discCachedAfterRecovery.length, 1);
     assert.equal(qReadCounts.get(realQRetryFile), 2);
+    fs.writeFileSync(qRetryFile, JSON.stringify({
+      type: "user", sessionId: "replacement", cwd: "/workspace/other", text: "other session",
+    }) + "\n");
+    assert.deepEqual(await qoderLoadHistory("qoder_qcache_retry"), []);
+    assert.equal(await qoderFindSessionCwd("qcache_retry"), null);
+    assert.equal((await qoderDiscoverSessions())[0]?.id, "qoder_replacement");
+    assert.equal(await qoderFindSessionCwd("replacement"), "/workspace/other");
   } finally {
     fs.promises.readFile = origQoderReadFile;
     if (prevQoderConfigDir === undefined) delete process.env.QODER_CONFIG_DIR;
@@ -5006,7 +5348,7 @@ rl.on("line", (line) => {
   assert.equal(augEntry.capabilities?.models, true);
   assert.equal(augEntry.capabilities?.history, true);
   assert.equal(augEntry.capabilities?.approvals, true);
-  assert.equal(augEntry.capabilities?.slash_commands, false);
+  assert.equal(Object.hasOwn(augEntry.capabilities, "slash_commands"), false);
 
   const augPluginDir = path.join(rootDir, "plugins/augment-code");
   const augDataDir = path.join(tmpHome, "augment-data");
@@ -5733,6 +6075,8 @@ rl.on("line", async (line) => {
     augSess.close();
   }
 
+  await (await import("./validate-cursor-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, cmdShim, jsTarget, shimDir });
+  await (await import("./validate-goose.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
   // 8. Child process & probe diagnostics hardening tests
   const diagDir = path.join(tmpHome, "diag-fixtures");
   fs.mkdirSync(diagDir, { recursive: true });
@@ -6112,6 +6456,8 @@ rl.on("line", async (line) => {
     console.log("PASS: probe executability, exit/signal/timeout, and healthy control tests");
   }
 
+  await (await import("./validate-cline-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-mcp-inspector.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   // 7. Helper to create isolated temporary plugin repositories under tmpHome
   const fixturesRoot = path.join(tmpHome, "registry-fixtures");
   fs.mkdirSync(fixturesRoot, { recursive: true });
@@ -6374,7 +6720,7 @@ rl.on("line", async (line) => {
   }
 
   // G02: Non-boolean capabilities
-  for (const badCaps of [{ discover: "yes" }, { launch: 1 }, { approvals: "false" }, "invalid"]) {
+  for (const badCaps of [{ discover: "yes" }, { launch: 1 }, { approvals: "false" }, { cancel: true }, "invalid"]) {
     const repo = createFixtureRepo([
       {
         folder: "bad-caps",
@@ -6806,6 +7152,483 @@ rl.on("line", async (line) => {
 
   // 9. Magpie standalone usage module & 8-rule synthetic parity fixture suite
   await validateMagpieUsageParity({ rootDir, tmpHome, registry });
+
+  await (await import("./validate-jetbrains-junie.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  // 10. CCS account-profile ACP plugin isolated fake-CLI tests
+  const ccsEntry = registry.plugins.find((p) => p.id === "ccs");
+  assert.ok(ccsEntry, "Missing ccs entry in registry.json");
+  assert.equal(ccsEntry.session_prefix, "ccs_");
+  assert.deepEqual(ccsEntry.aliases, ["ccs_account"]);
+  assert.deepEqual(ccsEntry.capabilities, {
+    discover: true,
+    launch: true,
+    resume: true,
+    models: false,
+    history: false,
+    approvals: false,
+  });
+
+  const ccsPluginDir = path.join(rootDir, "plugins/ccs");
+  const ccsFakeBinDir = path.join(tmpHome, "ccs-fake-bin");
+  fs.mkdirSync(ccsFakeBinDir, { recursive: true });
+  const ccsInvocationLog = path.join(tmpHome, "ccs-invocations.jsonl");
+  const fakeCcsScript = path.join(ccsFakeBinDir, "ccs");
+  const fakeCcsBody = [
+    `#!${process.execPath}`,
+    'const fs = require("node:fs");',
+    'const args = process.argv.slice(2);',
+    'const logPath = process.env.CCS_TEST_LOG;',
+    'if (logPath) {',
+    '  fs.appendFileSync(logPath, JSON.stringify({ args, noPreDispatch: process.env.CCS_NO_PRE_DISPATCH || null }) + "\\n");',
+    '}',
+    'if (args.includes("--version")) {',
+    '  process.stdout.write("ccs 8.11.1-fake\\n");',
+    '  process.exit(0);',
+    '}',
+    'const profile = args[0] || "";',
+    'const pIdx = args.indexOf("-p");',
+    'const prompt = pIdx >= 0 ? (args[pIdx + 1] || "") : "";',
+    'const rIdx = args.indexOf("--resume");',
+    'const resumeId = rIdx >= 0 ? (args[rIdx + 1] || "") : null;',
+    'if (prompt.includes("SLEEP_FOR_CANCEL")) {',
+    '  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "cancel_sess_1" }) + "\\n");',
+    '  const timer = setInterval(() => {}, 1000);',
+    '  process.on("SIGTERM", () => { clearInterval(timer); process.exit(143); });',
+    '  return;',
+    '}',
+    'if (prompt.includes("DELAY_NORMAL_EXIT")) {',
+    '  const sessId = resumeId || ("native_" + profile + "_delayed");',
+    '  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: sessId }) + "\\n");',
+    '  setTimeout(() => {',
+    '    process.stdout.write(JSON.stringify({',
+    '      type: "assistant",',
+    '      message: { content: [{ type: "text", text: "profile=" + profile + ";resume=" + (resumeId || "new") + ";prompt=" + prompt }] }',
+    '    }) + "\\n");',
+    '    process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: sessId, result: "done" }) + "\\n");',
+    '    process.exit(0);',
+    '  }, 350);',
+    '  return;',
+    '}',
+    'const sessId = resumeId || ("native_" + profile + "_001");',
+    'process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: sessId }) + "\\n");',
+    'process.stdout.write(JSON.stringify({',
+    '  type: "assistant",',
+    '  message: { content: [{ type: "text", text: "profile=" + profile + ";resume=" + (resumeId || "new") + ";prompt=" + prompt }] }',
+    '}) + "\\n");',
+    'process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: sessId, result: "done" }) + "\\n");',
+  ].join("\n") + "\n";
+  fs.writeFileSync(fakeCcsScript, fakeCcsBody, "utf8");
+  fs.chmodSync(fakeCcsScript, 0o755);
+  if (process.platform === "win32") {
+    fs.writeFileSync(
+      path.join(ccsFakeBinDir, "ccs.cmd"),
+      `@echo off\r\n"${process.execPath}" "${fakeCcsScript}" %*\r\n`,
+      "utf8",
+    );
+  }
+
+  // 5a. Missing CLI check
+  const ccsMissingCliHome = path.join(tmpHome, "ccs-missing-cli-home");
+  fs.mkdirSync(ccsMissingCliHome, { recursive: true });
+  const [ccsNoCliInit, ccsNoCliProbe, ccsNoCliDisc] = await callAdapter(
+    ccsPluginDir,
+    {
+      HOME: ccsMissingCliHome,
+      USERPROFILE: ccsMissingCliHome,
+      PATH: "",
+      CCS_BINARY: "",
+      CCS_HOME: "",
+    },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(ccsNoCliInit.protocolVersion, "1.0");
+  assert.deepEqual(ccsNoCliInit.capabilities, ccsEntry.capabilities);
+  assert.equal(ccsNoCliProbe.available, false);
+  assert.ok(typeof ccsNoCliProbe.error === "string" && ccsNoCliProbe.error.length > 0);
+  assert.deepEqual(ccsNoCliDisc.profiles, []);
+  assert.deepEqual(ccsNoCliDisc.sessions, []);
+  assert.equal(fs.existsSync(path.join(ccsMissingCliHome, ".ccs")), false);
+
+  // 5b. Missing config check (CLI present, no ~/.ccs/)
+  const ccsEmptyHome = path.join(tmpHome, "ccs-empty-home");
+  fs.mkdirSync(ccsEmptyHome, { recursive: true });
+  const ccsPathEnv = `${ccsFakeBinDir}${path.delimiter}${path.dirname(process.execPath)}`;
+  const [ccsEmptyProbe, ccsEmptyDisc, ccsEmptyNewRaw] = await callAdapterRaw(
+    ccsPluginDir,
+    {
+      HOME: ccsEmptyHome,
+      USERPROFILE: ccsEmptyHome,
+      PATH: ccsPathEnv,
+      CCS_TEST_LOG: ccsInvocationLog,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["session/new", { cwd: ccsEmptyHome }],
+    ],
+  );
+  assert.equal(ccsEmptyProbe.result?.available, true);
+  assert.equal(ccsEmptyProbe.result?.version, "ccs 8.11.1-fake");
+  assert.deepEqual(ccsEmptyDisc.result?.profiles, []);
+  assert.equal(ccsEmptyNewRaw.error?.code, -32602);
+  assert.equal(fs.existsSync(path.join(ccsEmptyHome, ".ccs")), false);
+
+  // Verify probe set CCS_NO_PRE_DISPATCH=1 and discover did NOT spawn ccs
+  const probeLogs = fs.readFileSync(ccsInvocationLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(probeLogs.length, 1);
+  assert.deepEqual(probeLogs[0].args, ["--version"]);
+  assert.equal(probeLogs[0].noPreDispatch, "1");
+
+  // 5c. Populated config: account discovery (non-secret, non-mutating), dual-profile isolation, resume, rejection, cancel
+  const ccsHome = path.join(tmpHome, "ccs-full-home");
+  const ccsCfgDir = path.join(ccsHome, ".ccs");
+  fs.mkdirSync(ccsCfgDir, { recursive: true });
+  const configYamlPath = path.join(ccsCfgDir, "config.yaml");
+  const profilesJsonPath = path.join(ccsCfgDir, "profiles.json");
+  const configYamlContent = [
+    "version: 2",
+    "default: work",
+    "accounts:",
+    "  work:",
+    '    created: "2026-10-01T00:00:00Z"',
+    "    context_mode: isolated",
+    '    oauth_token: "SECRET_SHOULD_NEVER_LEAK_YAML"',
+    "  personal: {}",
+    "profiles:",
+    "  glm:",
+    "    type: api",
+    "    settings: ~/.ccs/glm.settings.json",
+    "cliproxy:",
+    "  variants:",
+    "    myproxy:",
+    "      provider: gemini",
+  ].join("\n") + "\n";
+  const profilesJsonContent = JSON.stringify(
+    {
+      default: "work",
+      profiles: {
+        work: {
+          type: "account",
+          created: "2026-10-01T00:00:00Z",
+          api_key: "SECRET_SHOULD_NEVER_LEAK_JSON",
+        },
+        staging: {
+          type: "account",
+          created: "2026-10-02T00:00:00Z",
+        },
+      },
+    },
+    null,
+    2,
+  ) + "\n";
+  fs.writeFileSync(configYamlPath, configYamlContent, "utf8");
+  fs.writeFileSync(profilesJsonPath, profilesJsonContent, "utf8");
+  fs.writeFileSync(ccsInvocationLog, "", "utf8");
+
+  const ccsClient = createAdapterClient(ccsPluginDir, {
+    HOME: ccsHome,
+    USERPROFILE: ccsHome,
+    PATH: ccsPathEnv,
+    CCS_TEST_LOG: ccsInvocationLog,
+  });
+  try {
+    const discResp = await ccsClient.rpc("agenthub/discover", {});
+    assert.ok(!discResp.error);
+    const discoveredNames = discResp.result.profiles.map((p) => p.name);
+    assert.deepEqual(discoveredNames, ["personal", "staging", "work"]);
+    const discSerialized = JSON.stringify(discResp.result);
+    assert.equal(discSerialized.includes("SECRET_SHOULD_NEVER_LEAK"), false);
+    assert.equal(discSerialized.includes("glm"), false);
+    assert.equal(discSerialized.includes("myproxy"), false);
+    // Discovery must not spawn ccs or mutate ~/.ccs/
+    assert.equal(fs.readFileSync(ccsInvocationLog, "utf8"), "");
+    assert.deepEqual(fs.readdirSync(ccsCfgDir).sort(), ["config.yaml", "profiles.json"]);
+    assert.equal(fs.readFileSync(configYamlPath, "utf8"), configYamlContent);
+    assert.equal(fs.readFileSync(profilesJsonPath, "utf8"), profilesJsonContent);
+
+    // Reject settings and cliproxy profiles on session/new and session/load
+    const settingsNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "glm" } });
+    assert.equal(settingsNew.error?.code, -32602);
+    assert.match(settingsNew.error?.message || "", /settings/i);
+    assert.match(settingsNew.error?.message || "", /account/i);
+
+    const cliproxyVariantNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "myproxy" } });
+    assert.equal(cliproxyVariantNew.error?.code, -32602);
+    assert.match(cliproxyVariantNew.error?.message || "", /cliproxy/i);
+
+    const cliproxyBuiltinNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "gemini" } });
+    assert.equal(cliproxyBuiltinNew.error?.code, -32602);
+    assert.match(cliproxyBuiltinNew.error?.message || "", /cliproxy/i);
+
+    const settingsLoad = await ccsClient.rpc("session/load", { sessionId: "ccs_glm__sess1", cwd: ccsHome });
+    assert.equal(settingsLoad.error?.code, -32602);
+    const cliproxyLoad = await ccsClient.rpc("session/load", { sessionId: "ccs_myproxy__sess1", cwd: ccsHome });
+    assert.equal(cliproxyLoad.error?.code, -32602);
+
+    // Dual-profile isolation: work vs personal
+    const workNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    const personalNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "personal" } });
+    assert.ok(workNew.result?.sessionId?.startsWith("ccs_work__"));
+    assert.ok(personalNew.result?.sessionId?.startsWith("ccs_personal__"));
+
+    const workPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: workNew.result.sessionId,
+      prompt: [{ text: "hello work" }],
+    });
+    assert.equal(workPrompt.result?.stopReason, "end_turn");
+
+    const personalPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: personalNew.result.sessionId,
+      prompt: [{ text: "hello personal" }],
+    });
+    assert.equal(personalPrompt.result?.stopReason, "end_turn");
+
+    const workUpdates = ccsClient.notifications.filter(
+      (n) => n.method === "session/update" && n.params?.sessionId === workNew.result.sessionId,
+    );
+    const personalUpdates = ccsClient.notifications.filter(
+      (n) => n.method === "session/update" && n.params?.sessionId === personalNew.result.sessionId,
+    );
+    assert.ok(workUpdates.some((u) => u.params?.update?.content?.text?.includes("profile=work;resume=new;prompt=hello work")));
+    assert.ok(
+      personalUpdates.some((u) => u.params?.update?.content?.text?.includes("profile=personal;resume=new;prompt=hello personal")),
+    );
+
+    // Resume on owning profile works, cross-profile mismatch is rejected
+    const resumeId = "ccs_work__existing_sess_42";
+    const mismatchLoad = await ccsClient.rpc("session/load", {
+      sessionId: resumeId,
+      cwd: ccsHome,
+      _meta: { profile: "personal" },
+    });
+    assert.equal(mismatchLoad.error?.code, -32602);
+    assert.match(mismatchLoad.error?.message || "", /mismatch/i);
+
+    const mismatchPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: resumeId,
+      prompt: [{ text: "leak check" }],
+      _meta: { profile: "personal" },
+    });
+    assert.equal(mismatchPrompt.error?.code, -32602);
+    assert.match(mismatchPrompt.error?.message || "", /mismatch/i);
+
+    // Malformed / unsafe session IDs rejected
+    for (const badId of [
+      "ccs_../evil__abc",
+      "ccs_work__../evil",
+      "work__abc",
+      "ccs_-flag__abc",
+      "ccs_work__",
+      "ccs___abc",
+    ]) {
+      const badLoad = await ccsClient.rpc("session/load", { sessionId: badId, cwd: ccsHome });
+      assert.equal(badLoad.error?.code, -32602, `Expected -32602 for bad sessionId ${badId}`);
+    }
+
+    const validLoad = await ccsClient.rpc("session/load", { sessionId: resumeId, cwd: ccsHome });
+    assert.equal(validLoad.result?.sessionId, resumeId);
+    assert.equal(validLoad.result?.profile, "work");
+
+    const resumedPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: resumeId,
+      prompt: [{ text: "continue work" }],
+    });
+    assert.equal(resumedPrompt.result?.stopReason, "end_turn");
+
+    const spawnLogs = fs.readFileSync(ccsInvocationLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(spawnLogs.length, 3);
+    assert.deepEqual(spawnLogs[0], {
+      args: ["work", "-p", "hello work", "--output-format", "stream-json", "--verbose"],
+      noPreDispatch: "1",
+    });
+    assert.deepEqual(spawnLogs[1], {
+      args: ["personal", "-p", "hello personal", "--output-format", "stream-json", "--verbose"],
+      noPreDispatch: "1",
+    });
+    assert.deepEqual(spawnLogs[2], {
+      args: ["work", "--resume", "existing_sess_42", "-p", "continue work", "--output-format", "stream-json", "--verbose"],
+      noPreDispatch: "1",
+    });
+
+    // session/cancel terminates in-flight child cleanly
+    const cancelNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "staging" } });
+    const cancelSid = cancelNew.result.sessionId;
+    const cancelPromptPromise = ccsClient.rpc("session/prompt", {
+      sessionId: cancelSid,
+      prompt: [{ text: "SLEEP_FOR_CANCEL" }],
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const cancelAck = await ccsClient.rpc("session/cancel", { sessionId: cancelSid });
+    assert.equal(cancelAck.result?.stopReason, "cancelled");
+    const cancelledPrompt = await cancelPromptPromise;
+    assert.equal(cancelledPrompt.result?.stopReason, "cancelled");
+
+    // session/load during an in-flight prompt preserves the same state object so next turn succeeds
+    const reloadNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    const reloadSid = reloadNew.result.sessionId;
+    const reloadFirstPromptPromise = ccsClient.rpc("session/prompt", {
+      sessionId: reloadSid,
+      prompt: [{ text: "DELAY_NORMAL_EXIT" }],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const midFlightLoad = await ccsClient.rpc("session/load", { sessionId: reloadSid, cwd: ccsHome });
+    assert.ok(!midFlightLoad.error, `Unexpected error on mid-flight session/load: ${midFlightLoad.error?.message}`);
+    assert.equal(midFlightLoad.result?.sessionId, reloadSid);
+    const reloadFirstPrompt = await reloadFirstPromptPromise;
+    assert.equal(reloadFirstPrompt.result?.stopReason, "end_turn");
+
+    const reloadSecondPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: reloadSid,
+      prompt: [{ text: "after mid-flight load" }],
+    });
+    assert.ok(
+      !reloadSecondPrompt.error,
+      `Unexpected error on prompt after mid-flight load: ${reloadSecondPrompt.error?.message}`,
+    );
+    assert.equal(reloadSecondPrompt.result?.stopReason, "end_turn");
+    const reloadUpdates = ccsClient.notifications.filter(
+      (n) => n.method === "session/update" && n.params?.sessionId === reloadSid,
+    );
+    assert.ok(
+      reloadUpdates.some((u) =>
+        u.params?.update?.content?.text?.includes("profile=work;resume=native_work_delayed;prompt=after mid-flight load"),
+      ),
+    );
+
+    // session/load during an in-flight prompt preserves cancel semantics and allows subsequent turns
+    const reloadCancelNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "staging" } });
+    const reloadCancelSid = reloadCancelNew.result.sessionId;
+    const reloadCancelPromptPromise = ccsClient.rpc("session/prompt", {
+      sessionId: reloadCancelSid,
+      prompt: [{ text: "SLEEP_FOR_CANCEL" }],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const midFlightCancelLoad = await ccsClient.rpc("session/load", { sessionId: reloadCancelSid, cwd: ccsHome });
+    assert.ok(!midFlightCancelLoad.error);
+    const midFlightCancelAck = await ccsClient.rpc("session/cancel", { sessionId: reloadCancelSid });
+    assert.equal(midFlightCancelAck.result?.cancelled, true);
+    assert.equal(midFlightCancelAck.result?.stopReason, "cancelled");
+    const midFlightCancelledPrompt = await reloadCancelPromptPromise;
+    assert.equal(midFlightCancelledPrompt.result?.stopReason, "cancelled");
+    const postCancelPrompt = await ccsClient.rpc("session/prompt", {
+      sessionId: reloadCancelSid,
+      prompt: [{ text: "after reload and cancel" }],
+    });
+    assert.ok(!postCancelPrompt.error);
+    assert.equal(postCancelPrompt.result?.stopReason, "end_turn");
+
+    // Verify ~/.ccs/ still untouched after all operations
+    assert.deepEqual(fs.readdirSync(ccsCfgDir).sort(), ["config.yaml", "profiles.json"]);
+  } finally {
+    ccsClient.close();
+  }
+
+  // 5d. Sanitized CLI failure diagnostics: never leak raw stderr / local paths / account info over JSON-RPC
+  const ccsDiagBinDir = path.join(tmpHome, "ccs-diag-bin");
+  fs.mkdirSync(ccsDiagBinDir, { recursive: true });
+  const ccsSyntheticEmail = "synthetic.ccs.user+diag@example.invalid";
+  const ccsSyntheticPath = "/home/synthetic-user/.ccs/accounts/work/credentials.json";
+  const ccsSyntheticMarker = "CCS_PRIVATE_DIAG_CANARY_42a9c1";
+  const ccsDiagScript = path.join(ccsDiagBinDir, "ccs-diag");
+  const ccsDiagBody = [
+    `#!${process.execPath}`,
+    "const args = process.argv.slice(2);",
+    'if (args.includes("--version")) {',
+    '  process.stdout.write("ccs 8.11.1-diag\\n");',
+    "  process.exit(0);",
+    "}",
+    'const pIdx = args.indexOf("-p");',
+    'const prompt = pIdx >= 0 ? (args[pIdx + 1] || "") : "";',
+    `const markers = "Account: ${ccsSyntheticEmail}\\nPath: ${ccsSyntheticPath}\\nCanary: ${ccsSyntheticMarker}\\n";`,
+    'if (prompt.includes("FAIL_AUTH_STDERR")) {',
+    '  process.stderr.write("Authentication required: please login\\n" + markers + "x".repeat(6000));',
+    "  process.exit(1);",
+    "}",
+    'if (prompt.includes("FAIL_SIGNAL_STDERR")) {',
+    '  process.stderr.write("Terminating abnormally\\n" + markers);',
+    '  process.kill(process.pid, "SIGTERM");',
+    "  setInterval(() => {}, 1000);",
+    "  return;",
+    "}",
+    'if (prompt.includes("FAIL_RESULT_ERROR")) {',
+    '  process.stdout.write(JSON.stringify({ type: "result", is_error: true, result: "Permission denied at " + markers }) + "\\n");',
+    "  process.exit(2);",
+    "}",
+    'process.stderr.write("Internal failure\\n" + markers);',
+    "process.exit(2);",
+  ].join("\n") + "\n";
+  fs.writeFileSync(ccsDiagScript, ccsDiagBody, "utf8");
+  fs.chmodSync(ccsDiagScript, 0o755);
+  let ccsDiagBinary = ccsDiagScript;
+  if (process.platform === "win32") {
+    ccsDiagBinary = path.join(ccsDiagBinDir, "ccs-diag.cmd");
+    fs.writeFileSync(
+      ccsDiagBinary,
+      `@echo off\r\n"${process.execPath}" "${ccsDiagScript}" %*\r\n`,
+      "utf8",
+    );
+  }
+
+  const assertCcsSanitizedError = (resp, expectedStatusText, expectedCategory) => {
+    assert.equal(resp.error?.code, -32000);
+    const msg = resp.error?.message || "";
+    const serialized = JSON.stringify(resp);
+    assert.ok(msg.includes(expectedStatusText), `Expected '${expectedStatusText}' in: ${msg}`);
+    assert.ok(msg.includes(expectedCategory), `Expected '${expectedCategory}' in: ${msg}`);
+    for (const marker of [ccsSyntheticEmail, ccsSyntheticPath, ccsSyntheticMarker]) {
+      assert.ok(!serialized.includes(marker), `Synthetic diagnostic marker '${marker}' leaked into response: ${serialized}`);
+    }
+  };
+
+  const ccsDiagClient = createAdapterClient(ccsPluginDir, {
+    HOME: ccsHome,
+    USERPROFILE: ccsHome,
+    PATH: "",
+    CCS_BINARY: ccsDiagBinary,
+  });
+  try {
+    const diagProbe = await ccsDiagClient.rpc("agenthub/probe", {});
+    assert.equal(diagProbe.result?.available, true);
+    assert.equal(diagProbe.result?.version, "ccs 8.11.1-diag");
+
+    const diagNew = await ccsDiagClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    assert.ok(diagNew.result?.sessionId?.startsWith("ccs_work__"));
+
+    const genericFail = await ccsDiagClient.rpc("session/prompt", {
+      sessionId: diagNew.result.sessionId,
+      prompt: [{ text: "FAIL_GENERIC_STDERR" }],
+    });
+    assertCcsSanitizedError(genericFail, "code 2", "process exit error");
+
+    const authFail = await ccsDiagClient.rpc("session/prompt", {
+      sessionId: diagNew.result.sessionId,
+      prompt: [{ text: "FAIL_AUTH_STDERR" }],
+    });
+    assertCcsSanitizedError(authFail, "code 1", "authentication error");
+    assert.notEqual(genericFail.error?.message, authFail.error?.message);
+
+    const resultFail = await ccsDiagClient.rpc("session/prompt", {
+      sessionId: diagNew.result.sessionId,
+      prompt: [{ text: "FAIL_RESULT_ERROR" }],
+    });
+    assertCcsSanitizedError(resultFail, "code 2", "permission error");
+
+    if (process.platform !== "win32") {
+      const signalFail = await ccsDiagClient.rpc("session/prompt", {
+        sessionId: diagNew.result.sessionId,
+        prompt: [{ text: "FAIL_SIGNAL_STDERR" }],
+      });
+      assertCcsSanitizedError(signalFail, "SIGTERM", "signal termination");
+    }
+  } finally {
+    ccsDiagClient.close();
+  }
+  console.log("PASS: ccs ACP plugin isolated fake-CLI tests");
+  await (await import("./validate-cc-switch.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }

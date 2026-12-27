@@ -265,14 +265,16 @@ function nonEmptyTrimmed(value) {
   return value.trim();
 }
 
-async function parseTranscriptMetadata(filePath, fallbackNativeId, stat = null) {
+async function readTranscriptMetadata(filePath, fallbackNativeId, stat) {
+  const cached = transcriptSummaryCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ctimeMs === stat.ctimeMs) {
+    return cached.meta;
+  }
+  transcriptSummaryCache.delete(filePath);
   let raw;
   try {
     raw = await fsp.readFile(filePath, "utf8");
-  } catch (err) {
-    if (isMissingPathError(err)) {
-      transcriptSummaryCache.delete(filePath);
-    }
+  } catch {
     return null;
   }
 
@@ -288,16 +290,7 @@ async function parseTranscriptMetadata(filePath, fallbackNativeId, stat = null) 
   let outputTokens = 0;
   let cacheReadTokens = 0;
   let requests = 0;
-  let lastMs = 0;
-  if (stat && typeof stat.mtimeMs === "number") {
-    lastMs = Math.floor(stat.mtimeMs || 0);
-  } else {
-    try {
-      lastMs = Math.floor((await fsp.stat(filePath)).mtimeMs || 0);
-    } catch {
-      lastMs = 0;
-    }
-  }
+  let lastMs = Math.floor(stat.mtimeMs || 0);
 
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -355,7 +348,7 @@ async function parseTranscriptMetadata(filePath, fallbackNativeId, stat = null) 
     (customTitle || aiTitle || lastPrompt || summary || firstUserMessage || "").slice(0, 160) || null;
   const totalTokens = inputTokens + outputTokens;
 
-  return {
+  const meta = {
     nativeId,
     cwd: cwd || ".",
     title,
@@ -367,6 +360,8 @@ async function parseTranscriptMetadata(filePath, fallbackNativeId, stat = null) 
     requests,
     lastMs,
   };
+  transcriptSummaryCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, meta });
+  return meta;
 }
 
 export async function discoverSessions() {
@@ -437,18 +432,7 @@ export async function discoverSessions() {
       const { realPath, stat } = resolved;
       seenPaths.add(realPath);
 
-      const cached = transcriptSummaryCache.get(realPath);
-      let meta;
-      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-        meta = cached.meta;
-      } else {
-        meta = await parseTranscriptMetadata(realPath, fallbackId, stat);
-        if (meta) {
-          transcriptSummaryCache.set(realPath, { mtimeMs: stat.mtimeMs, size: stat.size, meta });
-        } else {
-          transcriptSummaryCache.delete(realPath);
-        }
-      }
+      const meta = await readTranscriptMetadata(realPath, fallbackId, stat);
       if (!meta) return null;
       return { realPath, meta };
     },
@@ -489,11 +473,7 @@ export async function discoverSessions() {
       transcriptSummaryCache.delete(cachedPath);
     }
   }
-  for (const sid of sessionPathIndex.keys()) {
-    if (!nextIndex.has(sid)) {
-      sessionPathIndex.delete(sid);
-    }
-  }
+  sessionPathIndex.clear();
   for (const [sid, realPath] of nextIndex.entries()) {
     sessionPathIndex.set(sid, realPath);
   }
@@ -565,19 +545,8 @@ export async function findSessionCwd(nativeId) {
   const found = await findTranscriptFile(nativeId);
   if (!found) return null;
   const { realPath, stat } = found;
-  const cached = transcriptSummaryCache.get(realPath);
-  let meta;
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    meta = cached.meta;
-  } else {
-    meta = await parseTranscriptMetadata(realPath, nativeId, stat);
-    if (meta) {
-      transcriptSummaryCache.set(realPath, { mtimeMs: stat.mtimeMs, size: stat.size, meta });
-    } else {
-      transcriptSummaryCache.delete(realPath);
-    }
-  }
-  return meta?.cwd && meta.cwd !== "." ? meta.cwd : null;
+  const meta = await readTranscriptMetadata(realPath, nativeId, stat);
+  return meta?.nativeId === nativeId && meta.cwd !== "." ? meta.cwd : null;
 }
 
 function formatToolOutput(content) {
@@ -627,6 +596,8 @@ export async function loadHistory(sessionId) {
     }
     if (!rec || typeof rec !== "object") continue;
 
+    const recordId = nonEmptyTrimmed(rec.sessionId || rec.session_id);
+    if (recordId && recordId !== nativeId) return [];
     const role = rec.message?.role || rec.role || rec.type || "";
     const content = rec.message?.content ?? rec.content ?? rec.text;
 

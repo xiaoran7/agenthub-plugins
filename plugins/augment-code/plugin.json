@@ -33,7 +33,6 @@
     "resume": true,
     "models": true,
     "history": true,
-    "approvals": true,
-    "slash_commands": false
+    "approvals": true
   }
 }
