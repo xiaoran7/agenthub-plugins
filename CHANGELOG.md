@@ -5,6 +5,15 @@
 ### Added
 
 - **`openhands` (`plugins/openhands`)**：新增零依赖 OpenHands CLI ACP 插件（Manifest v1，`id: "openhands"`，`session_prefix: "openhands_"`），支持 `agenthub/probe`、整数 `protocolVersion: 1` 的 `openhands acp` 代理（`initialize` / `session/new` / `session/load` / 多轮 `session/prompt` / `session/cancel` / `session/set_mode` / `session/request_permission`）、`OPENHANDS_SANDBOX_ROOT` 与宿主机 `cwd` 双向路径映射与越界/符号链接拦截、EOF/信号确定性子进程回收（`SIGTERM` -> `SIGKILL`）、本地 `agenthub/discover` / `agenthub/history` / `agenthub/models` 读取，并在 `scripts/validate-plugins.mjs` 补齐无容器自动化验证门禁。
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
+
+### Fixed & Improved
+
+- **Adapter child-process and probe diagnostics (`gemini_cli`, `zcode`, `grok_build`)**:
+  - Captured child `stderr` in bounded 4 KiB buffers for safe local error classification, attached child `error` and `close` handlers to prevent uncaught `EACCES`/`EPIPE` crashes, and replaced raw internal snake_case error codes with plain-language diagnostics including exit codes/signals, error categories, and recovery steps without echoing raw `stderr` into JSON-RPC responses.
+  - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
+  - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
+  - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
 
 ### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
 
