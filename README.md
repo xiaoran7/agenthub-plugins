@@ -19,6 +19,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `openclaw` | [OpenClaw](plugins/openclaw) | `openclaw_` | discover, launch, resume, approvals |
 | `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `qoder_` | discover, launch, resume, history, approvals |
 | `pi_coding_agent` | [Pi Coding Agent](plugins/pi-coding-agent) | `pi_agent_` | discover, launch, resume, models, history |
+| `ccs` | [CCS (Claude Code Switch)](plugins/ccs) | `ccs_` | discover, launch, resume |
 | `magpie` | [Magpie Gateway](plugins/magpie) | — *(read-only gateway)* | models (read-only) |
 
 ### Pi Coding Agent (`pi_coding_agent`) Usage Notes
