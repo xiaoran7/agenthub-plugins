@@ -1001,6 +1001,7 @@ process.exit(2);
   fs.writeFileSync(
     slowProbeBin,
     `#!${process.execPath}
+process.on("SIGTERM", () => {});
 setTimeout(() => {
   process.stdout.write("0.32.0\\n");
   process.exit(0);
@@ -1201,7 +1202,7 @@ if (attempt === 1) {
   };
 
   const initHangHarness = spawnQwenAdapterWithEnv(initHangBin, {
-    QWEN_ACP_REQUEST_TIMEOUT_MS: "150",
+    QWEN_ACP_REQUEST_TIMEOUT_MS: "750",
   });
   try {
     const timedOutInitRes = await initHangHarness.rpc("session/new", { cwd: "/tmp/qwen-hang", mcpServers: [] });

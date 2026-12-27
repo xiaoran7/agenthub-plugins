@@ -30,8 +30,7 @@ function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
   if (!raw) return fallbackMs;
   const parsed = Number(raw);
-  const floored = Math.floor(parsed);
-  return Number.isFinite(parsed) && floored > 0 ? floored : fallbackMs;
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
 }
 
 function formatDuration(ms) {
@@ -217,6 +216,7 @@ function probeQwenBinary(bin) {
   const out = spawnSync(probeSpec.command, probeSpec.args, {
     encoding: "utf8",
     timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
     maxBuffer: 1024 * 1024,
     ...probeSpec.options,
   });
