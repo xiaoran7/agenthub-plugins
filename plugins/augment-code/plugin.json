@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "augment_code",
+  "name": "Augment Code",
+  "display_name": "Augment Code",
+  "version": "0.1.0",
+  "category": "agent",
+  "description": "Augment Code (Auggie CLI) ACP 适配插件，支持本地会话发现、历史读取、工作区进程隔离与自动索引上传拦截",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/augment-code",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "augment_",
+  "icon": "icon.svg",
+  "aliases": [
+    "augment",
+    "auggie"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "auggie"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "resume": true,
+    "models": true,
+    "history": true,
+    "approvals": true,
+    "slash_commands": false
+  }
+}
