@@ -10,10 +10,12 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 
 | Plugin ID | Name | Session Prefix | Capabilities |
 | --- | --- | --- | --- |
+| `copilot_cli` | [GitHub Copilot CLI](plugins/copilot-cli) | `copilot_` | launch, approvals |
 | `dsh_acp` | [DeepSeek Harness (DSH ACP)](plugins/dsh-acp) | `dshacp_` | discover, launch, resume, models, approvals |
 | `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
+| `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `qoder_` | discover, launch, resume, history, approvals |
 | `qwen_code` | [Qwen Code](plugins/qwen-code) | `qwen_` | probe, discover, launch, resume, models, modes, history, cancel, approvals, permissions |
 
 > `qwen_code` targets upstream [`QwenLM/qwen-code`](https://github.com/QwenLM/qwen-code) `v0.32.0` (`qwen --acp`) with strict `~/.qwen` history isolation.
