@@ -6,6 +6,10 @@
 
 - **`jetbrains_junie` (`plugins/jetbrains-junie`)**: Added standalone JetBrains Junie CLI ACP adapter targeting upstream `4327.12` (`26.12.2`) with IDE-off `agenthub/probe` discovery (`JUNIE_BINARY`, `~/.local/bin/junie`, `~/.local/share/junie/current`, Windows `junie.bat` / npm `junie.cmd`, and `PATH`), safe Windows shim resolution (`resolveSpawnSpec`), stdio `junie --acp true` session proxy (`session/new` with explicit `cwd` and `mcpServers`, `junie_` session ID prefixing, `session/prompt`, `session/cancel`, `session/update` streaming, and bidirectional `session/request_permission`), defensive `junie list-models` parsing (`agenthub/models`), and isolated fake-CLI validation tests in `scripts/validate-plugins.mjs`.
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
