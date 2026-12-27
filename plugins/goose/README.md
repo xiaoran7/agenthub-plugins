@@ -25,6 +25,9 @@ To prevent unintended external extensions from starting automatically:
 | `GOOSE_BINARY` | Explicit path to the `goose` or `goose-acp` executable (bypasses `PATH` search). | Auto-discovered (`goose`, `goose-acp` in `~/.local/bin`, `~/.cargo/bin`, `PATH`) |
 | `GOOSE_ACP_ENABLED_EXTENSIONS` | Comma-separated opt-in list of Goose extensions passed in `_meta.enabledExtensions` on `session/new`. | Unset (`[]`, external extensions disabled) |
 | `GOOSE_ACP_CANCEL_TIMEOUT_MS` | Fallback convergence timeout (ms, range `20..5000`) for settling an in-flight `session/prompt` after `session/cancel` if the child does not reply promptly. | `500` |
+| `GOOSE_PROBE_TIMEOUT_MS` | Timeout (ms) for the `goose --version` probe executed by `agenthub/probe`. | `2500` |
+| `GOOSE_ACP_REQUEST_TIMEOUT_MS` | Timeout (ms) for ACP control RPCs (`initialize`, `session/new`, `session/load`, `session/set_mode`, `session/set_config_option`). Metadata RPCs (`discover`, `history`, `models`) remain bounded by the 4500ms internal budget. | `30000` |
+| `GOOSE_ACP_PROMPT_TIMEOUT_MS` | Timeout (ms) for an in-flight `session/prompt` turn before forwarding `session/cancel`, clearing pending state, and rejecting with a sanitized timeout error. | `600000` |
 | `GOOSE_MODEL` | Optional fallback model identifier surfaced by `agenthub/models` if configured in the environment. | Unset |
 
 ## Supported Protocol Methods
@@ -49,8 +52,10 @@ To prevent unintended external extensions from starting automatically:
 ### Verified (Automated, Isolated Fake-CLI & Unit Tests)
 
 - Manifest v1 schema, unique `goose_` prefix, and `registry.json` SHA-256 / byte-length integrity
-- Missing CLI probe (`available: false`) and graceful metadata fallbacks (`discover`, `models`, `history`)
-- Valid CLI probe (`--version`)
+- Missing CLI probe (`available: false`) with explicit `GOOSE_BINARY` diagnostics (missing and directory overrides) and graceful metadata fallbacks (`discover`, `models`, `history`)
+- Valid CLI probe (`--version`) and hardened probe failure diagnostics (non-executable `0644` `EACCES` on POSIX, non-zero exit, `SIGTERM`, and `GOOSE_PROBE_TIMEOUT_MS` timeout) without leaking raw `stderr`
+- Sanitized child-process exit classification (`authentication error`, `process exit error`, spawn `EACCES`) from bounded 4 KiB `stderr` capture without leaking raw `stderr`
+- Configurable control (`GOOSE_ACP_REQUEST_TIMEOUT_MS`, with hung `initialize` termination and clean respawn) and prompt (`GOOSE_ACP_PROMPT_TIMEOUT_MS`, with `session/cancel` forwarding, pending permission cleanup, and same-session recovery) timeouts
 - `initialize` handling for both `1` and `"1.0"` while forwarding integer `1` to child `goose acp`
 - `session/new` default `_meta.enabledExtensions: []` and `mcpServers: []` enforcement, plus `GOOSE_ACP_ENABLED_EXTENSIONS` opt-in
 - Two-round streaming `session/prompt` with `goose_`-prefixed `session/update` events

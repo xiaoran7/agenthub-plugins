@@ -636,8 +636,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/goose/adapter.mjs",
-          "sha256": "c499f6c2bbee04a1479f5bc8b6d6cbcfefd54ab2e4ffddf98c72c84830b1f169",
-          "size": 24222
+          "sha256": "7c0aa2de64a6a9d3a907748e6d14c2cbf8b035192fbcf3cd438e631a787bb4af",
+          "size": 33021
         },
         {
           "path": "icon.svg",
@@ -654,8 +654,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/goose/support.mjs",
-          "sha256": "36dae11a7733d1ff9425b3cc91ed03ad5936e0bdd0fb8716441fb2c26b8441ad",
-          "size": 9601
+          "sha256": "c67dcfeb19154d236affb70e6e54aeade07558916ad2be7460556b181c075509",
+          "size": 10705
         }
       ]
     },
