@@ -4,6 +4,7 @@
 
 ### Added
 
+- **`augment_code` (`plugins/augment-code`)**：新增零依赖 Augment Code (`auggie --acp`) ACP 适配插件，支持本地 `~/.augment/sessions-v2` 会话发现、历史读取（含路径遍历与符号链接逃逸校验）、`auggie model list --json` 模型查询与回退、工作区/会话级子进程隔离（固定 `--acp --workspace-root <cwd> --no-discover-workspaces --no-cloud`，禁止 `--allow-indexing`）、上游整数 `protocolVersion: 1` 协商、自动以 `reject_once` 拦截 `Allow indexing for` 权限提示、Windows `.cmd` npm shim 解析（`resolveSpawnSpec`），并在 `scripts/validate-plugins.mjs` 补充 6 项离线假 CLI / shim 契约测试。
 - **独立只读 Magpie 用量模块 (`plugins/magpie/usage.mjs` + `plugins/magpie/pricing.mjs`)**：零第三方依赖（Node 24+ 内置 ESM），实现全部 8 项 P3 对齐规则（脱敏输入守卫、`rejected`/`handed_on`/零 token 非失败行过滤、`served -> model -> req` 与 `cloud/`/`models/`/`[1m]` 模型归一化、缓存命中率与含长上下文阈值及零费率 `cache_write` 保留的分档 `cost_split` 计费、缺失配额显式 `unknown` 状态、精确六元组与 15 秒/会话跨源去重、显式时区偏移本地日切分桶、离线降级 `unknown` 结构化返回与多账号严格隔离）。
 - **离线合成对齐校验套件 (`scripts/validate-magpie-usage.mjs` + `scripts/validate-plugins.mjs`)**：使用内存与临时目录合成夹具验证上述 8 项用量回归；当 `plugins/magpie/plugin.json` 尚未合入时校验 `registry.json` 无孤立 `magpie` 条目，合入集成后（与 `#40` 对齐）则校验实际 `gateway` 清单能力、入口文件与 `registry.json` 文件清单一致性。
 - **`openclaw` (`plugins/openclaw`)**：新增零依赖本地 OpenClaw Gateway (`v2026.12.21`) ACP 桥接插件，支持 `agenthub/probe`、基于 `session/list` 的 `agenthub/discover`（离线/缺失优雅降级）、`cwd` 绝对路径归一化、强制空 `mcpServers: []`、脱敏子进程失败错误提示（固定错误类别、退出码与网关检查提示，不回传原始 stderr 或本机路径）、Gateway 断连透传与子进程自动重启恢复、`_meta` 与环境变量会话路由、双向 `session/request_permission` 审批转发及 Windows `.cmd` shim 解析，并在 `scripts/validate-plugins.mjs` 中补齐隔离 Fake-CLI 回归测试。
