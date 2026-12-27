@@ -315,6 +315,31 @@ let childInitPromise = null;
 let childNextId = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
+const activePromptTurns = new Map();
+
+function registerPromptTurn(nativeSessionId) {
+  const turn = {
+    sessionId: nativeSessionId,
+    cancelled: false,
+    dispatched: false,
+  };
+  let turns = activePromptTurns.get(nativeSessionId);
+  if (!turns) {
+    turns = new Set();
+    activePromptTurns.set(nativeSessionId, turns);
+  }
+  turns.add(turn);
+  return turn;
+}
+
+function unregisterPromptTurn(nativeSessionId, turn) {
+  const turns = activePromptTurns.get(nativeSessionId);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    activePromptTurns.delete(nativeSessionId);
+  }
+}
 
 export function classifyChildExit(code, signal, stderrText = "") {
   const text = String(stderrText || "");
@@ -503,6 +528,30 @@ function forwardCancel(params = {}) {
   return true;
 }
 
+function cancelSession(params = {}) {
+  const nativeSessionId = toNativeId(String(params.sessionId || ""));
+  const turns = activePromptTurns.get(nativeSessionId);
+  let cancelledPending = false;
+  let hasDispatched = false;
+
+  if (turns && turns.size > 0) {
+    for (const turn of turns) {
+      turn.cancelled = true;
+      if (turn.dispatched) {
+        hasDispatched = true;
+      } else {
+        cancelledPending = true;
+      }
+    }
+  }
+
+  if (cancelledPending && !hasDispatched) {
+    return true;
+  }
+
+  return forwardCancel(params);
+}
+
 async function handleRequest(msg) {
   const { id, method, params = {} } = msg;
   try {
@@ -545,18 +594,29 @@ async function handleRequest(msg) {
         break;
       }
       case "session/prompt": {
-        await ensureChildInit();
-        const nextParams = {
-          ...params,
-          sessionId: toNativeId(String(params.sessionId || "")),
-        };
-        const res = await childRequest("session/prompt", nextParams);
-        sendResult(id, res);
+        const nativeSessionId = toNativeId(String(params.sessionId || ""));
+        const turn = registerPromptTurn(nativeSessionId);
+        try {
+          await ensureChildInit();
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          turn.dispatched = true;
+          const nextParams = {
+            ...params,
+            sessionId: nativeSessionId,
+          };
+          const res = await childRequest("session/prompt", nextParams);
+          sendResult(id, res);
+        } finally {
+          unregisterPromptTurn(nativeSessionId, turn);
+        }
         break;
       }
       case "session/cancel": {
-        const forwarded = forwardCancel(params);
-        sendResult(id, { cancelled: forwarded });
+        const cancelled = cancelSession(params);
+        sendResult(id, { cancelled });
         break;
       }
       default: {
@@ -601,7 +661,7 @@ if (isMain) {
     }
 
     if (msg.method === "session/cancel" && msg.id === undefined) {
-      forwardCancel(msg.params || {});
+      cancelSession(msg.params || {});
       return;
     }
 

@@ -435,6 +435,10 @@ const args = process.argv.slice(2);
 const authMode = process.env.FAKE_CURSOR_AUTH_MODE || "authenticated";
 const authLog = process.env.FAKE_CURSOR_AUTH_LOG || "";
 const exitMode = process.env.FAKE_CURSOR_EXIT_MODE || "";
+const eventLog = process.env.FAKE_CURSOR_EVENT_LOG || "";
+const logEvent = (entry) => {
+  if (eventLog) fs.appendFileSync(eventLog, JSON.stringify(entry) + "\\n");
+};
 
 if (args.includes("--version")) {
   process.stdout.write("2026.12.23-045d656\\n");
@@ -479,6 +483,7 @@ rl.on("line", (line) => {
 
   if (msg.method === "session/cancel") {
     const sid = String(msg.params?.sessionId || "");
+    logEvent({ method: "session/cancel", sessionId: sid });
     const cancelFn = pendingCancels.get(sid);
     if (cancelFn) {
       pendingCancels.delete(sid);
@@ -575,6 +580,7 @@ rl.on("line", (line) => {
     const promptText = Array.isArray(params.prompt)
       ? params.prompt.map((p) => p?.text || "").join(" ")
       : "";
+    logEvent({ method: "session/prompt", sessionId: sid, promptText });
 
     if (promptText.includes("CANCEL_TURN")) {
       send({
@@ -716,9 +722,18 @@ rl.on("line", (line) => {
   assert.match(curUnauthNew.error?.message || "", /CURSOR_API_KEY/);
   assert.equal(fs.existsSync(authCallLog), false, "Adapter must never auto-invoke authenticate");
 
-  // 5c. Interactive fake-CLI session: initialize, probe, cwd scoping, streaming updates, permission round-trip, session/load, 2-turn prompt, session/cancel
+  // 5c. Interactive fake-CLI session: initialize, probe, cwd scoping, streaming updates, permission round-trip, session/load, 2-turn prompt, immediate & in-flight session/cancel
   const workspaceDir = path.join(tmpHome, "cursor-workspace");
   fs.mkdirSync(workspaceDir, { recursive: true });
+  const cursorEventLog = path.join(fakeCursorDir, "cursor-events.jsonl");
+  const readCursorEvents = () => {
+    if (!fs.existsSync(cursorEventLog)) return [];
+    return fs
+      .readFileSync(cursorEventLog, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  };
   const cursorPluginDir = path.join(rootDir, "plugins/cursor-cli");
   const cursorManifest = JSON.parse(fs.readFileSync(path.join(cursorPluginDir, "plugin.json"), "utf8"));
   const cursorChild = spawn(process.execPath, cursorManifest.runtime.args, {
@@ -729,6 +744,7 @@ rl.on("line", (line) => {
       USERPROFILE: tmpHome,
       CURSOR_AGENT_BINARY: fakeCursorBin,
       FAKE_CURSOR_AUTH_MODE: "authenticated",
+      FAKE_CURSOR_EVENT_LOG: cursorEventLog,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -818,6 +834,52 @@ rl.on("line", (line) => {
     assert.equal(turn2Resp.result?.stopReason, "end_turn");
     assert.equal(turn2Resp.result?.turn, 2);
 
+    // Same-batch immediate cancel: single stdin.write with session/prompt + session/cancel notification.
+    // Must settle with stopReason="cancelled" without dispatching session/prompt to the child CLI.
+    const immediateCancelId = cursorNextId++;
+    const immediateCancelPromise = new Promise((resolve) => {
+      cursorPending.set(immediateCancelId, { resolve });
+    });
+    const batchLines =
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: immediateCancelId,
+        method: "session/prompt",
+        params: {
+          sessionId: "cursor_native_cur_1",
+          prompt: [{ type: "text", text: "IMMEDIATE_CANCEL_TURN" }],
+        },
+      }) +
+      "\n" +
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "cursor_native_cur_1" },
+      }) +
+      "\n";
+    cursorChild.stdin.write(batchLines);
+    const immediateCancelResp = await immediateCancelPromise;
+    assert.equal(immediateCancelResp.result?.stopReason, "cancelled");
+
+    // Next turn after same-batch cancel must dispatch and complete normally (turn 3 proves immediate cancel never reached CLI).
+    const afterImmediateResp = await cursorRpc("session/prompt", {
+      sessionId: "cursor_native_cur_1",
+      prompt: [{ type: "text", text: "after immediate cancel" }],
+    });
+    assert.equal(afterImmediateResp.result?.stopReason, "end_turn");
+    assert.equal(afterImmediateResp.result?.turn, 3);
+
+    const eventsBeforeInflight = readCursorEvents();
+    assert.ok(
+      !eventsBeforeInflight.some((e) => e.promptText === "IMMEDIATE_CANCEL_TURN"),
+      "Same-batch cancelled prompt must not be dispatched to child CLI",
+    );
+    assert.ok(
+      !eventsBeforeInflight.some((e) => e.method === "session/cancel"),
+      "Same-batch pre-dispatch cancel should not forward a spurious session/cancel to child CLI",
+    );
+
+    // In-flight cancel: once session/prompt is dispatched, session/cancel notification must still be forwarded.
     const cancelUpdateSeen = new Promise((resolve) => {
       const prevLen = cursorUpdates.length;
       const onLine = () => {
@@ -846,7 +908,28 @@ rl.on("line", (line) => {
     );
     const cancelResp = await cancelPromptPromise;
     assert.equal(cancelResp.result?.stopReason, "cancelled");
-    assert.equal(cancelResp.result?.turn, 3);
+    assert.equal(cancelResp.result?.turn, 4);
+
+    // Next turn after in-flight cancel must also work normally.
+    const afterInflightResp = await cursorRpc("session/prompt", {
+      sessionId: "cursor_native_cur_1",
+      prompt: [{ type: "text", text: "after inflight cancel" }],
+    });
+    assert.equal(afterInflightResp.result?.stopReason, "end_turn");
+    assert.equal(afterInflightResp.result?.turn, 5);
+
+    const eventsAfterInflight = readCursorEvents();
+    const cancelTurnIdx = eventsAfterInflight.findIndex(
+      (e) => e.method === "session/prompt" && e.promptText === "CANCEL_TURN",
+    );
+    const cancelForwardIdx = eventsAfterInflight.findIndex(
+      (e) => e.method === "session/cancel",
+    );
+    assert.ok(cancelTurnIdx >= 0, "In-flight CANCEL_TURN prompt should reach child CLI");
+    assert.ok(
+      cancelForwardIdx > cancelTurnIdx,
+      "In-flight session/cancel should be forwarded to child CLI after session/prompt",
+    );
   } finally {
     cursorChild.kill();
   }
