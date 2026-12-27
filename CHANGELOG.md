@@ -7,6 +7,10 @@
 - **`mcp_inspector` (`plugins/mcp-inspector`)**: Added a zero-dependency, read-only MCP Inspector utility tool plugin (`category: "tool"`, `session_prefix: "mcpinsp_"`, `launch: false`, `resume: false`) aligned with `@modelcontextprotocol/inspector` v2.21.0 CLI (`--cli --format json --stored-auth-only --connect-timeout`), supporting `agenthub/probe`, isolated local `stdio` discovery (`agenthub/discover`), and read-only `initialize` + `tools/list --strict` inspection (`agenthub/history`, including exit code `6` `schemaFindings`) with a bounded `<= 3500ms` timeout, child process-tree reaping, Windows `.cmd` shim resolution, and explicit rejection of agent lifecycle methods, `tools/call`, and remote HTTP/SSE URLs.
 - **Validation (`scripts/validate-plugins.mjs`)**: Added isolated fake `mcp-inspector` CLI + local fake stdio MCP server verification covering tool list output, `inputSchema` and `--strict` `schemaFindings` (exit code `6`), timeout and POSIX process-tree reaping (`ESRCH` PID check), missing CLI handling, two consecutive request rounds, unsupported agent/tool-call/remote-URL rejection, and Windows `.cmd` shim resolution. Untested boundaries (live Windows host `taskkill /T /F`, live upstream npm CLI binary, and real remote MCP servers) are documented in `plugins/mcp-inspector/README.md`.
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
