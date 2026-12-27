@@ -5299,9 +5299,19 @@ rl.on("line", async (line) => {
     }
     const text = (msg.params?.prompt || []).map((p) => p?.text || "").join("\\n");
     if (text.includes("TRIGGER_EXIT")) {
+      process.stderr.write("Unexpected internal failure\\nAccount: synthetic.aug+exit@example.invalid\\nNote: AUG_EXIT_CANARY_8f3a1c\\n");
       process.exit(1);
     }
     turnCount += 1;
+
+    if (text.includes("TRIGGER_PROMPT_TIMEOUT")) {
+      const timer = setTimeout(() => {
+        pendingPrompts.delete(sid);
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", pid: process.pid } });
+      }, 10000);
+      pendingPrompts.set(sid, { id: msg.id, timer });
+      return;
+    }
 
     if (text.includes("TRIGGER_CANCEL")) {
       const timer = setTimeout(() => {
@@ -5696,7 +5706,28 @@ rl.on("line", async (line) => {
       prompt: [{ type: "text", text: "TRIGGER_EXIT" }],
     });
     assert.ok(crashResp.error, "Expected error when upstream child exits mid-prompt");
-    assert.match(crashResp.error.message, /auggie_acp_exited/);
+    assert.equal(crashResp.error.code, -32000);
+    assert.ok(
+      crashResp.error.message.includes("code 1"),
+      `Expected 'code 1' in sanitized exit error, got: ${crashResp.error.message}`,
+    );
+    assert.ok(
+      crashResp.error.message.includes("process exit error"),
+      `Expected 'process exit error' in sanitized exit error, got: ${crashResp.error.message}`,
+    );
+    assert.ok(
+      !crashResp.error.message.includes("auggie_acp_exited"),
+      `Legacy code 'auggie_acp_exited' must not appear in: ${crashResp.error.message}`,
+    );
+    const crashSerialized = JSON.stringify(crashResp);
+    assert.ok(
+      !crashSerialized.includes("synthetic.aug+exit@example.invalid"),
+      `Raw stderr email canary leaked into response: ${crashSerialized}`,
+    );
+    assert.ok(
+      !crashSerialized.includes("AUG_EXIT_CANARY_8f3a1c"),
+      `Raw stderr note canary leaked into response: ${crashSerialized}`,
+    );
 
     const reloadedAfterExit = await augSess.rpc("session/prompt", {
       sessionId: newA.sessionId,
@@ -5810,6 +5841,106 @@ rl.on("line", async (line) => {
     } finally {
       delayedSess.close();
     }
+
+    // Augment Test 8: AUGGIE_PROMPT_TIMEOUT_MS sends session/cancel and recovers; AUGGIE_REQUEST_TIMEOUT_MS kills stalled setup child and recovers
+    const augTimeoutLog = path.join(tmpHome, "fake-auggie-timeout-events.jsonl");
+    const readTimeoutEvents = () => {
+      if (!fs.existsSync(augTimeoutLog)) return [];
+      return fs
+        .readFileSync(augTimeoutLog, "utf8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    };
+    const waitForTimeoutEvent = async (predicate, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const found = readTimeoutEvents().find(predicate);
+        if (found) return found;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error("Timed out waiting for fake-auggie timeout event");
+    };
+
+    const promptTimeoutSess = startAdapterSession(augPluginDir, {
+      ...augBaseEnv,
+      FAKE_AUGGIE_LOG: augTimeoutLog,
+      AUGGIE_PROMPT_TIMEOUT_MS: "150",
+    });
+    try {
+      await promptTimeoutSess.rpc("initialize", { protocolVersion: 1 });
+      const createdT = await promptTimeoutSess.rpc("session/new", { cwd: repoA, mcpServers: [] });
+      const warmTurn = await promptTimeoutSess.rpc("session/prompt", {
+        sessionId: createdT.sessionId,
+        prompt: [{ type: "text", text: "warm before prompt timeout" }],
+      });
+      assert.equal(warmTurn.stopReason, "end_turn");
+
+      const timedOutPrompt = await promptTimeoutSess.rpcRaw("session/prompt", {
+        sessionId: createdT.sessionId,
+        prompt: [{ type: "text", text: "TRIGGER_PROMPT_TIMEOUT" }],
+      });
+      assert.equal(timedOutPrompt.error?.code, -32000);
+      assert.match(timedOutPrompt.error?.message || "", /session\/prompt.*timed out/i);
+      await waitForTimeoutEvent((e) => e.event === "session/cancel" && e.pid === warmTurn.pid);
+
+      const recoveredPrompt = await promptTimeoutSess.rpc("session/prompt", {
+        sessionId: createdT.sessionId,
+        prompt: [{ type: "text", text: "prompt after prompt timeout recovery" }],
+      });
+      assert.equal(recoveredPrompt.stopReason, "end_turn");
+      assert.equal(recoveredPrompt.pid, warmTurn.pid);
+    } finally {
+      promptTimeoutSess.close();
+    }
+
+    const setupTimeoutRelease = path.join(tmpHome, "never-created-release.flag");
+    const setupTimeoutLog = path.join(tmpHome, "fake-auggie-setup-timeout.jsonl");
+    const setupTimeoutSess = startAdapterSession(augPluginDir, {
+      ...augBaseEnv,
+      FAKE_AUGGIE_LOG: setupTimeoutLog,
+      FAKE_AUGGIE_DELAY_LOAD_DIR: path.resolve(repoDelayed),
+      FAKE_AUGGIE_RELEASE_LOAD_FILE: setupTimeoutRelease,
+      AUGGIE_REQUEST_TIMEOUT_MS: "150",
+    });
+    try {
+      await setupTimeoutSess.rpc("initialize", { protocolVersion: 1 });
+      const stalledLoad = await setupTimeoutSess.rpcRaw("session/load", {
+        sessionId: "augment_stalled_setup_1",
+        cwd: repoDelayed,
+        mcpServers: [],
+      });
+      assert.equal(stalledLoad.error?.code, -32000);
+      assert.match(stalledLoad.error?.message || "", /session\/load.*timed out/i);
+
+      const setupEvents = fs.existsSync(setupTimeoutLog)
+        ? fs
+            .readFileSync(setupTimeoutLog, "utf8")
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+        : [];
+      const stalledEvt = setupEvents.find((e) => e.event === "session/load");
+      assert.ok(stalledEvt?.pid, "Expected stalled session/load event with PID");
+      assert.equal(
+        await waitForPidExit(stalledEvt.pid),
+        true,
+        "Stalled child during session/load timeout must be terminated",
+      );
+
+      // Subsequent setup on a healthy workspace must spawn cleanly
+      const recoveredNew = await setupTimeoutSess.rpc("session/new", { cwd: repoA, mcpServers: [] });
+      assert.ok(recoveredNew.sessionId.startsWith("augment_"));
+      const recoveredTurn = await setupTimeoutSess.rpc("session/prompt", {
+        sessionId: recoveredNew.sessionId,
+        prompt: [{ type: "text", text: "after setup timeout recovery" }],
+      });
+      assert.equal(recoveredTurn.stopReason, "end_turn");
+      assert.notEqual(recoveredTurn.pid, stalledEvt.pid);
+    } finally {
+      setupTimeoutSess.close();
+    }
+    console.log("PASS: augment_code request & prompt timeout recovery tests");
   } finally {
     augSess.close();
   }
@@ -5822,6 +5953,7 @@ rl.on("line", async (line) => {
   const missingGeminiPath = path.join(diagDir, "missing-gemini-bin");
   const missingGrokPath = path.join(diagDir, "missing-grok-bin");
   const missingZcodePath = path.join(diagDir, "missing-zcode.cjs");
+  const missingAuggiePath = path.join(diagDir, "missing-auggie-bin");
 
   // 6a. Invalid override probes (missing path and directory path)
   const [gemProbeMissing] = await callAdapter(
@@ -5864,6 +5996,28 @@ rl.on("line", async (line) => {
   assert.equal(zcodeProbeMissing.version, null);
   assert.ok(zcodeProbeMissing.error.includes("ZCODE_APP_SERVER_PATH"));
   assert.ok(zcodeProbeMissing.error.includes(missingZcodePath));
+
+  const [augProbeMissing] = await callAdapter(
+    augPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, AUGGIE_CODING_AGENT_DIR: augDataDir, AUGGIE_BINARY: missingAuggiePath },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(augProbeMissing.available, false);
+  assert.equal(augProbeMissing.binary_path, null);
+  assert.equal(augProbeMissing.version, null);
+  assert.ok(augProbeMissing.error.includes("AUGGIE_BINARY"));
+  assert.ok(augProbeMissing.error.includes(missingAuggiePath));
+
+  const [augProbeDir] = await callAdapter(
+    augPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, AUGGIE_CODING_AGENT_DIR: augDataDir, AUGGIE_BINARY: diagDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(augProbeDir.available, false);
+  assert.equal(augProbeDir.binary_path, null);
+  assert.equal(augProbeDir.version, null);
+  assert.ok(augProbeDir.error.includes("AUGGIE_BINARY"));
+  assert.ok(augProbeDir.error.includes(diagDir));
   console.log("PASS: invalid override probe diagnostics tests");
 
   // 6b. grok-build resumable gating when grok is missing vs present
@@ -5951,6 +6105,19 @@ rl.on("line", async (line) => {
     assert.match(grokEacces.error?.message || "", /EACCES|permission denied/i);
     assert.ok(grokEacces.error?.message?.includes(nonExecFile));
     assert.equal(grokAlive.result?.protocolVersion, "1.0");
+
+    const [augEacces, augAlive] = await callAdapterRaw(
+      augPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, AUGGIE_CODING_AGENT_DIR: augDataDir, AUGGIE_BINARY: nonExecFile },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.equal(augEacces.error?.code, -32000);
+    assert.match(augEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(augEacces.error?.message?.includes(nonExecFile));
+    assert.equal(augAlive.result?.protocolVersion, "1.0");
     console.log("PASS: spawn EACCES handling tests");
   }
 
@@ -6038,6 +6205,21 @@ rl.on("line", async (line) => {
     );
     assertSanitizedExitResponse(grokGenericExitErr, "code 2", "process exit error", null);
     assert.notEqual(grokAuthExitErr.error?.message, grokGenericExitErr.error?.message);
+
+    const [augAuthExitErr] = await callAdapterRaw(
+      augPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, AUGGIE_CODING_AGENT_DIR: augDataDir, AUGGIE_BINARY: authFailingScript },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assertSanitizedExitResponse(augAuthExitErr, "code 1", "authentication error", "auggie_acp_exited");
+
+    const [augGenericExitErr] = await callAdapterRaw(
+      augPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, AUGGIE_CODING_AGENT_DIR: augDataDir, AUGGIE_BINARY: genericFailingScript },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assertSanitizedExitResponse(augGenericExitErr, "code 2", "process exit error", "auggie_acp_exited");
+    assert.notEqual(augAuthExitErr.error?.message, augGenericExitErr.error?.message);
   }
   console.log("PASS: non-zero exit sanitized diagnostics tests");
 
@@ -6091,6 +6273,21 @@ rl.on("line", async (line) => {
     assert.equal(grokTimeoutErr.error?.code, -32000);
     assert.match(grokTimeoutErr.error?.message || "", /timed out/i);
     assert.match(grokTimeoutErr.error?.message || "", /grok/i);
+
+    const [augInitTimeoutErr] = await callAdapterRaw(
+      augPluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        AUGGIE_CODING_AGENT_DIR: augDataDir,
+        AUGGIE_BINARY: hangingScript,
+        AUGGIE_REQUEST_TIMEOUT_MS: "150",
+      },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assert.equal(augInitTimeoutErr.error?.code, -32000);
+    assert.match(augInitTimeoutErr.error?.message || "", /timed out/i);
+    assert.match(augInitTimeoutErr.error?.message || "", /augment|auggie/i);
   }
   console.log("PASS: bounded request and prompt timeout tests");
 
@@ -6125,6 +6322,13 @@ rl.on("line", async (line) => {
         baseEnv: { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok") },
         binEnv: "GROK_BINARY",
         timeoutEnv: "GROK_PROBE_TIMEOUT_MS",
+      },
+      {
+        name: "augment-code",
+        dir: augPluginDir,
+        baseEnv: { HOME: tmpHome, USERPROFILE: tmpHome, AUGGIE_CODING_AGENT_DIR: augDataDir },
+        binEnv: "AUGGIE_BINARY",
+        timeoutEnv: "AUGGIE_PROBE_TIMEOUT_MS",
       },
     ];
 
@@ -6192,6 +6396,22 @@ rl.on("line", async (line) => {
       assert.equal(probeHealthy.version, "1.2.3");
       assert.equal(probeHealthy.error, null);
     }
+
+    // Invalid/non-positive AUGGIE_PROBE_TIMEOUT_MS must fall back to default (2500ms)
+    const [augInvalidTimeoutProbe] = await callAdapter(
+      augPluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        AUGGIE_CODING_AGENT_DIR: augDataDir,
+        AUGGIE_BINARY: probeHealthyScript,
+        AUGGIE_PROBE_TIMEOUT_MS: "0",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(augInvalidTimeoutProbe.available, true);
+    assert.equal(augInvalidTimeoutProbe.version, "1.2.3");
+    assert.equal(augInvalidTimeoutProbe.error, null);
     console.log("PASS: probe executability, exit/signal/timeout, and healthy control tests");
   }
 

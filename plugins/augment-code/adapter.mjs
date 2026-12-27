@@ -9,6 +9,41 @@ const PLUGIN_NAME = "agenthub-augment-code-acp";
 const PLUGIN_VERSION = "0.1.0";
 const SESSION_PREFIX = "augment_";
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const STDERR_CAPTURE_LIMIT = 4096;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
 
 function parseCacheDirArg(argv = process.argv.slice(2)) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -127,10 +162,37 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-function discoverAuggieBinary() {
+function isRegularFile(filePath) {
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function inspectAuggieBinary() {
   const override = (process.env.AUGGIE_BINARY || "").trim();
   if (override) {
-    return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `AUGGIE_BINARY points to a path that does not exist: ${override}. Update or unset AUGGIE_BINARY to use default Augment Code CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `AUGGIE_BINARY must point to a file, not a directory: ${override}. Update or unset AUGGIE_BINARY to use default Augment Code CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `AUGGIE_BINARY cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset AUGGIE_BINARY and try again.`,
+      };
+    }
   }
   const home = homeDir();
   const candidates = [
@@ -140,17 +202,175 @@ function discoverAuggieBinary() {
     path.join(home, "AppData", "Roaming", "npm", "auggie.cmd"),
   ];
   for (const c of candidates) {
-    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    if (isRegularFile(c)) return { binary: c, error: null };
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `auggie${ext}`);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      if (isRegularFile(full)) return { binary: full, error: null };
     }
   }
-  return null;
+  return {
+    binary: null,
+    error: "Augment Code CLI (auggie) was not found in PATH or ~/.local/bin. Install @augmentcode/auggie or set AUGGIE_BINARY to its executable path.",
+  };
+}
+
+function discoverAuggieBinary() {
+  return inspectAuggieBinary().binary;
+}
+
+function formatAuggieSpawnError(bin, err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES" || code === "EPERM") {
+    return new Error(
+      `Failed to launch Augment Code CLI (${bin}): permission denied (${code}). Ensure the binary is executable (for example, chmod +x) or update AUGGIE_BINARY.`,
+    );
+  }
+  if (code === "ENOENT") {
+    return new Error(
+      `Failed to launch Augment Code CLI (${bin}): missing binary or dependency (ENOENT). Verify that Augment Code CLI (auggie) is installed properly or update AUGGIE_BINARY.`,
+    );
+  }
+  if (code === "ENOEXEC") {
+    return new Error(
+      `Failed to launch Augment Code CLI (${bin}): invalid executable (ENOEXEC). Verify that AUGGIE_BINARY points to a runnable executable.`,
+    );
+  }
+  return new Error(
+    `Failed to launch Augment Code CLI (${bin}): spawn error${code ? ` (${code})` : ""}. Verify that Augment Code CLI (auggie) is installed and AUGGIE_BINARY points to a valid executable.`,
+  );
+}
+
+function classifyAuggieExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'auggie' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+(?:api[\s_-]?key|token)|(?:api[\s_-]?key|token)\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run 'auggie login' in a terminal to sign in or refresh your credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'auggie' in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Augment Code CLI (auggie) is installed properly or update AUGGIE_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'auggie' in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'auggie' in a terminal to inspect local diagnostics and check your installation or authentication.",
+  };
+}
+
+function formatAuggieExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyAuggieExitDiagnostics(code, signal, stderrText);
+  return new Error(`Augment Code CLI ACP process ${status} (${category}). ${hint}`);
+}
+
+function classifyAuggieProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `Augment Code CLI version probe timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'auggie --version' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Augment Code CLI version probe failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update AUGGIE_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Augment Code CLI version probe failed (missing binary or dependency: ENOENT). Verify that Augment Code CLI (auggie) is installed properly or update AUGGIE_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Augment Code CLI version probe failed (invalid executable: ENOEXEC). Verify that AUGGIE_BINARY points to a runnable executable.";
+  }
+  return `Augment Code CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Augment Code CLI (auggie) is installed and AUGGIE_BINARY points to a valid executable.`;
+}
+
+function probeAuggieBinary(bin) {
+  const probeTimeoutMs = resolveTimeoutMs("AUGGIE_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+  let probeSpec;
+  try {
+    probeSpec = resolveSpawnSpec(bin, ["--version"]);
+  } catch {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: "Augment Code CLI version probe failed (invalid executable specification). Verify AUGGIE_BINARY points to a valid executable.",
+    };
+  }
+  const out = spawnSync(probeSpec.command, probeSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    maxBuffer: 1024 * 1024,
+    ...probeSpec.options,
+  });
+  if (out.error) {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: classifyAuggieProbeSpawnError(out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyAuggieExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Augment Code CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyAuggieExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Augment Code CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  return {
+    available: true,
+    binary_path: bin,
+    version: (out.stdout || "").trim().slice(0, 80) || null,
+    error: null,
+  };
 }
 
 function readJsonSafe(filePath) {
@@ -588,9 +808,9 @@ function unregisterActivePrompt(nativeId, turn) {
 }
 
 function spawnAuggieProcess(cwd) {
-  const bin = discoverAuggieBinary();
+  const { binary: bin, error } = inspectAuggieBinary();
   if (!bin) {
-    throw new Error("auggie CLI 未在 PATH 或 ~/.local/bin 中找到");
+    throw new Error(error);
   }
   const resolvedCwd = path.resolve(String(cwd || process.cwd()));
   const args = [
@@ -606,9 +826,22 @@ function spawnAuggieProcess(cwd) {
   const spec = resolveSpawnSpec(bin, args);
   const child = spawn(spec.command, spec.args, {
     cwd: fs.existsSync(resolvedCwd) ? resolvedCwd : undefined,
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "pipe"],
     ...spec.options,
   });
+
+  const stderrCollector = createStderrCollector();
+  if (child.stderr) {
+    child.stderr.on("data", (chunk) => stderrCollector.append(chunk));
+  }
+  if (child.stdin) {
+    child.stdin.on("error", () => {
+      // Handled by child error/close listeners
+    });
+  }
+
+  let closed = false;
+  let closeError = null;
 
   const ctx = {
     cwd: resolvedCwd,
@@ -618,23 +851,92 @@ function spawnAuggieProcess(cwd) {
     pending: new Map(),
     sessionIds: new Set(),
     isAlive() {
-      return Boolean(this.child && !this.child.killed && this.child.exitCode === null);
+      return Boolean(
+        this.child &&
+          !this.child.killed &&
+          this.child.exitCode === null &&
+          this.child.signalCode === null,
+      );
     },
     write(payload) {
       if (!this.isAlive()) {
-        throw new Error("auggie_acp_exited");
+        throw (
+          closeError ||
+          formatAuggieExitError(
+            this.child?.exitCode ?? null,
+            this.child?.signalCode ?? null,
+            stderrCollector.getText(),
+          )
+        );
       }
       this.child.stdin.write(JSON.stringify(payload) + "\n");
     },
-    request(method, params) {
+    request(method, params, timeoutMs) {
       const reqId = this.nextId++;
+      const effectiveTimeoutMs =
+        typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? Math.floor(timeoutMs)
+          : method === "session/prompt"
+            ? resolveTimeoutMs("AUGGIE_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS)
+            : resolveTimeoutMs("AUGGIE_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
       return new Promise((resolve, reject) => {
         if (!this.isAlive()) {
-          reject(new Error("auggie_acp_exited"));
+          reject(
+            closeError ||
+              formatAuggieExitError(
+                this.child?.exitCode ?? null,
+                this.child?.signalCode ?? null,
+                stderrCollector.getText(),
+              ),
+          );
           return;
         }
-        this.pending.set(String(reqId), { resolve, reject });
-        this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: reqId, method, params }) + "\n");
+        const timer = setTimeout(() => {
+          const pending = this.pending.get(String(reqId));
+          if (!pending) return;
+          this.pending.delete(String(reqId));
+          if (method === "session/prompt" && params?.sessionId && this.isAlive()) {
+            try {
+              this.child.stdin.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "session/cancel",
+                  params: { sessionId: params.sessionId },
+                }) + "\n",
+              );
+            } catch {
+              // ignore
+            }
+          } else if (
+            (!this.initialized ||
+              method === "initialize" ||
+              method === "session/new" ||
+              method === "session/load") &&
+            this.isAlive()
+          ) {
+            this.kill();
+          }
+          reject(
+            new Error(
+              `Augment Code CLI request '${method}' timed out after ${formatDuration(effectiveTimeoutMs)}. Run 'auggie' in a terminal to complete sign-in or verify the CLI is responsive.`,
+            ),
+          );
+        }, effectiveTimeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+        this.pending.set(String(reqId), { resolve, reject, timer });
+        try {
+          this.child.stdin.write(
+            JSON.stringify({ jsonrpc: "2.0", id: reqId, method, params }) + "\n",
+          );
+        } catch (err) {
+          this.pending.delete(String(reqId));
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `Failed to send '${method}' request to Augment Code CLI: ${err instanceof Error ? err.message : String(err)}. Retry or restart the session.`,
+            ),
+          );
+        }
       });
     },
     kill() {
@@ -649,6 +951,24 @@ function spawnAuggieProcess(cwd) {
   };
 
   allProcesses.add(ctx);
+
+  const cleanup = (err) => {
+    if (closed) return;
+    closed = true;
+    closeError = err;
+    for (const [reqId, p] of ctx.pending.entries()) {
+      ctx.pending.delete(reqId);
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    for (const [hostReqId, entry] of hostPermissions.entries()) {
+      if (entry.ctx === ctx) hostPermissions.delete(hostReqId);
+    }
+    for (const sid of ctx.sessionIds) {
+      if (sessionProcesses.get(sid) === ctx) sessionProcesses.delete(sid);
+    }
+    allProcesses.delete(ctx);
+  };
 
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
@@ -665,8 +985,17 @@ function spawnAuggieProcess(cwd) {
       const p = ctx.pending.get(String(msg.id));
       if (p) {
         ctx.pending.delete(String(msg.id));
-        if (msg.error) p.reject(new Error(msg.error.message || "auggie_acp_error"));
-        else p.resolve(msg.result ?? null);
+        clearTimeout(p.timer);
+        if (msg.error) {
+          p.reject(
+            new Error(
+              msg.error.message ||
+                "Augment Code CLI ACP returned an unspecified error. Check your Augment Code CLI configuration and try again.",
+            ),
+          );
+        } else {
+          p.resolve(msg.result ?? null);
+        }
       }
       return;
     }
@@ -717,20 +1046,11 @@ function spawnAuggieProcess(cwd) {
   });
 
   child.on("error", (err) => {
-    for (const [, p] of ctx.pending.entries()) p.reject(err);
-    ctx.pending.clear();
+    cleanup(formatAuggieSpawnError(bin, err));
   });
 
-  child.on("exit", () => {
-    for (const [, p] of ctx.pending.entries()) p.reject(new Error("auggie_acp_exited"));
-    ctx.pending.clear();
-    for (const [hostReqId, entry] of hostPermissions.entries()) {
-      if (entry.ctx === ctx) hostPermissions.delete(hostReqId);
-    }
-    for (const sid of ctx.sessionIds) {
-      if (sessionProcesses.get(sid) === ctx) sessionProcesses.delete(sid);
-    }
-    allProcesses.delete(ctx);
+  child.on("close", (code, signal) => {
+    cleanup(formatAuggieExitError(code, signal, stderrCollector.getText()));
   });
 
   return ctx;
@@ -794,23 +1114,17 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const bin = discoverAuggieBinary();
-        let version = null;
-        if (bin) {
-          const probeSpec = resolveSpawnSpec(bin, ["--version"]);
-          const out = spawnSync(probeSpec.command, probeSpec.args, {
-            encoding: "utf8",
-            timeout: 2500,
-            ...probeSpec.options,
+        const { binary: bin, error } = inspectAuggieBinary();
+        if (!bin) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error,
           });
-          if (out.status === 0) version = (out.stdout || "").trim().slice(0, 80) || null;
+          break;
         }
-        sendResult(id, {
-          available: Boolean(bin),
-          binary_path: bin,
-          version,
-          error: bin ? null : "auggie CLI 未在 PATH 或 ~/.local/bin 中找到",
-        });
+        sendResult(id, probeAuggieBinary(bin));
         break;
       }
       case "agenthub/discover": {

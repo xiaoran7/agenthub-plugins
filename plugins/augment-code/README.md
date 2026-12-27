@@ -25,10 +25,20 @@ Zero-dependency AgentHub ACP adapter for [Augment Code](https://www.augmentcode.
 - **No-Auto-Index-Upload Safeguard**: When upstream sends `session/request_permission` matching `Allow indexing for`, the adapter automatically replies with the `reject_once` option (`Skip indexing for this session`) without mutating global Augment settings. All other tool permission prompts are forwarded to AgentHub.
 - **Windows `.cmd` Shim Resolution**: Exports `resolveSpawnSpec` to resolve npm `.cmd`/`.bat` shims directly to their Node.js entrypoint and reject unsafe shell metacharacters on fallback.
 
+## Diagnostics & Timeout Hardening
+
+- **Explicit `AUGGIE_BINARY` Validation**: Missing, directory, or inaccessible `AUGGIE_BINARY` overrides are reported explicitly with the configured path instead of falling back to a generic PATH error.
+- **Hardened Version Probing**: `agenthub/probe` treats spawn errors (`EACCES`, `EPERM`, `ENOENT`, `ENOEXEC`, `ETIMEDOUT`), signal terminations, and non-zero exit codes as `available: false` with fixed sanitized error categories and recovery hints.
+- **Bounded Sanitized Child Diagnostics**: Upstream `auggie --acp` `stderr` is captured in a bounded 4 KiB buffer for local error classification (authentication, permission, missing binary or dependency, network or rate-limit, signal termination, process exit) without echoing raw `stderr` into JSON-RPC responses. `stdin` errors (`EPIPE`) and guarded `error`/`close` handlers keep the adapter responsive for subsequent RPC calls.
+- **Bounded RPC & Prompt Timeouts**: Setup/control requests (`initialize`, `session/new`, `session/load`) enforce `AUGGIE_REQUEST_TIMEOUT_MS` and terminate stalled setup children so subsequent calls spawn cleanly. `session/prompt` enforces `AUGGIE_PROMPT_TIMEOUT_MS` and sends `session/cancel` to the upstream child before rejecting. Invalid or non-positive timeout values fall back to defaults.
+
 ## Environment Variables & Flags
 
 - `AUGGIE_BINARY`: Optional explicit path to the `auggie` CLI binary.
 - `AUGGIE_CODING_AGENT_DIR` / `AUGMENT_CACHE_DIR` / `--augment-cache-dir <dir>`: Override the Augment data directory (defaults to `~/.augment`).
+- `AUGGIE_PROBE_TIMEOUT_MS`: Timeout in milliseconds for `auggie --version` probes (default: `2500`).
+- `AUGGIE_REQUEST_TIMEOUT_MS`: Timeout in milliseconds for control/setup RPCs (`initialize`, `session/new`, `session/load`; default: `30000`).
+- `AUGGIE_PROMPT_TIMEOUT_MS`: Timeout in milliseconds for `session/prompt` turns (default: `600000`).
 
 ## Verification Boundary
 

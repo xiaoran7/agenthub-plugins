@@ -54,6 +54,10 @@
   - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
   - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
   - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
+- **Augment Code probe, child diagnostics, and RPC timeout hardening (`augment_code`)**:
+  - Replaced `discoverAuggieBinary()` with `inspectAuggieBinary()` (keeping `discoverAuggieBinary()` as a wrapper) to report missing, directory, or inaccessible `AUGGIE_BINARY` overrides explicitly, and hardened `agenthub/probe` (`probeAuggieBinary`, `AUGGIE_PROBE_TIMEOUT_MS` default `2500` ms) to return `available: false` on spawn errors, signal terminations, or non-zero exits with fixed sanitized categories and zero raw `stderr` leaks.
+  - Captured upstream `auggie --acp` `stderr` in a bounded 4 KiB collector, attached `child.stdin` `error` handling, checked `signalCode === null` in `isAlive()`, replaced `error`/`exit` listeners with single-fire guarded `error`/`close` cleanup handlers emitting sanitized diagnostics instead of bare `auggie_acp_exited`, and added configurable `AUGGIE_REQUEST_TIMEOUT_MS` (`30000` ms) and `AUGGIE_PROMPT_TIMEOUT_MS` (`600000` ms) timeouts with `session/cancel` on prompt timeout and stalled setup child termination.
+  - Expanded offline regression tests in `scripts/validate-plugins.mjs`, documented timeout env vars and diagnostics in `plugins/augment-code/README.md`, and refreshed `registry.json`.
 
 ### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
 
