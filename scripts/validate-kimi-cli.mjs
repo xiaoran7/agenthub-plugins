@@ -879,7 +879,7 @@ rl.on("line", (line) => {
     fs.chmodSync(kimiSignalScript, 0o755);
 
     const kimiHangScript = path.join(kimiDiagDir, "kimi-hang.mjs");
-    fs.writeFileSync(kimiHangScript, `#!${process.execPath}\nsetInterval(() => {}, 60_000);\n`, "utf8");
+    fs.writeFileSync(kimiHangScript, `#!${process.execPath}\nprocess.on("SIGTERM", () => {});\nsetInterval(() => {}, 60_000);\n`, "utf8");
     fs.chmodSync(kimiHangScript, 0o755);
 
     // Non-executable 0644 file -> EACCES probe failure
@@ -986,13 +986,14 @@ rl.on("line", (line) => {
     FAKE_KIMI_STATE: controlTimeoutStatePath,
     FAKE_KIMI_HANG_INIT_ONCE_STATE: hangInitOnceStatePath,
     FAKE_KIMI_NEW_IDS: "recovered-01",
-    KIMI_ACP_REQUEST_TIMEOUT_MS: "150",
+    KIMI_ACP_REQUEST_TIMEOUT_MS: "750",
   });
   try {
     const timedOutNew = await kimiControlTimeoutClient.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
     assert.equal(timedOutNew.error?.code, -32000);
     assert.match(timedOutNew.error?.message || "", /timed out/i);
     assert.match(timedOutNew.error?.message || "", /initialize/i);
+    assert.equal(JSON.parse(fs.readFileSync(hangInitOnceStatePath, "utf8")).hungOnce, true);
 
     const recoveredNew = await kimiControlTimeoutClient.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
     assert.equal(recoveredNew.result?.sessionId, "kimi_recovered-01");
