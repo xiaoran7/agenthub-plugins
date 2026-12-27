@@ -336,6 +336,30 @@ let cachedConfigOptions = null;
 const hostPermissions = new Map();
 const historyBuffers = new Map();
 const inFlightHistoryLoads = new Map();
+const pendingPrompts = new Map();
+
+function registerPromptTurn(nativeId) {
+  const turn = { cancelled: false, dispatched: false };
+  if (nativeId) {
+    let turns = pendingPrompts.get(nativeId);
+    if (!turns) {
+      turns = new Set();
+      pendingPrompts.set(nativeId, turns);
+    }
+    turns.add(turn);
+  }
+  return turn;
+}
+
+function unregisterPromptTurn(nativeId, turn) {
+  if (!nativeId) return;
+  const turns = pendingPrompts.get(nativeId);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    pendingPrompts.delete(nativeId);
+  }
+}
 
 function cacheConfigOptions(res) {
   if (res && Array.isArray(res.configOptions) && res.configOptions.length > 0) {
@@ -673,10 +697,26 @@ async function listModels(params = {}) {
 }
 
 function forwardCancel(params = {}) {
-  if (mainClient.isAlive()) {
+  const nativeId = toNativeId(String(params.sessionId || ""));
+  let hasDispatched = false;
+  let cancelledUndispatched = false;
+  if (nativeId) {
+    const turns = pendingPrompts.get(nativeId);
+    if (turns) {
+      for (const turn of turns) {
+        if (!turn.dispatched) {
+          turn.cancelled = true;
+          cancelledUndispatched = true;
+        } else {
+          hasDispatched = true;
+        }
+      }
+    }
+  }
+  if (mainClient.isAlive() && (hasDispatched || !cancelledUndispatched)) {
     const nextParams = {
       ...params,
-      sessionId: toNativeId(String(params.sessionId || "")),
+      sessionId: nativeId,
     };
     mainClient.writeMessage({ jsonrpc: "2.0", method: "session/cancel", params: nextParams });
   }
@@ -791,13 +831,24 @@ async function handleRequest(msg) {
         break;
       }
       case "session/prompt": {
-        await ensureChildInit();
-        const nextParams = {
-          ...params,
-          sessionId: toNativeId(String(params.sessionId || "")),
-        };
-        const res = await childRequest("session/prompt", nextParams);
-        sendResult(id, res);
+        const nativeId = toNativeId(String(params.sessionId || ""));
+        const promptTurn = registerPromptTurn(nativeId);
+        try {
+          await ensureChildInit();
+          if (promptTurn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          const nextParams = {
+            ...params,
+            sessionId: nativeId,
+          };
+          promptTurn.dispatched = true;
+          const res = await childRequest("session/prompt", nextParams);
+          sendResult(id, res);
+        } finally {
+          unregisterPromptTurn(nativeId, promptTurn);
+        }
         break;
       }
       case "session/cancel": {
