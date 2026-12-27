@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   ALLOWED_CATEGORIES,
   CAPABILITY_KEYS,
+  ENV_KEY_RE,
   PLUGIN_ID_RE,
   RESERVED_IDENTIFIER_PREFIXES,
   RESERVED_NATIVE_AGENT_IDS,
@@ -19,7 +20,6 @@ import {
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RPC_TIMEOUT_MS = 5000;
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ISOLATED_ENV_KEYS = new Set([
   "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
   "TMPDIR", "TMP", "TEMP", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
@@ -351,8 +351,8 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
       }
 
       rt.args.forEach((arg, idx) => {
-        if (typeof arg !== "string") {
-          addError(errors, manifestDisplay, `runtime.args[${idx}]`, "Runtime argument must be a string", "Ensure all elements in runtime.args are strings");
+        if (typeof arg !== "string" || arg.includes("\0")) {
+          addError(errors, manifestDisplay, `runtime.args[${idx}]`, "Runtime argument must be a NUL-free string", "Ensure runtime.args contains only NUL-free strings");
           canProbeRpc = false;
         } else if (isForbiddenNodeArg(arg)) {
           addError(errors, manifestDisplay, `runtime.args[${idx}]`, `Forbidden Node.js runtime flag "${arg}" rejected by AgentHub Runner`, `Remove "${arg}" from runtime.args`);
@@ -393,6 +393,14 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
     }
   }
 
+  if (manifest.category === "tool" || manifest.category === "gateway") {
+    for (const key of ["launch", "resume"]) {
+      if (manifest.capabilities?.[key] !== false) {
+        addError(errors, manifestDisplay, `capabilities.${key}`, `Invalid ${manifest.category} capability`, `Set capabilities.${key} explicitly to false`);
+        canProbeRpc = false;
+      }
+    }
+  }
   return { manifest, canProbeRpc };
 }
 
@@ -965,6 +973,15 @@ async function runSelfTest() {
     writeFixturePlugin(capOmittedDir, mCapOmitted);
     const capOmittedRes = await auditSinglePluginDir(capOmittedDir, tmpRoot);
     expect("cap-omitted-allowed", capOmittedRes.errors.length === 0, capOmittedRes.errors.join("; "));
+
+    for (const category of ["tool", "gateway"]) {
+      const dir = path.join(tmpRoot, `bad-${category}`);
+      writeFixturePlugin(dir, baseManifest({ category, capabilities: { launch: true } }));
+      const { errors } = await auditSinglePluginDir(dir, tmpRoot);
+      for (const key of ["launch", "resume"]) {
+        expect(`${category}-${key}`, hasDiag(errors, `plugin.json:capabilities.${key}`), errors.join("; "));
+      }
+    }
 
     // 4c. Runner parity: AGENTHUB_* env keys, TLS & proxy env keys, unknown capabilities, invalid category, non-SemVer version & min_runner_version
     const runnerParityDir = path.join(tmpRoot, "runner-parity-bad-plugin");

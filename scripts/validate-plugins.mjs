@@ -7093,6 +7093,10 @@ rl.on("line", async (line) => {
       /Forbidden runtime\.env key/,
     );
   }
+  for (const invalid of [{ env: { "bad-key": "x" } }, { env: { SAFE: "bad\0value" } }, { args: ["adapter.mjs", "bad\0arg"] }]) {
+    const runtime = { protocol: "acp", command: "node", args: ["adapter.mjs"], ...invalid };
+    assert.throws(() => validatePluginManifest(makeValidManifest({ runtime })), /Invalid runtime\.env key|NUL-free/);
+  }
   const badEnvRepo = createFixtureRepo([
     {
       folder: "bad-env",

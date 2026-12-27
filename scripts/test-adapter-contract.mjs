@@ -7,13 +7,12 @@ import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   CAPABILITY_KEYS,
-  isForbiddenNodeArg,
-  isForbiddenRuntimeEnvKey,
   validateCapabilities,
   validateCategory,
   validateIdentifierToken,
   validatePluginId,
   validateRelativePath,
+  validateRuntimeSpec,
   validateSemver,
 } from "./registry-contract.mjs";
 
@@ -151,61 +150,8 @@ function validateManifest(pluginDir) {
     `manifest.icon file does not exist: ${iconAbs}`,
   );
 
-  // Runtime spec & security constraints
-  assert.ok(isPlainObject(manifest.runtime), "manifest.runtime must be an object");
-  assert.equal(
-    manifest.runtime.protocol,
-    "acp",
-    `manifest.runtime.protocol must be "acp" (got ${JSON.stringify(manifest.runtime.protocol)})`,
-  );
-  assert.equal(
-    typeof manifest.runtime.command,
-    "string",
-    "manifest.runtime.command must be a string",
-  );
-  const cmd = manifest.runtime.command.trim();
-  assert.equal(
-    cmd.toLowerCase(),
-    "node",
-    `manifest.runtime.command must be "node" for portable ACP plugins (got ${JSON.stringify(cmd)})`,
-  );
-
-  if (manifest.runtime.env !== undefined) {
-    assert.ok(isPlainObject(manifest.runtime.env), "manifest.runtime.env must be an object");
-    for (const [key, value] of Object.entries(manifest.runtime.env)) {
-      assert.ok(
-        !isForbiddenRuntimeEnvKey(key),
-        `manifest.runtime.env contains forbidden key "${key}"`,
-      );
-      assert.equal(
-        typeof value,
-        "string",
-        `manifest.runtime.env.${key} must be a string`,
-      );
-    }
-  }
-
-  assert.ok(
-    Array.isArray(manifest.runtime.args) && manifest.runtime.args.length > 0,
-    "manifest.runtime.args must be a non-empty array",
-  );
-  for (const arg of manifest.runtime.args) {
-    assert.equal(typeof arg, "string", "manifest.runtime.args entries must be strings");
-    assert.ok(!isForbiddenNodeArg(arg), `manifest.runtime.args contains forbidden Node flag "${arg}"`);
-  }
-
-  const firstArg = manifest.runtime.args[0];
-  const lowerFirst = firstArg.trim().toLowerCase();
-  assert.ok(
-    lowerFirst.endsWith(".mjs") || lowerFirst.endsWith(".js"),
-    `manifest.runtime.args[0] must be a .mjs or .js entrypoint (got "${firstArg}")`,
-  );
-  const entryRel = toPlatformRelativePath(firstArg, "runtime.args[0]");
-  const entryAbs = path.join(pluginDir, entryRel);
-  assert.ok(
-    fs.existsSync(entryAbs) && fs.statSync(entryAbs).isFile(),
-    `Adapter entrypoint file does not exist: ${entryAbs}`,
-  );
+  validateRuntimeSpec(manifest.runtime, { pluginDir, context: "manifest" });
+  const entryAbs = path.join(pluginDir, toPlatformRelativePath(manifest.runtime.args[0], "runtime.args[0]"));
 
   // Capabilities
   assert.ok(isPlainObject(manifest.capabilities), "manifest.capabilities must be an object");
