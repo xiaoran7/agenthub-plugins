@@ -636,8 +636,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/goose/adapter.mjs",
-          "sha256": "7c0aa2de64a6a9d3a907748e6d14c2cbf8b035192fbcf3cd438e631a787bb4af",
-          "size": 33021
+          "sha256": "d71086491bb42f0198e99b1d073778055d16021458558c13d67f55359f895d55",
+          "size": 33276
         },
         {
           "path": "icon.svg",

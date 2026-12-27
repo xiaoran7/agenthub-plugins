@@ -37,7 +37,7 @@ function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
   if (!raw) return fallbackMs;
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallbackMs;
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
 }
 
 function formatDuration(ms) {
@@ -168,6 +168,7 @@ function probeGooseBinary(bin) {
   const out = spawnSync(probeSpec.command, probeSpec.args, {
     encoding: "utf8",
     timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
     maxBuffer: 1024 * 1024,
     ...probeSpec.options,
   });
@@ -512,7 +513,11 @@ async function ensureChildInit(timeoutMs) {
 
 function handleSessionCancel(params = {}, requestId = undefined) {
   const nativeId = toNativeId(String(params.sessionId || ""));
-  cancelPendingPermissionsForSession(nativeId || null);
+  if (!isValidNativeSessionId(nativeId)) {
+    if (requestId !== undefined && requestId !== null) sendError(requestId, -32602, "Invalid sessionId");
+    return;
+  }
+  cancelPendingPermissionsForSession(nativeId);
 
   const promptState = nativeId ? activePrompts.get(nativeId) : null;
   const shouldForwardCancel =
@@ -941,7 +946,7 @@ async function handleRequest(msg) {
           cancelPendingPermissionsForSession(nativeId);
           if (!promptState.settled) {
             promptState.settled = true;
-            sendResult(id, res);
+            sendResult(id, promptState.cancelling ? { stopReason: "cancelled" } : res);
           }
         } catch (err) {
           if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);

@@ -1010,7 +1010,7 @@ rl.on("line", (line) => {
   assert.ok(!gExit2ProbeSerialized.includes(gooseNoteCanary));
 
   // Probe timeout fixture
-  const hangGooseBin = makeFakeGooseBin("goose-hang", `setInterval(() => {}, 60_000);\n`);
+  const hangGooseBin = makeFakeGooseBin("goose-hang", `process.on("SIGTERM", () => {});\nsetInterval(() => {}, 60_000);\n`);
   const [gTimeoutProbe] = await callAdapter(
     gooseDir,
     {
@@ -1144,7 +1144,7 @@ rl.on("line", (line) => {
     USERPROFILE: tmpHome,
     PATH: "",
     GOOSE_BINARY: flakyInitGooseBin,
-    GOOSE_ACP_REQUEST_TIMEOUT_MS: "150",
+    GOOSE_ACP_REQUEST_TIMEOUT_MS: "750",
   });
   try {
     await reqTimeoutSession.rpc("initialize", { protocolVersion: 1 });
