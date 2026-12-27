@@ -1443,8 +1443,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/pi-coding-agent/adapter.mjs",
-          "sha256": "9cdb6b466bbdaba29255ca484c71847b5deb1a6e75213aa66f7aadea63885dea",
-          "size": 28875
+          "sha256": "ce1d56a5ebf15400bc412d8aa93be0c2acc77e55a2d162354000ad21d19fa52e",
+          "size": 30006
         },
         {
           "path": "icon.svg",
@@ -1461,8 +1461,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/pi-coding-agent/support.mjs",
-          "sha256": "8cad94b23a10732e56a5e2f1f8ca00f8a5c57abe87576628caf06709675fdbf4",
-          "size": 23764
+          "sha256": "63069e091ddfdb46c398ac6fc27c2654262a2f759f02d69cdc68a4ee4e9cd0d6",
+          "size": 30304
         }
       ]
     },

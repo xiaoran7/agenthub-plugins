@@ -10,9 +10,14 @@ import {
   isValidNativeSessionId,
   resolveSpawnSpec,
   attachLfLineReader,
+  inspectPiBinary,
   discoverPiBinary,
   isVersionAtLeast,
+  probePiBinary,
   probeBinaryVersion,
+  resolveTimeoutMs,
+  formatDuration,
+  classifyPiExitDiagnostics,
   readJsonSafe,
   decodeEncodedCwdDirName,
   formatToolCommand,
@@ -31,8 +36,10 @@ export { isValidNativeSessionId, resolveSpawnSpec, attachLfLineReader } from "./
 
 const PLUGIN_NAME = "agenthub-pi-coding-agent-acp";
 const PLUGIN_VERSION = "1.0.0";
-const RPC_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_RPC_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
 const LEGACY_AGENT_END_GRACE_MS = 120;
+const BLOCKING_EXTENSION_UI_METHODS = new Set(["select", "confirm", "input", "editor"]);
 
 let cachedAvailableModels = [];
 
@@ -112,55 +119,6 @@ function formatPiSpawnError(err) {
   return `Failed to launch Pi CLI (spawn error${code ? `: ${code}` : ""}). Verify that Pi CLI is installed and PI_BINARY points to a valid executable.`;
 }
 
-function classifyPiExitDiagnostics(code, signal, stderrText) {
-  if (signal) {
-    return {
-      category: "signal termination",
-      hint: "Retry the request or run 'pi' in a terminal to check your installation.",
-    };
-  }
-  const text = String(stderrText || "");
-  if (
-    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
-      text,
-    )
-  ) {
-    return {
-      category: "authentication error",
-      hint: "Run 'pi' in a terminal to sign in or refresh your credentials.",
-    };
-  }
-  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
-    return {
-      category: "permission error",
-      hint: "Check executable and workspace file permissions, then run 'pi' in a terminal to verify.",
-    };
-  }
-  if (
-    code === 127 ||
-    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
-  ) {
-    return {
-      category: "missing binary or dependency",
-      hint: "Verify that Pi CLI is installed properly or update PI_BINARY.",
-    };
-  }
-  if (
-    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
-      text,
-    )
-  ) {
-    return {
-      category: "network or rate-limit error",
-      hint: "Check your network connection and retry, or run 'pi' in a terminal to inspect local diagnostics.",
-    };
-  }
-  return {
-    category: "process exit error",
-    hint: "Run 'pi' in a terminal to inspect local diagnostics and check your installation or authentication.",
-  };
-}
-
 function formatPiExitError(code, signal, stderrText) {
   const status = signal
     ? `terminated by signal ${signal}`
@@ -195,16 +153,17 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
     activeTurn: null,
     exited: false,
     sendCommand(type, payload = {}) {
-      if (client.exited || child.exitCode !== null) {
+      if (client.exited || child.exitCode !== null || child.signalCode !== null) {
         return Promise.reject(new Error("pi RPC child process is not running"));
       }
+      const timeoutMs = resolveTimeoutMs("PI_RPC_REQUEST_TIMEOUT_MS", DEFAULT_RPC_REQUEST_TIMEOUT_MS);
       const reqId = `req_${client.nextReqId++}`;
       const cmd = { id: reqId, type, ...payload };
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           client.pending.delete(reqId);
-          reject(new Error(`pi RPC timeout waiting for ${type}`));
-        }, RPC_REQUEST_TIMEOUT_MS);
+          reject(new Error(`pi RPC timeout waiting for ${type} after ${formatDuration(timeoutMs)}`));
+        }, timeoutMs);
         client.pending.set(reqId, { resolve, reject, timer, type });
         try {
           child.stdin.write(JSON.stringify(cmd) + "\n");
@@ -241,6 +200,10 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
       return;
     }
     turn.settled = true;
+    if (turn.promptTimer) {
+      clearTimeout(turn.promptTimer);
+      turn.promptTimer = null;
+    }
     if (turn.fallbackTimer) {
       clearTimeout(turn.fallbackTimer);
       turn.fallbackTimer = null;
@@ -259,6 +222,10 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
       return;
     }
     turn.settled = true;
+    if (turn.promptTimer) {
+      clearTimeout(turn.promptTimer);
+      turn.promptTimer = null;
+    }
     if (turn.fallbackTimer) {
       clearTimeout(turn.fallbackTimer);
       turn.fallbackTimer = null;
@@ -283,6 +250,32 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
         client.pending.delete(reqId);
         clearTimeout(p.timer);
         p.resolve(event);
+      }
+      return;
+    }
+
+    if (type === "extension_ui_request") {
+      const hasValidId =
+        (typeof event.id === "string" && event.id.length > 0) ||
+        (typeof event.id === "number" && Number.isFinite(event.id));
+      const method = typeof event.method === "string" ? event.method : "";
+      if (hasValidId && BLOCKING_EXTENSION_UI_METHODS.has(method)) {
+        if (
+          !client.exited &&
+          child.exitCode === null &&
+          child.signalCode === null &&
+          child.stdin &&
+          !child.stdin.destroyed &&
+          !child.stdin.writableEnded
+        ) {
+          try {
+            child.stdin.write(
+              JSON.stringify({ type: "extension_ui_response", id: event.id, cancelled: true }) + "\n",
+            );
+          } catch {
+            // Swallow EPIPE or write errors if child.stdin closes concurrently.
+          }
+        }
       }
       return;
     }
@@ -510,13 +503,13 @@ async function ensureSessionClient(nativeId) {
     throw new Error("Invalid sessionId");
   }
   const st = sessionState.get(nativeId);
-  if (st?.client && !st.client.exited && st.client.child.exitCode === null) {
+  if (st?.client && !st.client.exited && st.client.child.exitCode === null && st.client.child.signalCode === null) {
     return st.client;
   }
 
-  const binary = discoverPiBinary();
+  const { binary, error } = inspectPiBinary();
   if (!binary) {
-    throw new Error("pi CLI 未找到，请先安装 earendil-works/pi 并配置在 PATH 或 ~/.local/bin");
+    throw new Error(error || "pi CLI 未找到，请先安装 earendil-works/pi 并配置在 PATH 或 ~/.local/bin");
   }
 
   const cwd = st?.cwd || ".";
@@ -574,6 +567,8 @@ function runPiPrompt(nativeId, text, meta) {
     return Promise.reject(new Error("Session already has an active prompt"));
   }
 
+  const promptTimeoutMs = resolveTimeoutMs("PI_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS);
+
   return new Promise((resolve, reject) => {
     const turn = {
       resolve,
@@ -584,12 +579,17 @@ function runPiPrompt(nativeId, text, meta) {
       retrying: false,
       emittedUsageForTurn: false,
       fallbackTimer: null,
+      promptTimer: null,
       client: null,
     };
 
     const finishTurn = (outcome) => {
       if (turn.settled) return;
       turn.settled = true;
+      if (turn.promptTimer) {
+        clearTimeout(turn.promptTimer);
+        turn.promptTimer = null;
+      }
       if (turn.fallbackTimer) {
         clearTimeout(turn.fallbackTimer);
         turn.fallbackTimer = null;
@@ -606,6 +606,10 @@ function runPiPrompt(nativeId, text, meta) {
     const rejectTurn = (err) => {
       if (turn.settled) return;
       turn.settled = true;
+      if (turn.promptTimer) {
+        clearTimeout(turn.promptTimer);
+        turn.promptTimer = null;
+      }
       if (turn.fallbackTimer) {
         clearTimeout(turn.fallbackTimer);
         turn.fallbackTimer = null;
@@ -624,6 +628,28 @@ function runPiPrompt(nativeId, text, meta) {
 
     // Occupy the session synchronously before any async client spawn or model switch.
     st.activeTurn = turn;
+
+    turn.promptTimer = setTimeout(() => {
+      if (turn.settled) return;
+      const activeClient = turn.client || st.client;
+      if (
+        activeClient &&
+        !activeClient.exited &&
+        activeClient.child.exitCode === null &&
+        activeClient.child.signalCode === null &&
+        turn.promptSent
+      ) {
+        if (turn.retrying) {
+          activeClient.sendCommand("abort_retry").catch(() => {});
+        }
+        activeClient.sendCommand("abort").catch(() => {});
+      }
+      rejectTurn(
+        new Error(
+          `Pi CLI prompt timed out after ${formatDuration(promptTimeoutMs)}. Retry the request or increase PI_PROMPT_TIMEOUT_MS.`,
+        ),
+      );
+    }, promptTimeoutMs);
 
     (async () => {
       const client = await ensureSessionClient(nativeId);
@@ -694,6 +720,14 @@ async function handleCancel(nativeId) {
   turn.cancelled = true;
   const client = turn.client || st?.client;
   if (!client || client.exited || !turn.promptSent) return;
+  if (turn.retrying) {
+    try {
+      await client.sendCommand("abort_retry");
+    } catch {
+      // Proceed to abort even if abort_retry fails or is unsupported.
+    }
+  }
+  if (client.exited || turn.settled) return;
   try {
     await client.sendCommand("abort");
   } catch {
@@ -722,14 +756,17 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const binary = discoverPiBinary();
-        const version = binary ? probeBinaryVersion(binary) : null;
-        sendResult(id, {
-          available: Boolean(binary),
-          binary_path: binary,
-          version,
-          error: binary ? null : "pi CLI 未在 PATH 或 ~/.local/bin 中找到",
-        });
+        const { binary, error } = inspectPiBinary();
+        if (!binary) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error,
+          });
+          break;
+        }
+        sendResult(id, probePiBinary(binary));
         break;
       }
       case "agenthub/discover": {
@@ -751,9 +788,9 @@ async function handleRequest(msg) {
         break;
       }
       case "session/new": {
-        const binary = discoverPiBinary();
+        const { binary, error } = inspectPiBinary();
         if (!binary) {
-          sendError(id, -32000, "pi CLI 未找到，请先安装 earendil-works/pi 并配置在 PATH 或 ~/.local/bin");
+          sendError(id, -32000, error || "pi CLI 未找到，请先安装 earendil-works/pi 并配置在 PATH 或 ~/.local/bin");
           break;
         }
         const cwd = String(params?.cwd || ".");
@@ -901,7 +938,7 @@ if (isMain) {
   process.on("SIGINT", handleExitSignal);
   process.on("exit", () => {
     for (const client of activeClients) {
-      if (client.child && client.child.exitCode === null) {
+      if (client.child && client.child.exitCode === null && client.child.signalCode === null) {
         try {
           client.child.kill("SIGKILL");
         } catch {
