@@ -1091,6 +1091,188 @@ try {
     2,
     "only successful retries after initialize should forward session/new",
   );
+
+  // 5f. Delayed-preparation cancellation regression: cancel during in-flight session/set_mode
+  // must abort prompt dispatch with stopReason=cancelled (0 child prompts) while allowing next turn
+  const fakePrepCancelJs = path.join(fakeClineDir, "fake-cline-prep-cancel.mjs");
+  fs.writeFileSync(
+    fakePrepCancelJs,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'const logPath = process.env.FAKE_CLINE_LOG || "";',
+      'const log = (entry) => { if (logPath) fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n"); };',
+      'const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+      'const heldSetModes = new Map();',
+      'let nextSession = 1;',
+      'let heldOnce = false;',
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed.startsWith("{")) return;',
+      '  const msg = JSON.parse(trimmed);',
+      '  if (msg.method === "initialize") {',
+      '    log({ event: "rpc", method: "initialize" });',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0" } });',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/new") {',
+      '    const sessionId = `prep_${nextSession++}`;',
+      '    log({ event: "rpc", method: "session/new", sessionId });',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId } });',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/set_mode") {',
+      '    const sid = String(msg.params?.sessionId || "");',
+      '    const modeId = String(msg.params?.modeId || "");',
+      '    log({ event: "rpc", method: "session/set_mode", sessionId: sid, modeId });',
+      '    if (!heldOnce && modeId === "plan") {',
+      '      heldOnce = true;',
+      '      heldSetModes.set(sid, { id: msg.id, modeId });',
+      '      write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SET_MODE_HELD" } } } });',
+      '      return;',
+      '    }',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { modeId } });',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/cancel") {',
+      '    const sid = String(msg.params?.sessionId || "");',
+      '    log({ event: "rpc", method: "session/cancel", sessionId: sid });',
+      '    const held = heldSetModes.get(sid);',
+      '    if (held) {',
+      '      heldSetModes.delete(sid);',
+      '      write({ jsonrpc: "2.0", id: held.id, result: { modeId: held.modeId } });',
+      '    }',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/prompt") {',
+      '    const sid = String(msg.params?.sessionId || "");',
+      '    const text = (msg.params?.prompt || []).map((p) => p?.text || "").join(" ");',
+      '    log({ event: "rpc", method: "session/prompt", sessionId: sid, text });',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
+      '  }',
+      '});',
+      '',
+    ].join("\n"),
+  );
+  const fakePrepCancelBin =
+    process.platform === "win32"
+      ? path.join(fakeClineDir, "cline-prep-cancel.cmd")
+      : path.join(fakeClineDir, "cline-prep-cancel");
+  if (process.platform === "win32") {
+    fs.writeFileSync(fakePrepCancelBin, `@ECHO off\r\n"${process.execPath}" "${fakePrepCancelJs}" %*\r\n`);
+  } else {
+    fs.writeFileSync(fakePrepCancelBin, `#!/bin/sh\nexec "${process.execPath}" "${fakePrepCancelJs}" "$@"\n`);
+    fs.chmodSync(fakePrepCancelBin, 0o755);
+  }
+
+  const prepCancelLogPath = path.join(tmpHome, "fake-cline-prep-cancel.log");
+  const prepCancelProc = spawn(process.execPath, clineManifest.runtime.args, {
+    cwd: clinePluginDir,
+    env: {
+      ...process.env,
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CLINE_DATA_DIR: clineDataDir,
+      CLINE_BINARY: fakePrepCancelBin,
+      FAKE_CLINE_LOG: prepCancelLogPath,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const prepCancelRl = readline.createInterface({ input: prepCancelProc.stdout, crlfDelay: Infinity });
+  const prepCancelPending = new Map();
+  let prepCancelNextId = 1;
+  let onSetModeHeld = null;
+  prepCancelRl.on("line", (line) => {
+    const t = line.trim();
+    if (!t.startsWith("{")) return;
+    const msg = JSON.parse(t);
+    if (msg.id !== undefined && msg.method === undefined && prepCancelPending.has(msg.id)) {
+      const p = prepCancelPending.get(msg.id);
+      prepCancelPending.delete(msg.id);
+      p.resolve(msg);
+      return;
+    }
+    if (
+      msg.method === "session/update" &&
+      msg.params?.update?.content?.text === "SET_MODE_HELD" &&
+      onSetModeHeld
+    ) {
+      const cb = onSetModeHeld;
+      onSetModeHeld = null;
+      cb();
+    }
+  });
+  const prepCancelRpc = (method, params = {}) =>
+    new Promise((resolve) => {
+      const id = prepCancelNextId++;
+      prepCancelPending.set(id, { resolve });
+      prepCancelProc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+
+  const readPrepCancelLog = () =>
+    fs
+      .readFileSync(prepCancelLogPath, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+
+  try {
+    const prepNew = await prepCancelRpc("session/new", { cwd: "/tmp/cline-prep-cancel" });
+    assert.equal(prepNew.result?.sessionId, "cline_prep_1");
+
+    const setModeHeld = new Promise((resolve) => {
+      onSetModeHeld = resolve;
+    });
+    const cancelledPromptPromise = prepCancelRpc("session/prompt", {
+      sessionId: "cline_prep_1",
+      _meta: { mode: "plan" },
+      prompt: [{ type: "text", text: "cancelled during prep" }],
+    });
+    await setModeHeld;
+
+    prepCancelProc.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "cline_prep_1" },
+      }) + "\n",
+    );
+
+    const cancelledPromptResp = await cancelledPromptPromise;
+    assert.equal(cancelledPromptResp.error, undefined);
+    assert.equal(cancelledPromptResp.result?.stopReason, "cancelled");
+
+    const afterCancelEvents = readPrepCancelLog();
+    assert.ok(
+      afterCancelEvents.some((e) => e.method === "session/set_mode" && e.sessionId === "prep_1" && e.modeId === "plan"),
+      "preparation session/set_mode should have reached child",
+    );
+    assert.ok(
+      afterCancelEvents.some((e) => e.method === "session/cancel" && e.sessionId === "prep_1"),
+      "session/cancel notification should have reached child",
+    );
+    assert.equal(
+      afterCancelEvents.filter((e) => e.method === "session/prompt").length,
+      0,
+      "cancelled turn during preparation must dispatch 0 session/prompt calls to child",
+    );
+
+    const nextTurnResp = await prepCancelRpc("session/prompt", {
+      sessionId: "cline_prep_1",
+      prompt: [{ type: "text", text: "next turn after prep cancel" }],
+    });
+    assert.equal(nextTurnResp.error, undefined);
+    assert.equal(nextTurnResp.result?.stopReason, "end_turn");
+
+    const afterNextTurnEvents = readPrepCancelLog();
+    const promptEvents = afterNextTurnEvents.filter((e) => e.method === "session/prompt");
+    assert.equal(promptEvents.length, 1, "subsequent turn after prep cancel should dispatch exactly 1 prompt");
+    assert.equal(promptEvents[0].text, "next turn after prep cancel");
+  } finally {
+    prepCancelProc.kill();
+  }
   console.log("PASS: cline_cli ACP plugin fixture, security, and fake-CLI tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
