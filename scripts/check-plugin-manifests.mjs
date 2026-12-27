@@ -492,8 +492,18 @@ async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
       addError(errors, manifestDisplay, "runtime.rpc.initialize", `initialize returned JSON-RPC error ${initResp.error.code}: ${initResp.error.message}`, "Return a valid initialize result containing protocolVersion and capabilities");
     } else {
       const result = initResp.result;
-      if (!isPlainObject(result) || typeof result.protocolVersion !== "string" || !result.protocolVersion.trim()) {
-        addError(errors, manifestDisplay, "runtime.rpc.initialize.protocolVersion", "initialize result is missing a non-empty protocolVersion string", 'Return { protocolVersion: "1.0", capabilities: { ... } } from initialize');
+      const pv = result?.protocolVersion;
+      const validProtocolVersion =
+        (typeof pv === "string" && pv.trim().length > 0) ||
+        (typeof pv === "number" && Number.isInteger(pv) && pv > 0);
+      if (!isPlainObject(result) || !validProtocolVersion) {
+        addError(
+          errors,
+          manifestDisplay,
+          "runtime.rpc.initialize.protocolVersion",
+          "initialize result is missing a valid protocolVersion (non-empty string or positive integer)",
+          'Return { protocolVersion: "1.0", capabilities: { ... } } (or a positive integer protocolVersion such as 1) from initialize',
+        );
       }
       if (!isPlainObject(result?.capabilities)) {
         addError(errors, manifestDisplay, "capabilities", "initialize result is missing a capabilities object", "Return a capabilities object from initialize matching plugin.json");
