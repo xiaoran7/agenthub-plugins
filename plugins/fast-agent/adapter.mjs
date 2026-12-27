@@ -82,7 +82,7 @@ function writeToChild(msg) {
 
 function cancelPendingPermissionsForSession(nativeSessionId) {
   for (const [hostReqId, entry] of Array.from(pendingPermissions.entries())) {
-    if (nativeSessionId !== null && entry.nativeSessionId !== nativeSessionId) {
+    if (entry.nativeSessionId !== nativeSessionId) {
       continue;
     }
     pendingPermissions.delete(hostReqId);
@@ -140,9 +140,16 @@ function ensureFastAgentChild() {
   childProc = proc;
   childInitialized = false;
   childInitPromise = null;
+  proc.stdin.on("error", () => {
+    if (childProc === proc) {
+      proc.kill();
+      handleChildExit("Fast Agent ACP input stream closed");
+    }
+  });
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
+    if (childProc !== proc) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -170,7 +177,8 @@ function ensureFastAgentChild() {
     }
 
     if (msg.method === "session/update" && msg.params?.sessionId) {
-      const nativeId = toNativeId(String(msg.params.sessionId));
+      const nativeId = String(msg.params.sessionId);
+      if (!isValidNativeSessionId(nativeId)) return;
       const collector = historyCollectors.get(nativeId);
       if (collector) {
         if (msg.params.update && typeof msg.params.update === "object") {
@@ -189,9 +197,9 @@ function ensureFastAgentChild() {
     }
 
     if (msg.method === "session/request_permission" && msg.id !== undefined && msg.id !== null) {
-      const nativeId = toNativeId(String(msg.params?.sessionId || ""));
+      const nativeId = String(msg.params?.sessionId || "");
       const promptState = activePrompts.get(nativeId);
-      if (promptState?.cancelling) {
+      if (!promptState?.childReqKey || promptState.cancelling) {
         writeToChild({
           jsonrpc: "2.0",
           id: msg.id,
@@ -234,7 +242,7 @@ function ensureFastAgentChild() {
   return proc;
 }
 
-function childRequest(method, params, timeoutMs = 0) {
+function childRequest(method, params, timeoutMs = 30_000) {
   const proc = ensureFastAgentChild();
   const id = childNextId++;
   const key = String(id);
@@ -244,6 +252,7 @@ function childRequest(method, params, timeoutMs = 0) {
       timer = setTimeout(() => {
         if (childPending.has(key)) {
           childPending.delete(key);
+          if (method === "initialize" && childProc === proc) proc.kill("SIGKILL");
           reject(new Error(`fast-agent ACP request timed out: ${method}`));
         }
       }, timeoutMs);
@@ -283,7 +292,11 @@ async function ensureChildInit(timeoutMs = getMetaTimeoutMs()) {
 
 function handleSessionCancel(params = {}, requestId = undefined) {
   const nativeId = toNativeId(String(params.sessionId || ""));
-  cancelPendingPermissionsForSession(nativeId || null);
+  if (!isValidNativeSessionId(nativeId)) {
+    if (requestId !== undefined && requestId !== null) sendError(requestId, -32602, "Invalid sessionId");
+    return;
+  }
+  cancelPendingPermissionsForSession(nativeId);
 
   const promptState = nativeId ? activePrompts.get(nativeId) : null;
   const shouldForwardCancel =
@@ -311,6 +324,7 @@ function handleSessionCancel(params = {}, requestId = undefined) {
           const pending = childPending.get(promptState.childReqKey);
           if (pending?.timer) clearTimeout(pending.timer);
           childPending.delete(promptState.childReqKey);
+          pending?.resolve({ stopReason: "cancelled" });
         }
         if (activePrompts.get(nativeId) === promptState) {
           activePrompts.delete(nativeId);
@@ -359,7 +373,7 @@ async function discoverSessions(params = {}) {
         if (!s || typeof s !== "object") continue;
         const rawId = String(s.sessionId || s.id || "").trim();
         if (!rawId) continue;
-        const nativeId = toNativeId(rawId);
+        const nativeId = rawId;
         if (!isValidNativeSessionId(nativeId) || seenIds.has(nativeId)) continue;
         seenIds.add(nativeId);
 
@@ -521,6 +535,7 @@ function probeFastAgent() {
     const out = spawnSync(probeSpec.command, probeSpec.args, {
       encoding: "utf8",
       timeout: PROBE_TIMEOUT_MS,
+      killSignal: "SIGKILL",
       stdio: ["ignore", "pipe", "ignore"],
       ...probeSpec.options,
     });
@@ -618,7 +633,11 @@ async function handleRequest(msg) {
           mcpServers: Array.isArray(params.mcpServers) ? params.mcpServers : [],
         };
         const res = await childRequest("session/new", nextParams);
-        const sid = res?.sessionId ? toPrefixedId(String(res.sessionId)) : "";
+        if (!isValidNativeSessionId(res?.sessionId)) {
+          sendError(id, -32000, "Fast Agent returned an invalid sessionId");
+          return;
+        }
+        const sid = toPrefixedId(res.sessionId);
         sendResult(id, { ...(res || {}), sessionId: sid });
         break;
       }
@@ -750,7 +769,12 @@ async function handleRequest(msg) {
           promptState.childReqKey = reqKey;
 
           const childPromise = new Promise((resolve, reject) => {
-            childPending.set(reqKey, { resolve, reject, timer: null });
+            const timer = setTimeout(() => {
+              childPending.delete(reqKey);
+              writeToChild({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: nativeId } });
+              reject(new Error("Fast Agent ACP request timed out: session/prompt"));
+            }, 600_000);
+            childPending.set(reqKey, { resolve, reject, timer });
             const ok = writeToChild({
               jsonrpc: "2.0",
               id: reqId,
@@ -759,6 +783,7 @@ async function handleRequest(msg) {
             });
             if (!ok) {
               childPending.delete(reqKey);
+              clearTimeout(timer);
               reject(new Error("fast-agent ACP stdin is not writable"));
             }
           });
@@ -771,7 +796,7 @@ async function handleRequest(msg) {
           cancelPendingPermissionsForSession(nativeId);
           if (!promptState.settled) {
             promptState.settled = true;
-            sendResult(id, res);
+            sendResult(id, promptState.cancelling ? { stopReason: "cancelled" } : res);
           }
         } catch (err) {
           if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);

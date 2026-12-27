@@ -321,6 +321,14 @@ rl.on("line", (line) => {
   }
 
   if (method === "session/new") {
+    if (params._meta?.invalidId) {
+      out({ jsonrpc: "2.0", id, result: { sessionId: "../invalid" } });
+      return;
+    }
+    if (params._meta?.prefixedId) {
+      out({ jsonrpc: "2.0", id, result: { sessionId: "fastagent_original" } });
+      return;
+    }
     if (!params.cwd || !path.isAbsolute(String(params.cwd))) {
       out({ jsonrpc: "2.0", id, error: { code: -32602, message: "cwd must be absolute" } });
       return;
@@ -563,6 +571,14 @@ rl.on("line", (line) => {
     const newResp = await client.rpc("session/new", { cwd: "." });
     assert.equal(newResp.result?.sessionId, "fastagent_fa_new_1");
     assert.ok(path.isAbsolute(newResp.result?.cwd));
+    const invalidNew = await client.rpc("session/new", { cwd: ".", _meta: { invalidId: true } });
+    assert.equal(invalidNew.error?.code, -32000);
+    const prefixed = await client.rpc("session/new", { cwd: ".", _meta: { prefixedId: true } });
+    assert.equal(prefixed.result?.sessionId, "fastagent_fastagent_original");
+    const resumed = await client.rpc("session/resume", { sessionId: prefixed.result.sessionId, cwd: "." });
+    assert.equal(resumed.result?.sessionId, prefixed.result.sessionId);
+    const invalidLoad = await client.rpc("session/load", { sessionId: "fastagent_bad\n" });
+    assert.equal(invalidLoad.error?.code, -32602);
 
     // session/set_mode
     const modeResp = await client.rpc("session/set_mode", {
@@ -607,6 +623,8 @@ rl.on("line", (line) => {
     await new Promise((r) => setTimeout(r, 80));
     assert.ok(seenPermReq, "Expected session/request_permission from adapter");
     assert.equal(seenPermReq.params?.sessionId, "fastagent_fa_new_1");
+    const invalidCancel = await client.rpc("session/cancel", {});
+    assert.equal(invalidCancel.error?.code, -32602);
     assert.deepEqual(
       seenPermReq.params?.options?.map((o) => o.kind),
       ["allow_once", "allow_always", "reject_once", "reject_always"],

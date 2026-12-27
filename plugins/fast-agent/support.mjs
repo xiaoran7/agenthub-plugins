@@ -12,7 +12,7 @@ function homeDir(env = process.env) {
 
 export function toPrefixedId(id) {
   if (typeof id !== "string" || !id) return "";
-  return id.startsWith(SESSION_PREFIX) ? id : `${SESSION_PREFIX}${id}`;
+  return `${SESSION_PREFIX}${id}`;
 }
 
 export function toNativeId(id) {
@@ -23,9 +23,9 @@ export function toNativeId(id) {
 export function isValidNativeSessionId(nativeId) {
   if (typeof nativeId !== "string") return false;
   const trimmed = nativeId.trim();
-  if (!trimmed || trimmed.length > 256) return false;
+  if (!trimmed || trimmed !== nativeId || trimmed.length > 256) return false;
   if (trimmed === "." || trimmed === "..") return false;
-  if (/[\r\n\0/\\]/.test(trimmed)) return false;
+  if (/[\x00-\x1f\x7f/\\]/.test(trimmed)) return false;
   return true;
 }
 

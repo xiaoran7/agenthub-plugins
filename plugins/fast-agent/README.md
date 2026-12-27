@@ -25,6 +25,8 @@ The adapter resolves the Fast Agent executable in the following priority order:
 
 ## Tool Approvals Policy
 
+The adapter rejects a cancel request without a valid session ID. Permission replies apply only to the prompting session; replay cannot request tool execution. Control RPCs default to 30 seconds and prompts to 10 minutes. A timed-out prompt sends a cancellation for its native session ID.
+
 The adapter **never** passes `--no-permissions` by default when spawning `fast-agent-acp` or `fast-agent serve --transport acp`. Interactive tool permission prompts remain active and all four upstream options (`allow_once`, `allow_always`, `reject_once`, `reject_always`) are forwarded bidirectionally through `session/request_permission`.
 
 ## Capabilities & Intentional `models: false` Boundary
