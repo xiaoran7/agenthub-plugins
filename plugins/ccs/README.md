@@ -22,13 +22,19 @@ This adapter is designed around four verified behaviors in `kaitranntt/ccs` `v8.
    - `settings` profiles route `-p` / `--prompt` through `DelegationHandler` and `ResultFormatter`, consuming `stream-json` internally, printing ASCII boxes, and writing `~/.ccs/delegation-sessions.json`.
    - `cliproxy` profiles rely on external proxy daemon lifecycle management.
    - Therefore, this adapter supports **only `account` profiles** and explicitly rejects `settings` and `cliproxy` profiles with actionable guidance.
-2. **Pre-dispatch suppression (`src/dispatcher/pre-dispatch.ts:L62-L111`)**:
+2. **Pre-dispatch suppression & isolated version probing (`src/dispatcher/pre-dispatch.ts:L62-L111`, `src/commands/root-command-router.ts:L47-L53`)**:
    - Invoking `ccs` normally runs `autoMigrate()` and `recovery.recoverAll()`, which can create files in `~/.ccs/` or print recovery hints to stdout.
-   - The adapter never spawns `ccs` during `agenthub/discover`, and always sets `CCS_NO_PRE_DISPATCH=1` in child process environments (`agenthub/probe` and `session/prompt`).
-3. **Profile-bound resume isolation (`src/auth/resume-lane-warning.ts:L63-L120`)**:
+   - However, setting `CCS_NO_PRE_DISPATCH=1` causes `runPreDispatchHandlers` to return early before `tryHandleRootCommand` handles `--version`.
+   - Therefore:
+     - `agenthub/discover` never spawns `ccs` (strictly read-only and non-secret).
+     - `agenthub/probe` runs `ccs --version` in a fresh temporary `CCS_DIR` created with `fs.mkdtempSync` (removed in a `finally` block) with `CCS_NO_PRE_DISPATCH` deleted from the probe child environment, keeping real `~/.ccs/` untouched while verifying exit status, signals, spawn errors, and timeouts.
+     - `session/prompt` always sets `CCS_NO_PRE_DISPATCH=1` on prompt child processes so turns skip pre-dispatch side effects.
+3. **Config directory precedence (`src/utils/config-manager.ts:L75-L92`)**:
+   - Config discovery follows upstream `kaitranntt/ccs` `v8.11.1` precedence: `CCS_DIR` (direct `.ccs` directory) > `CCS_HOME` (parent directory with `.ccs` appended) > `~/.ccs`.
+4. **Profile-bound resume isolation (`src/auth/resume-lane-warning.ts:L63-L120`)**:
    - Resuming a session ID under a different account profile fails across separate `CLAUDE_CONFIG_DIR` lanes.
    - Every ACP session ID uses the strict composite format `ccs_<profile>__<nativeId>`. Both `session/load` and `session/prompt` validate profile and native ID characters strictly and reject any request whose profile mismatches the bound profile.
-4. **Windows `.cmd` npm shim safety**:
+5. **Windows `.cmd` npm shim safety**:
    - Exported `resolveSpawnSpec` resolves npm `.cmd`/`.bat` shims directly to `node <jsTarget>` when possible and rejects unsafe shell metacharacters on shell fallback.
 
 ## External Setup & Usage
@@ -43,11 +49,21 @@ ccs auth create personal
 
 Then in AgentHub:
 
-- `agenthub/probe` checks whether `ccs` is available on `PATH` (or `CCS_BINARY` / `~/.local/bin/ccs`) and reports its version using `CCS_NO_PRE_DISPATCH=1`.
-- `agenthub/discover` lists discovered non-secret `account` profiles from `~/.ccs/config.yaml` and `~/.ccs/profiles.json`.
+- `agenthub/probe` checks whether `ccs` is available via `CCS_BINARY` (reporting explicit diagnostics if the override path is missing, a directory, or inaccessible), `PATH`, or `~/.local/bin/ccs`, and verifies `ccs --version` inside an isolated temporary `CCS_DIR` (with `CCS_NO_PRE_DISPATCH` removed) within `CCS_PROBE_TIMEOUT_MS` (default `2500` ms). Spawn errors, non-zero exit codes, signals, and timeouts return `available: false`, `version: null`, and a sanitized diagnostic `error`.
+- `agenthub/discover` lists discovered non-secret `account` profiles from `CCS_DIR` (direct), `CCS_HOME/.ccs` (parent), or `~/.ccs` (`config.yaml` and `profiles.json`) without spawning `ccs`.
 - `session/new` accepts `_meta.profile` (or falls back to the configured default/sole account profile) and returns `ccs_<profile>__<nativeId>`.
-- `session/load` and `session/prompt` keep every turn strictly bound to `<profile>`.
+- `session/load` and `session/prompt` keep every turn strictly bound to `<profile>`, with `CCS_NO_PRE_DISPATCH=1` and a bounded `CCS_PROMPT_TIMEOUT_MS` (default `120000` ms) that sends `SIGTERM` followed by a `SIGKILL` fallback and returns a sanitized `-32000` timeout error on hung turns.
 - `session/cancel` cleanly terminates any in-flight `ccs` child process and returns `{ stopReason: "cancelled" }`.
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CCS_BINARY` | _(auto-discovered)_ | Explicit path to the `ccs` executable. Invalid paths/directories return explicit diagnostics naming `CCS_BINARY` and the path; an empty value preserves missing-CLI behavior. |
+| `CCS_DIR` | _(unset)_ | Direct path to the CCS config directory (highest precedence, matches upstream `kaitranntt/ccs` `v8.11.1`). |
+| `CCS_HOME` | _(unset)_ | Parent directory containing `.ccs` (second precedence after `CCS_DIR`, matches upstream `kaitranntt/ccs` `v8.11.1`). |
+| `CCS_PROBE_TIMEOUT_MS` | `2500` | Positive finite integer timeout in milliseconds for `agenthub/probe` (`ccs --version`). Invalid or non-positive values fall back to `2500`. |
+| `CCS_PROMPT_TIMEOUT_MS` | `120000` | Positive finite integer timeout in milliseconds for `session/prompt` child turns. Invalid or non-positive values fall back to `120000`. |
 
 ## Safety Boundaries
 
