@@ -6,6 +6,10 @@
 
 - **`openhands` (`plugins/openhands`)**：新增零依赖 OpenHands CLI ACP 插件（Manifest v1，`id: "openhands"`，`session_prefix: "openhands_"`），支持 `agenthub/probe`、整数 `protocolVersion: 1` 的 `openhands acp` 代理（`initialize` / `session/new` / `session/load` / 多轮 `session/prompt` / `session/cancel` / `session/set_mode` / `session/request_permission`）、`OPENHANDS_SANDBOX_ROOT` 与宿主机 `cwd` 双向路径映射与越界/符号链接拦截、EOF/信号确定性子进程回收（`SIGTERM` -> `SIGKILL`）、本地 `agenthub/discover` / `agenthub/history` / `agenthub/models` 读取，并在 `scripts/validate-plugins.mjs` 补齐无容器自动化验证门禁。
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
