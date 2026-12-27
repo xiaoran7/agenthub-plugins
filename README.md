@@ -19,6 +19,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `openclaw` | [OpenClaw](plugins/openclaw) | `openclaw_` | discover, launch, resume, approvals |
 | `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `qoder_` | discover, launch, resume, history, approvals |
 | `qwen_code` | [Qwen Code](plugins/qwen-code) | `qwen_` | probe, discover, launch, resume, models, modes, history, cancel, approvals, permissions |
+| `ccs` | [CCS (Claude Code Switch)](plugins/ccs) | `ccs_` | discover, launch, resume |
 | `magpie` | [Magpie Gateway](plugins/magpie) | — *(read-only gateway)* | models (read-only) |
 
 > `qwen_code` targets upstream [`QwenLM/qwen-code`](https://github.com/QwenLM/qwen-code) `v0.32.0` (`qwen --acp`) with strict `~/.qwen` history isolation.
