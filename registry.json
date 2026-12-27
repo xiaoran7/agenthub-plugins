@@ -60,6 +60,64 @@
       ]
     },
     {
+      "id": "copilot_cli",
+      "name": "Copilot CLI",
+      "display_name": "GitHub Copilot CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "GitHub Copilot CLI ACP stdio adapter supporting launch, streaming, turn cancellation, bidirectional tool permission approvals, and authentication diagnostics",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/copilot-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "copilot_",
+      "icon": "icon.svg",
+      "aliases": [
+        "copilot",
+        "github_copilot",
+        "github-copilot"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": true,
+        "resume": false,
+        "models": false,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "copilot"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/copilot-cli/adapter.mjs",
+          "sha256": "2105c38eecd0fe534d2c3112fea91c73fc43879504f21168d7a003567967dcf1",
+          "size": 22157
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/copilot-cli/icon.svg",
+          "sha256": "4b2f9c2dd0bba7a465849398caabc18d0c4679b2c587912ea729c807ce274f4e",
+          "size": 701
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/copilot-cli/plugin.json",
+          "sha256": "373b724245fa7b01011b82201279c473b80944caa764a2c97a91b237ab3a0233",
+          "size": 956
+        }
+      ]
+    },
+    {
       "id": "dsh_acp",
       "name": "DSH ACP",
       "display_name": "DeepSeek Harness (DSH ACP)",
@@ -212,8 +270,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/grok-build/adapter.mjs",
-          "sha256": "792143d0faa529178020bbd8446bf09bd203bc5c4b00496c75b939b897ca4ce2",
-          "size": 26763
+          "sha256": "561e1e432904a03306478cc45e4fd46c8963c07ea2fba66329113527876c653d",
+          "size": 28942
         },
         {
           "path": "icon.svg",
@@ -226,6 +284,64 @@
           "url": "plugins/grok-build/plugin.json",
           "sha256": "e3eb81d88292851c2241faa0e1eb0808db29a2732e879dcce676d9d08ea8532a",
           "size": 841
+        }
+      ]
+    },
+    {
+      "id": "qoder_cli",
+      "name": "Qoder CLI",
+      "display_name": "Qoder CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Qoder CLI ACP 适配插件，支持离线本地会话发现、历史读取、Windows npm shim 解析与 --acp 协议代理",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/qoder-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "qoder_",
+      "icon": "icon.svg",
+      "aliases": [
+        "qoder",
+        "qodercli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "qodercli",
+          "qoder"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/qoder-cli/adapter.mjs",
+          "sha256": "82cb5f561f18a55c44452161eba5755de86ca1fe2622208f9dabac27df71904e",
+          "size": 28839
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/qoder-cli/icon.svg",
+          "sha256": "59db33e3f02fd8686bdfc939f87bd9b07b960b9b42fd8505dfc80657b9dffbb0",
+          "size": 478
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/qoder-cli/plugin.json",
+          "sha256": "f06a4ff62b46ebffb4c2d4d15ce3944c598c286ad9b408d4f6d41985807e838c",
+          "size": 887
         }
       ]
     },

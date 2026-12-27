@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -301,12 +302,85 @@ function findUpdatesFile(nativeId) {
   return null;
 }
 
-function loadHistory(sessionId) {
+const HISTORY_TAIL_LINES = 600;
+const TAIL_READ_CHUNK_BYTES = 64 * 1024;
+
+export async function readTailLines(
+  filePath,
+  maxLines = HISTORY_TAIL_LINES,
+  chunkSize = TAIL_READ_CHUNK_BYTES,
+) {
+  if (!Number.isFinite(maxLines) || maxLines <= 0) return [];
+  const stepBytes = Math.max(
+    1,
+    Math.floor(Number.isFinite(chunkSize) ? chunkSize : TAIL_READ_CHUNK_BYTES),
+  );
+  const handle = await fsp.open(filePath, "r");
+  try {
+    const stat = await handle.stat();
+    let position = stat.size;
+    if (position <= 0) return [];
+
+    const chunks = [];
+    let completeNonEmptyLines = 0;
+    let currentLineHasContent = false;
+
+    while (position > 0 && completeNonEmptyLines < maxLines) {
+      const readSize = Math.min(stepBytes, position);
+      position -= readSize;
+      const buf = Buffer.allocUnsafe(readSize);
+      let chunkOffset = 0;
+      while (chunkOffset < readSize) {
+        const { bytesRead } = await handle.read(
+          buf,
+          chunkOffset,
+          readSize - chunkOffset,
+          position + chunkOffset,
+        );
+        if (bytesRead <= 0) break;
+        chunkOffset += bytesRead;
+      }
+      if (chunkOffset === 0) break;
+      if (chunkOffset < readSize && chunks.length > 0) break;
+
+      const slice = chunkOffset === readSize ? buf : buf.subarray(0, chunkOffset);
+      let cutOffset = 0;
+
+      for (let i = chunkOffset - 1; i >= 0; i -= 1) {
+        const byte = slice[i];
+        if (byte === 0x0a) {
+          if (currentLineHasContent) {
+            completeNonEmptyLines += 1;
+            currentLineHasContent = false;
+            if (completeNonEmptyLines >= maxLines) {
+              cutOffset = i + 1;
+              break;
+            }
+          }
+        } else if (byte !== 0x0d) {
+          currentLineHasContent = true;
+        }
+      }
+
+      if (cutOffset < chunkOffset) {
+        chunks.push(cutOffset === 0 ? slice : slice.subarray(cutOffset));
+      }
+    }
+
+    if (chunks.length === 0) return [];
+    chunks.reverse();
+    const tailText = Buffer.concat(chunks).toString("utf8");
+    return tailText.split(/\r?\n/).filter(Boolean).slice(-maxLines);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
   const updatesPath = findUpdatesFile(nativeId);
   if (!updatesPath) return [];
-  const raw = fs.readFileSync(updatesPath, "utf8");
-  const lines = raw.split(/\r?\n/).filter(Boolean).slice(-600);
+  const lines = await readTailLines(updatesPath, HISTORY_TAIL_LINES);
   const items = [];
   let idx = 0;
   let assistantBuf = "";
@@ -733,7 +807,7 @@ async function handleRequest(msg) {
           sendResult(id, { items: [] });
           break;
         }
-        sendResult(id, { items: loadHistory(nativeId) });
+        sendResult(id, { items: await loadHistory(nativeId) });
         break;
       }
       case "session/new": {
