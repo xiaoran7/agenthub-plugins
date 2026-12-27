@@ -33,6 +33,11 @@ jobs:
       - name: Test Minimal ACP Starter Contract
         run: node scripts/test-adapter-contract.mjs --dir examples/minimal-acp
 
+      - name: Audit Plugin Manifests & RPC Contracts
+        run: |
+          node scripts/check-plugin-manifests.mjs
+          node scripts/check-plugin-manifests.mjs --self-test
+
       - name: Validate Plugins
         run: node scripts/validate-plugins.mjs
 
