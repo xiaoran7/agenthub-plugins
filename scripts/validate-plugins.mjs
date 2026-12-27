@@ -69,7 +69,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const registry = validateRegistryOnDisk(rootDir, { minPlugins: 3 });
 console.log("PASS: registry.json SHA-256, contract & deterministic rebuild validation");
 
-async function callAdapterRaw(pluginDir, envOverrides, requests) {
+function startAdapterSession(pluginDir, envOverrides) {
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
   const child = spawn(process.execPath, manifest.runtime.args, {
     cwd: pluginDir,
@@ -103,21 +103,34 @@ async function callAdapterRaw(pluginDir, envOverrides, requests) {
     }
     pending.clear();
   });
-  const rpc = (method, params = {}) =>
+  const rpcRaw = (method, params = {}) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
       pending.set(id, { resolve, reject });
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
+  const rpc = async (method, params = {}) => {
+    const msg = await rpcRaw(method, params);
+    if (msg.error) throw new Error(msg.error.message);
+    return msg.result;
+  };
+  const close = () => {
+    rl.close();
+    child.kill();
+  };
+  return { rpc, rpcRaw, close };
+}
 
+async function callAdapterRaw(pluginDir, envOverrides, requests) {
+  const session = startAdapterSession(pluginDir, envOverrides);
   try {
     const results = [];
     for (const [method, params] of requests) {
-      results.push(await rpc(method, params));
+      results.push(await session.rpcRaw(method, params));
     }
     return results;
   } finally {
-    child.kill();
+    session.close();
   }
 }
 
@@ -716,6 +729,488 @@ try {
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
 
+  // 3b. Gemini CLI async cache, invalidation, history fallback, and concurrent initialize tests
+  const gemProj2Dir = path.join(tmpHome, ".gemini", "tmp", "hash2");
+  const gemChats2Dir = path.join(gemProj2Dir, "chats");
+  fs.mkdirSync(gemChats2Dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpHome, ".gemini", "projects.json"),
+    JSON.stringify({ projects: { "/tmp/gemproj2": "hash2" } }),
+  );
+  const gemSess2Path = path.join(gemChats2Dir, "session-002.json");
+  fs.writeFileSync(
+    gemSess2Path,
+    JSON.stringify({
+      sessionId: "gem_def",
+      messages: [
+        { type: "user", timestamp: "2026-11-20T00:00:05Z", content: "second session" },
+        {
+          type: "gemini",
+          timestamp: "2026-11-20T00:00:06Z",
+          model: "gemini-2.5-pro",
+          content: "second reply",
+          tokens: { input: 80, cached: 10, output: 20, thoughts: 0 },
+        },
+      ],
+    }),
+  );
+  // Malformed transcript must be safely ignored without failing discovery or history
+  fs.writeFileSync(path.join(gemChatsDir, "session-corrupt.json"), "{not valid json");
+
+  const gemEnv = { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome };
+  const gemSession = startAdapterSession(path.join(rootDir, "plugins/gemini-cli"), gemEnv);
+  try {
+    const d1 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d1.sessions.map((s) => s.id),
+      ["gemini_gem_def", "gemini_gem_abc"],
+    );
+    assert.equal(d1.sessions[0].cwd, "/tmp/gemproj2");
+    assert.equal(d1.sessions[1].cwd, "/tmp/gemproj");
+
+    // Repeat discover cache hit must still compute fresh cwd from .project_root and projects.json
+    fs.writeFileSync(path.join(gemProjDir, ".project_root"), "/tmp/gemproj-updated");
+    fs.writeFileSync(
+      path.join(tmpHome, ".gemini", "projects.json"),
+      JSON.stringify({ projects: { "/tmp/gemproj2-updated": "hash2" } }),
+    );
+    const d2 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d2.sessions.map((s) => s.id),
+      ["gemini_gem_def", "gemini_gem_abc"],
+    );
+    assert.equal(d2.sessions[0].cwd, "/tmp/gemproj2-updated");
+    assert.equal(d2.sessions[1].cwd, "/tmp/gemproj-updated");
+    assert.equal(d2.sessions[1].prompt_tokens, 100);
+    assert.equal(d2.sessions[1].completion_tokens, 50);
+
+    // Transcript update must invalidate cached summary and update sort order + tokens
+    const gemSess1Path = path.join(gemChatsDir, "session-001.json");
+    fs.writeFileSync(
+      gemSess1Path,
+      JSON.stringify({
+        sessionId: "gem_abc",
+        messages: [
+          { type: "user", timestamp: "2026-11-20T00:00:00Z", content: "explain acp" },
+          {
+            type: "gemini",
+            timestamp: "2026-11-20T00:00:02Z",
+            model: "gemini-2.5-pro",
+            content: "ACP stands for Agent Client Protocol.",
+            tokens: { input: 120, cached: 20, output: 40, thoughts: 10 },
+          },
+          {
+            type: "gemini",
+            timestamp: "2026-11-20T00:01:00Z",
+            model: "gemini-2.5-flash",
+            content: "Follow-up turn.",
+            tokens: { input: 60, cached: 10, output: 30, thoughts: 5 },
+          },
+        ],
+      }),
+    );
+    const futureTime = new Date(Date.now() + 2000);
+    fs.utimesSync(gemSess1Path, futureTime, futureTime);
+
+    const d3 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d3.sessions.map((s) => s.id),
+      ["gemini_gem_abc", "gemini_gem_def"],
+    );
+    assert.equal(d3.sessions[0].model, "gemini-2.5-flash");
+    assert.equal(d3.sessions[0].prompt_tokens, 150);
+    assert.equal(d3.sessions[0].completion_tokens, 85);
+    assert.equal(d3.sessions[0].request_count, 2);
+
+    // Indexed history hit (prefixed and unprefixed) reflects latest transcript
+    const hIndexed = await gemSession.rpc("agenthub/history", { sessionId: "gemini_gem_abc" });
+    assert.equal(hIndexed.items.length, 3);
+    assert.equal(hIndexed.items[2].text, "Follow-up turn.");
+    const hUnprefixed = await gemSession.rpc("agenthub/history", { sessionId: "gem_abc" });
+    assert.equal(hUnprefixed.items.length, 3);
+
+    // Moved transcript after discovery: stale index falls back to async scan and finds moved file
+    const gemSess2MovedPath = path.join(gemChats2Dir, "session-002-moved.json");
+    fs.renameSync(gemSess2Path, gemSess2MovedPath);
+    const hMoved = await gemSession.rpc("agenthub/history", { sessionId: "gemini_gem_def" });
+    assert.equal(hMoved.items.length, 2);
+    assert.equal(hMoved.items[0].text, "second session");
+
+    // Deleted transcript: history returns empty and next discover prunes deleted session
+    fs.unlinkSync(gemSess2MovedPath);
+    const hDeleted = await gemSession.rpc("agenthub/history", { sessionId: "gemini_gem_def" });
+    assert.deepEqual(hDeleted.items, []);
+    const d4 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d4.sessions.map((s) => s.id),
+      ["gemini_gem_abc"],
+    );
+    const hMissing = await gemSession.rpc("agenthub/history", { sessionId: "gemini_does_not_exist" });
+    assert.deepEqual(hMissing.items, []);
+  } finally {
+    gemSession.close();
+  }
+
+  // Cold history lookup before any discover on a fresh adapter process
+  const [coldHist] = await callAdapter(
+    path.join(rootDir, "plugins/gemini-cli"),
+    gemEnv,
+    [["agenthub/history", { sessionId: "gemini_gem_abc" }]],
+  );
+  assert.equal(coldHist.items.length, 3);
+
+  // Cold history lookup for a valid session must not fail when an unrelated transcript has non-object messages
+  const corruptHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-corrupt-"));
+  try {
+    const corruptChatsDir = path.join(corruptHome, ".gemini", "tmp", "proj_mix", "chats");
+    fs.mkdirSync(corruptChatsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(corruptChatsDir, "session-001-bad.json"),
+      JSON.stringify({ sessionId: "bad", messages: [null] }),
+    );
+    fs.writeFileSync(
+      path.join(corruptChatsDir, "session-002-good.json"),
+      JSON.stringify({ sessionId: "good", messages: [{ type: "user", content: "ok" }] }),
+    );
+    const corruptEnv = { HOME: corruptHome, USERPROFILE: corruptHome, GEMINI_CLI_HOME: corruptHome };
+    const [goodColdHist, corruptDisc] = await callAdapter(
+      path.join(rootDir, "plugins/gemini-cli"),
+      corruptEnv,
+      [
+        ["agenthub/history", { sessionId: "gemini_good" }],
+        ["agenthub/discover", {}],
+      ],
+    );
+    assert.deepEqual(goodColdHist.items, [{ id: "gem_hist_1", type: "userMessage", text: "ok" }]);
+    assert.ok(corruptDisc.sessions.some((s) => s.id === "gemini_good"));
+  } finally {
+    fs.rmSync(corruptHome, { recursive: true, force: true });
+  }
+
+  // Duplicate sessionId transcripts: missing-ID query after touching older duplicate must not revert history to older file
+  const dupHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-dup-"));
+  try {
+    const dupChatsDir = path.join(dupHome, ".gemini", "tmp", "proj_dup", "chats");
+    fs.mkdirSync(dupChatsDir, { recursive: true });
+    const dupOldPath = path.join(dupChatsDir, "session-001-old.json");
+    const dupNewPath = path.join(dupChatsDir, "session-002-new.json");
+    fs.writeFileSync(
+      dupOldPath,
+      JSON.stringify({
+        sessionId: "dup_sess",
+        messages: [{ type: "user", content: "old duplicate body" }],
+      }),
+    );
+    fs.writeFileSync(
+      dupNewPath,
+      JSON.stringify({
+        sessionId: "dup_sess",
+        messages: [{ type: "user", content: "new duplicate body" }],
+      }),
+    );
+    fs.utimesSync(dupNewPath, new Date(5000), new Date(5000));
+    fs.utimesSync(dupOldPath, new Date(3000), new Date(3000));
+
+    const dupEnv = { HOME: dupHome, USERPROFILE: dupHome, GEMINI_CLI_HOME: dupHome };
+
+    // Cold history lookup before discover must also pick the newer duplicate matching discover's selection rule
+    const [coldDupHist] = await callAdapter(
+      path.join(rootDir, "plugins/gemini-cli"),
+      dupEnv,
+      [["agenthub/history", { sessionId: "gemini_dup_sess" }]],
+    );
+    assert.deepEqual(coldDupHist.items, [{ id: "gem_hist_1", type: "userMessage", text: "new duplicate body" }]);
+
+    // Warm session: discover + history hit new file, touch old file (3000 -> 3001), query missing ID, history must stay consistent
+    const dupSession = startAdapterSession(path.join(rootDir, "plugins/gemini-cli"), dupEnv);
+    try {
+      const dupDiscBefore = await dupSession.rpc("agenthub/discover", {});
+      assert.equal(dupDiscBefore.sessions.length, 1);
+      assert.equal(dupDiscBefore.sessions[0].id, "gemini_dup_sess");
+      assert.equal(dupDiscBefore.sessions[0].title, "new duplicate body");
+
+      const dupHistBefore = await dupSession.rpc("agenthub/history", { sessionId: "gemini_dup_sess" });
+      assert.deepEqual(dupHistBefore.items, [{ id: "gem_hist_1", type: "userMessage", text: "new duplicate body" }]);
+
+      fs.utimesSync(dupOldPath, new Date(3001), new Date(3001));
+      if (fs.statSync(dupOldPath).mtimeMs === 3000) {
+        fs.utimesSync(dupOldPath, new Date(4000), new Date(4000));
+      }
+
+      const dupMissing = await dupSession.rpc("agenthub/history", { sessionId: "gemini_missing_unrelated" });
+      assert.deepEqual(dupMissing.items, []);
+
+      const dupHistAfter = await dupSession.rpc("agenthub/history", { sessionId: "gemini_dup_sess" });
+      assert.deepEqual(dupHistAfter.items, dupHistBefore.items);
+
+      const dupDiscAfter = await dupSession.rpc("agenthub/discover", {});
+      assert.equal(dupDiscAfter.sessions.length, 1);
+      assert.equal(dupDiscAfter.sessions[0].title, "new duplicate body");
+    } finally {
+      dupSession.close();
+    }
+  } finally {
+    fs.rmSync(dupHome, { recursive: true, force: true });
+  }
+
+  // Concurrent initialize must not stall behind a multi-transcript cold discover
+  const concHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-conc-"));
+  try {
+    const padding = "p".repeat(3000);
+    for (let p = 0; p < 4; p += 1) {
+      const chatsDir = path.join(concHome, ".gemini", "tmp", `proj_${p}`, "chats");
+      fs.mkdirSync(chatsDir, { recursive: true });
+      fs.writeFileSync(path.join(concHome, ".gemini", "tmp", `proj_${p}`, ".project_root"), `/tmp/conc_${p}`);
+      for (let i = 0; i < 20; i += 1) {
+        const idx = p * 20 + i;
+        const messages = Array.from({ length: 12 }, (_, t) => [
+          { type: "user", timestamp: "2026-11-20T00:00:00Z", content: `q${idx}-${t} ${padding}` },
+          {
+            type: "gemini",
+            timestamp: "2026-11-20T00:00:01Z",
+            model: "gemini-2.5-pro",
+            content: `a${idx}-${t} ${padding}`,
+            tokens: { input: 100, cached: 10, output: 50, thoughts: 5 },
+          },
+        ]).flat();
+        fs.writeFileSync(
+          path.join(chatsDir, `session-${String(idx).padStart(3, "0")}.json`),
+          JSON.stringify({ sessionId: `conc_${idx}`, messages }),
+        );
+      }
+    }
+    const concSession = startAdapterSession(path.join(rootDir, "plugins/gemini-cli"), {
+      HOME: concHome,
+      USERPROFILE: concHome,
+      GEMINI_CLI_HOME: concHome,
+    });
+    try {
+      await concSession.rpc("initialize", { protocolVersion: "1.0" });
+      const completionOrder = [];
+      const discP = concSession.rpc("agenthub/discover", {}).then((res) => {
+        completionOrder.push("discover");
+        return res;
+      });
+      const initP = concSession.rpc("initialize", { protocolVersion: "1.0" }).then((res) => {
+        completionOrder.push("initialize");
+        return res;
+      });
+      const [concDisc, concInit] = await Promise.all([discP, initP]);
+      assert.equal(concDisc.sessions.length, 80);
+      assert.equal(concInit.protocolVersion, "1.0");
+      assert.equal(
+        completionOrder[0],
+        "initialize",
+        `Expected concurrent initialize to complete before cold discover, got order: ${completionOrder.join(" -> ")}`,
+      );
+    } finally {
+      concSession.close();
+    }
+  } finally {
+    fs.rmSync(concHome, { recursive: true, force: true });
+  }
+  // Transient readFile EIO must not cache null summaries for unchanged mtime/size files
+  const retryHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-retry-"));
+  const prevGeminiHome = process.env.GEMINI_CLI_HOME;
+  const origReadFile = fs.promises.readFile;
+  const origStat = fs.promises.stat;
+  try {
+    const retryChatsDir = path.join(retryHome, ".gemini", "tmp", "proj_retry", "chats");
+    fs.mkdirSync(retryChatsDir, { recursive: true });
+    const retryDiscoverFile = path.join(retryChatsDir, "session-retry-discover.json");
+    const retryHistoryFile = path.join(retryChatsDir, "session-retry-history.json");
+    fs.writeFileSync(
+      retryDiscoverFile,
+      JSON.stringify({
+        sessionId: "retry_disc",
+        messages: [{ type: "user", timestamp: "2026-11-20T00:00:00Z", content: "recovered discover" }],
+      }),
+    );
+    fs.writeFileSync(
+      retryHistoryFile,
+      JSON.stringify({
+        sessionId: "retry_hist",
+        messages: [{ type: "user", timestamp: "2026-11-20T00:00:01Z", content: "recovered history" }],
+      }),
+    );
+
+    const { discoverSessions: gemDiscoverSessions, loadHistory: gemLoadHistory } = await import(
+      pathToFileURL(path.join(rootDir, "plugins/gemini-cli/adapter.mjs")).href
+    );
+    process.env.GEMINI_CLI_HOME = retryHome;
+
+    // Reset any cached entries from prior imports
+    await gemDiscoverSessions();
+
+    const readCounts = new Map();
+    const failOnce = new Set([retryDiscoverFile, retryHistoryFile]);
+    const failStatOnce = new Set();
+    fs.promises.readFile = async function patchedReadFile(filePath, ...rest) {
+      const key = String(filePath);
+      readCounts.set(key, (readCounts.get(key) || 0) + 1);
+      if (failOnce.has(key)) {
+        failOnce.delete(key);
+        const err = new Error("transient read failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origReadFile.call(this, filePath, ...rest);
+    };
+    fs.promises.stat = async function patchedStat(filePath, ...rest) {
+      const key = String(filePath);
+      if (failStatOnce.has(key)) {
+        failStatOnce.delete(key);
+        const err = new Error("transient stat failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origStat.call(this, filePath, ...rest);
+    };
+
+    // 1) Transient EIO during indexed loadHistory must not poison cache for subsequent discover/history
+    const histAfterIndexedEio = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(histAfterIndexedEio, []);
+    const histRecovered = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(histRecovered, [{ id: "gem_hist_1", type: "userMessage", text: "recovered history" }]);
+    assert.equal(readCounts.get(retryHistoryFile), 2);
+
+    // 2) Transient EIO during discoverSessions (after clearing cache via missing dir) must retry on next call
+    const emptyHome = path.join(retryHome, "nonexistent");
+    process.env.GEMINI_CLI_HOME = emptyHome;
+    assert.deepEqual(await gemDiscoverSessions(), []);
+    process.env.GEMINI_CLI_HOME = retryHome;
+    readCounts.clear();
+    failOnce.add(retryDiscoverFile);
+
+    const firstDisc = await gemDiscoverSessions();
+    assert.ok(!firstDisc.some((s) => s.id === "gemini_retry_disc"));
+    assert.equal(readCounts.get(retryDiscoverFile), 1);
+
+    const secondDisc = await gemDiscoverSessions();
+    assert.ok(secondDisc.some((s) => s.id === "gemini_retry_disc" && s.title === "recovered discover"));
+    assert.equal(readCounts.get(retryDiscoverFile), 2);
+
+    // 3) Once validly parsed, unchanged file hits summary cache without re-reading
+    const thirdDisc = await gemDiscoverSessions();
+    assert.ok(thirdDisc.some((s) => s.id === "gemini_retry_disc"));
+    assert.equal(readCounts.get(retryDiscoverFile), 2);
+
+    // 4) Cold loadHistory fallback scan transient EIO must not poison cache
+    process.env.GEMINI_CLI_HOME = emptyHome;
+    assert.deepEqual(await gemDiscoverSessions(), []);
+    process.env.GEMINI_CLI_HOME = retryHome;
+    readCounts.clear();
+    failOnce.add(retryHistoryFile);
+
+    const coldEioHist = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(coldEioHist, []);
+    assert.equal(readCounts.get(retryHistoryFile), 1);
+
+    const coldRetryHist = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(coldRetryHist, [{ id: "gem_hist_1", type: "userMessage", text: "recovered history" }]);
+    assert.equal(readCounts.get(retryHistoryFile), 2);
+
+    // 5) Duplicate sessionId hot-cache update without intervening discover, plus single transient EIO recovery
+    const dupRetryChatsDir = path.join(retryHome, ".gemini", "tmp", "proj_dup_retry", "chats");
+    fs.mkdirSync(dupRetryChatsDir, { recursive: true });
+    const dupA = path.join(dupRetryChatsDir, "session-001-a.json");
+    const dupB = path.join(dupRetryChatsDir, "session-002-b.json");
+    const uniqueFile = path.join(dupRetryChatsDir, "session-003-unique.json");
+    fs.writeFileSync(
+      dupA,
+      JSON.stringify({
+        sessionId: "dup_hot",
+        messages: [{ type: "user", content: "dup body A v1" }],
+      }),
+    );
+    fs.writeFileSync(
+      dupB,
+      JSON.stringify({
+        sessionId: "dup_hot",
+        messages: [{ type: "user", content: "dup body B" }],
+      }),
+    );
+    fs.writeFileSync(
+      uniqueFile,
+      JSON.stringify({
+        sessionId: "unique_fast",
+        messages: [{ type: "user", content: "unique fast body" }],
+      }),
+    );
+    fs.utimesSync(dupA, new Date(30_000), new Date(30_000));
+    fs.utimesSync(dupB, new Date(50_000), new Date(50_000));
+    fs.utimesSync(uniqueFile, new Date(40_000), new Date(40_000));
+
+    process.env.GEMINI_CLI_HOME = emptyHome;
+    assert.deepEqual(await gemDiscoverSessions(), []);
+    process.env.GEMINI_CLI_HOME = retryHome;
+    readCounts.clear();
+    failOnce.clear();
+
+    const dupHotDisc = await gemDiscoverSessions();
+    const dupHotEntry = dupHotDisc.find((s) => s.id === "gemini_dup_hot");
+    assert.equal(dupHotEntry?.title, "dup body B");
+    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+      { id: "gem_hist_1", type: "userMessage", text: "dup body B" },
+    ]);
+
+    // Update only A (mtime 30s -> 60s) without calling discover; history must immediately switch to A
+    fs.writeFileSync(
+      dupA,
+      JSON.stringify({
+        sessionId: "dup_hot",
+        messages: [{ type: "user", content: "dup body A v2" }],
+      }),
+    );
+    fs.utimesSync(dupA, new Date(60_000), new Date(60_000));
+    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+      { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+    ]);
+
+    // Inject a single transient EIO on A (both readFile and stat paths):
+    // must follow new -> old -> new -> new -> (after discover) new
+    for (const faultTarget of ["readFile", "stat"]) {
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+      if (faultTarget === "readFile") {
+        failOnce.add(dupA);
+      } else {
+        failStatOnce.add(dupA);
+      }
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body B" },
+      ]);
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+      const redisp = await gemDiscoverSessions();
+      assert.equal(redisp.find((s) => s.id === "gemini_dup_hot")?.title, "dup body A v2");
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+    }
+
+    // Unique sessionId retains O(1) fast path: reads only its own file without re-reading other transcripts
+    readCounts.clear();
+    assert.deepEqual(await gemLoadHistory("gemini_unique_fast"), [
+      { id: "gem_hist_1", type: "userMessage", text: "unique fast body" },
+    ]);
+    assert.equal(readCounts.get(uniqueFile), 1);
+    assert.equal(readCounts.size, 1);
+  } finally {
+    fs.promises.readFile = origReadFile;
+    fs.promises.stat = origStat;
+    if (prevGeminiHome === undefined) delete process.env.GEMINI_CLI_HOME;
+    else process.env.GEMINI_CLI_HOME = prevGeminiHome;
+    fs.rmSync(retryHome, { recursive: true, force: true });
+  }
+
+  console.log("PASS: gemini_cli async cache, history fallback & concurrent initialize tests");
+
   // 4. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
@@ -744,7 +1239,10 @@ try {
   const { resolveSpawnSpec: resolveDshSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/dsh-acp/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveCopilotSpawn, resolveDshSpawn]) {
+  const { resolveSpawnSpec: resolveOpenClawSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/openclaw/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveCopilotSpawn, resolveDshSpawn, resolveOpenClawSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -3494,6 +3992,708 @@ rl.on("line", (line) => {
     dshPrepCancelClient.close();
   }
   console.log("PASS: dsh_acp cancel during delayed prompt preparation test");
+
+  // 7b. OpenClaw local ACP bridge plugin isolated fake-CLI fixture tests
+  const openclawEntry = registry.plugins.find((p) => p.id === "openclaw");
+  assert.ok(openclawEntry, "openclaw plugin must be present in registry.json");
+  assert.equal(openclawEntry.session_prefix, "openclaw_");
+  assert.equal(openclawEntry.capabilities?.discover, true);
+  assert.equal(openclawEntry.capabilities?.launch, true);
+  assert.equal(openclawEntry.capabilities?.resume, true);
+  assert.equal(openclawEntry.capabilities?.models, false);
+  assert.equal(openclawEntry.capabilities?.history, false);
+  assert.equal(openclawEntry.capabilities?.approvals, true);
+
+  const openclawDir = path.join(rootDir, "plugins/openclaw");
+  const fakeOcScript = path.join(tmpHome, "fake-openclaw.mjs");
+  const fakeOcSpawnCountFile = path.join(tmpHome, "fake-openclaw-spawns.txt");
+  const fakeOcPromptLogFile = path.join(tmpHome, "fake-openclaw-prompts.jsonl");
+  fs.writeFileSync(
+    fakeOcScript,
+    `import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (process.env.OPENCLAW_HIDE_BANNER !== "1" || process.env.OPENCLAW_SUPPRESS_NOTES !== "1") {
+  process.stderr.write("Missing OPENCLAW_HIDE_BANNER=1 or OPENCLAW_SUPPRESS_NOTES=1\\n");
+  process.exit(2);
+}
+
+if (args.includes("--version")) {
+  process.stdout.write("openclaw 2026.12.21\\n");
+  process.exit(0);
+}
+
+if (args[0] !== "acp") {
+  process.stderr.write("Unexpected subcommand: " + args.join(" ") + "\\n");
+  process.exit(2);
+}
+
+const countFile = process.env.FAKE_OC_SPAWN_COUNT_FILE;
+if (countFile) {
+  const prev = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8").trim() || "0") : 0;
+  fs.writeFileSync(countFile, String(prev + 1), "utf8");
+}
+
+const mode = process.env.FAKE_OC_MODE || "online";
+if (mode === "offline") {
+  const rlOff = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rlOff.on("line", () => {
+    process.stderr.write("SYNTHETIC_PRE_INIT_STDERR_MARKER /home/fixture/sample.log\\n");
+    process.stderr.write("Gateway offline: ECONNREFUSED 127.0.0.1:18789\\n");
+    process.exit(1);
+  });
+  setTimeout(() => {
+    process.stderr.write("SYNTHETIC_PRE_INIT_STDERR_MARKER /home/fixture/sample.log\\n");
+    process.exit(1);
+  }, 1500);
+} else {
+const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+let nextServerReqId = 100;
+const pendingPermissions = new Map();
+const activeCancellable = new Map();
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return;
+  const msg = JSON.parse(trimmed);
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    const resolver = pendingPermissions.get(String(msg.id));
+    if (resolver) {
+      pendingPermissions.delete(String(msg.id));
+      resolver(msg);
+    }
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    const sid = msg.params?.sessionId;
+    const cancelFn = activeCancellable.get(sid);
+    if (cancelFn) {
+      activeCancellable.delete(sid);
+      cancelFn(sid);
+    }
+    return;
+  }
+
+  const { id, method, params = {} } = msg;
+  if (method === "initialize") {
+    write({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: params.protocolVersion ?? 1,
+        agentInfo: { name: "openclaw-acp-fake", version: "2026.12.21" },
+      },
+    });
+    return;
+  }
+
+  if (method === "session/list") {
+    if (!path.isAbsolute(String(params.cwd || ""))) {
+      write({ jsonrpc: "2.0", id, error: { code: -32602, message: "cwd must be absolute" } });
+      return;
+    }
+    write({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessions: [
+          {
+            sessionId: "oc_native_1",
+            cwd: params.cwd,
+            title: "Existing OpenClaw Session",
+            updatedAt: "2026-12-21T10:00:00.000Z",
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (method === "session/new" || method === "session/load" || method === "session/resume") {
+    if (!path.isAbsolute(String(params.cwd || ""))) {
+      write({ jsonrpc: "2.0", id, error: { code: -32602, message: "cwd must be absolute" } });
+      return;
+    }
+    if (!Array.isArray(params.mcpServers) || params.mcpServers.length !== 0) {
+      write({ jsonrpc: "2.0", id, error: { code: -32602, message: "mcpServers must be empty" } });
+      return;
+    }
+    const nativeSid = method === "session/new" ? "oc_sess_42" : String(params.sessionId || "");
+    if (nativeSid.startsWith("openclaw_")) {
+      write({ jsonrpc: "2.0", id, error: { code: -32602, message: "sessionId must not include openclaw_ prefix" } });
+      return;
+    }
+    write({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: nativeSid,
+        cwd: params.cwd,
+        echoMeta: params._meta ?? null,
+      },
+    });
+    return;
+  }
+
+  if (method === "session/prompt") {
+    const sid = String(params.sessionId || "");
+    if (sid.startsWith("openclaw_")) {
+      write({ jsonrpc: "2.0", id, error: { code: -32602, message: "sessionId must not include openclaw_ prefix" } });
+      return;
+    }
+    const text = Array.isArray(params.prompt) ? String(params.prompt[0]?.text || "") : "";
+    const promptLogFile = process.env.FAKE_OC_PROMPT_LOG_FILE;
+    if (promptLogFile) {
+      fs.appendFileSync(promptLogFile, JSON.stringify({ sessionId: sid, text }) + "\\n", "utf8");
+    }
+
+    if (text === "turn1-approval") {
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Turn 1 start" } },
+        },
+      });
+      const permId = nextServerReqId++;
+      pendingPermissions.set(String(permId), (reply) => {
+        write({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Approved: " + String(reply.result?.outcome?.optionId || "") },
+            },
+          },
+        });
+        write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", approvalOutcome: reply.result } });
+      });
+      write({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: {
+          sessionId: sid,
+          toolCall: { title: "Run shell command", toolCallId: "tc_1" },
+          options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }],
+        },
+      });
+      return;
+    }
+
+    if (text === "turn2-cancel") {
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Turn 2 streaming..." } },
+        },
+      });
+      activeCancellable.set(sid, (cancelledSid) => {
+        write({ jsonrpc: "2.0", id, result: { stopReason: "cancelled", cancelledSid } });
+      });
+      return;
+    }
+
+    if (text === "trigger-midrun-exit") {
+      process.stderr.write("SYNTHETIC_MIDRUN_STDERR_MARKER /home/fixture/runtime-secret.log\\n");
+      process.exit(1);
+      return;
+    }
+
+    if (text === "trigger-disconnect") {
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "[OpenClaw interruption] Gateway connection lost" },
+          },
+        },
+      });
+      write({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: "Gateway disconnected: local gateway closed (1006)" },
+      });
+      setTimeout(() => process.exit(1), 20);
+      return;
+    }
+
+    write({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Echo: " + text } },
+      },
+    });
+    write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+    return;
+  }
+
+  write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method: " + method } });
+});
+}
+`,
+    "utf8",
+  );
+
+  const fakeOcBin = path.join(
+    tmpHome,
+    process.platform === "win32" ? "fake-openclaw.cmd" : "fake-openclaw",
+  );
+  if (process.platform === "win32") {
+    fs.writeFileSync(
+      fakeOcBin,
+      `@echo off\r\n"${process.execPath}" "${fakeOcScript}" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    fs.writeFileSync(
+      fakeOcBin,
+      `#!/bin/sh\nexec "${process.execPath}" "${fakeOcScript}" "$@"\n`,
+      "utf8",
+    );
+    fs.chmodSync(fakeOcBin, 0o755);
+  }
+
+  // 5a. Missing CLI probe and graceful offline discovery
+  const [ocMissingInit, ocMissingProbe, ocMissingDisc] = await callAdapter(
+    openclawDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PATH: "",
+      OPENCLAW_BINARY: path.join(tmpHome, "does-not-exist-openclaw"),
+    },
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["agenthub/probe", {}],
+      ["agenthub/discover", { cwd: "." }],
+    ],
+  );
+  assert.equal(ocMissingInit.protocolVersion, 1);
+  assert.equal(ocMissingInit.capabilities?.models, false);
+  assert.equal(ocMissingInit.capabilities?.history, false);
+  assert.equal(ocMissingProbe.available, false);
+  assert.equal(ocMissingProbe.binary_path, null);
+  assert.equal(ocMissingProbe.version, null);
+  assert.ok(typeof ocMissingProbe.error === "string" && ocMissingProbe.error.length > 0);
+  assert.deepEqual(ocMissingDisc.sessions, []);
+
+  // 5b. Gateway-offline startup diagnostics (sanitized: no raw stderr or local paths) & graceful offline discovery
+  const [ocOffProbe, ocOffDisc, ocOffList, ocOffNew] = await callAdapterRaw(
+    openclawDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCLAW_BINARY: fakeOcBin,
+      FAKE_OC_MODE: "offline",
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", { cwd: "." }],
+      ["session/list", { cwd: "." }],
+      ["session/new", { cwd: ".", mcpServers: [] }],
+    ],
+  );
+  assert.equal(ocOffProbe.result?.available, true);
+  assert.equal(ocOffProbe.result?.binary_path, fakeOcBin);
+  assert.equal(ocOffProbe.result?.version, "openclaw 2026.12.21");
+  assert.deepEqual(ocOffDisc.result?.sessions, []);
+  for (const [label, resp] of [
+    ["session/list", ocOffList],
+    ["session/new", ocOffNew],
+  ]) {
+    assert.ok(resp.error, `${label} should fail when Gateway is offline`);
+    assert.match(resp.error.message, /^openclaw_acp_startup_failed:/);
+    assert.match(resp.error.message, /exit code 1 before initialize/i);
+    assert.match(resp.error.message, /local OpenClaw Gateway is running/i);
+    const serialized = JSON.stringify(resp);
+    assert.ok(
+      !serialized.includes("SYNTHETIC_PRE_INIT_STDERR_MARKER"),
+      `${label} must not leak raw child stderr marker`,
+    );
+    assert.ok(
+      !serialized.includes("/home/fixture/sample.log"),
+      `${label} must not leak raw local path from child stderr`,
+    );
+    assert.ok(
+      !serialized.includes("ECONNREFUSED"),
+      `${label} must not leak raw stderr text`,
+    );
+  }
+
+  // 5b2. Spawn error sanitization (non-executable binary on POSIX must not leak local binary path)
+  if (process.platform !== "win32") {
+    const nonExecBin = path.join(tmpHome, "non-exec-openclaw-fixture");
+    fs.writeFileSync(nonExecBin, "#!/bin/sh\nexit 0\n", "utf8");
+    fs.chmodSync(nonExecBin, 0o644);
+    const [ocSpawnErrList] = await callAdapterRaw(
+      openclawDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        OPENCLAW_BINARY: nonExecBin,
+      },
+      [["session/list", { cwd: "." }]],
+    );
+    assert.ok(ocSpawnErrList.error, "non-executable binary should fail with spawn error");
+    assert.match(ocSpawnErrList.error.message, /^openclaw_acp_spawn_error \(EACCES\):/);
+    assert.match(ocSpawnErrList.error.message, /local OpenClaw Gateway is running/i);
+    const serializedSpawnErr = JSON.stringify(ocSpawnErrList);
+    assert.ok(
+      !serializedSpawnErr.includes(nonExecBin) && !serializedSpawnErr.includes("non-exec-openclaw-fixture"),
+      "spawn error response must not leak local binary path",
+    );
+  }
+
+  // 5c. Interactive session: discovery, normalization, two-turn streaming, approval, cancel, disconnect & respawn
+  async function withOpenClawSession(envOverrides, fn) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(openclawDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: openclawDir,
+      env: { ...process.env, ...envOverrides },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const updates = [];
+    const permissionRequests = [];
+    let onPermission = null;
+    let onUpdate = null;
+    let nextId = 1;
+
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined) {
+        const p = pending.get(msg.id);
+        if (p) {
+          pending.delete(msg.id);
+          p.resolve(msg);
+        }
+        return;
+      }
+      if (msg.method === "session/update") {
+        updates.push(msg.params);
+        if (onUpdate) onUpdate(msg.params);
+        return;
+      }
+      if (msg.method === "session/request_permission") {
+        permissionRequests.push(msg);
+        if (onPermission) {
+          const reply = onPermission(msg);
+          if (reply !== undefined) {
+            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: reply }) + "\n");
+          }
+        }
+      }
+    });
+
+    const rpcRaw = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+    const rpc = async (method, params = {}) => {
+      const msg = await rpcRaw(method, params);
+      if (msg.error) throw new Error(msg.error.message);
+      return msg.result;
+    };
+    const notify = (method, params = {}) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    };
+    const writeBatch = (items) => {
+      const promises = [];
+      const lines = [];
+      for (const item of items) {
+        if (item.request) {
+          const id = nextId++;
+          promises.push(
+            new Promise((resolve) => {
+              pending.set(id, { resolve });
+            }),
+          );
+          lines.push(
+            JSON.stringify({ jsonrpc: "2.0", id, method: item.method, params: item.params ?? {} }),
+          );
+        } else {
+          lines.push(
+            JSON.stringify({ jsonrpc: "2.0", method: item.method, params: item.params ?? {} }),
+          );
+        }
+      }
+      child.stdin.write(lines.join("\n") + "\n");
+      return promises;
+    };
+
+    try {
+      return await fn({
+        rpc,
+        rpcRaw,
+        notify,
+        writeBatch,
+        updates,
+        permissionRequests,
+        setOnPermission(handler) {
+          onPermission = handler;
+        },
+        setOnUpdate(handler) {
+          onUpdate = handler;
+        },
+      });
+    } finally {
+      child.kill();
+    }
+  }
+
+  await withOpenClawSession(
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCLAW_BINARY: fakeOcBin,
+      FAKE_OC_MODE: "online",
+      FAKE_OC_SPAWN_COUNT_FILE: fakeOcSpawnCountFile,
+      FAKE_OC_PROMPT_LOG_FILE: fakeOcPromptLogFile,
+    },
+    async ({
+      rpc,
+      rpcRaw,
+      notify,
+      writeBatch,
+      updates,
+      permissionRequests,
+      setOnPermission,
+      setOnUpdate,
+    }) => {
+      // Online discovery with relative cwd
+      const disc = await rpc("agenthub/discover", { cwd: "." });
+      assert.equal(disc.sessions.length, 1);
+      assert.equal(disc.sessions[0].id, "openclaw_oc_native_1");
+      assert.equal(disc.sessions[0].title, "Existing OpenClaw Session");
+      assert.ok(path.isAbsolute(disc.sessions[0].cwd));
+
+      // session/new with relative cwd, non-empty mcpServers (must be forced to []), and explicit _meta routing
+      const created = await rpc("session/new", {
+        cwd: ".",
+        mcpServers: [{ name: "should-be-stripped" }],
+        _meta: {
+          sessionKey: "custom-key",
+          sessionLabel: "Custom Label",
+          resetSession: true,
+          requireExisting: false,
+        },
+      });
+      assert.equal(created.sessionId, "openclaw_oc_sess_42");
+      assert.ok(path.isAbsolute(created.cwd));
+      assert.deepEqual(created.echoMeta, {
+        sessionKey: "custom-key",
+        sessionLabel: "Custom Label",
+        resetSession: true,
+        requireExisting: false,
+      });
+
+      // Turn 1: streaming + bidirectional session/request_permission round-trip
+      setOnPermission((req) => {
+        assert.equal(req.params.sessionId, "openclaw_oc_sess_42");
+        return { outcome: { outcome: "selected", optionId: "allow_once" } };
+      });
+      const turn1 = await rpc("session/prompt", {
+        sessionId: "openclaw_oc_sess_42",
+        prompt: [{ type: "text", text: "turn1-approval" }],
+      });
+      assert.equal(turn1.stopReason, "end_turn");
+      assert.equal(permissionRequests.length, 1);
+      assert.ok(
+        updates.some(
+          (u) =>
+            u.sessionId === "openclaw_oc_sess_42" &&
+            u.update?.content?.text === "Approved: allow_once",
+        ),
+      );
+
+      // Turn 2: streaming + in-flight session/cancel
+      let cancelSent = false;
+      setOnUpdate((u) => {
+        if (!cancelSent && u.update?.content?.text === "Turn 2 streaming...") {
+          cancelSent = true;
+          notify("session/cancel", { sessionId: "openclaw_oc_sess_42" });
+        }
+      });
+      const turn2 = await rpc("session/prompt", {
+        sessionId: "openclaw_oc_sess_42",
+        prompt: [{ type: "text", text: "turn2-cancel" }],
+      });
+      assert.equal(turn2.stopReason, "cancelled");
+      assert.equal(turn2.cancelledSid, "oc_sess_42");
+      setOnUpdate(null);
+
+      // Same-batch immediate cancel: session/prompt + notification session/cancel in a single stdin.write
+      const [sameBatchRespPromise] = writeBatch([
+        {
+          request: true,
+          method: "session/prompt",
+          params: {
+            sessionId: "openclaw_oc_sess_42",
+            prompt: [{ type: "text", text: "same-batch-cancel" }],
+          },
+        },
+        {
+          request: false,
+          method: "session/cancel",
+          params: { sessionId: "openclaw_oc_sess_42" },
+        },
+      ]);
+      const sameBatchResp = await sameBatchRespPromise;
+      assert.equal(sameBatchResp.error, undefined);
+      assert.equal(sameBatchResp.result?.stopReason, "cancelled");
+
+      // Next turn on the same session must still dispatch and complete normally
+      const afterImmediateCancel = await rpc("session/prompt", {
+        sessionId: "openclaw_oc_sess_42",
+        prompt: [{ type: "text", text: "after-same-batch-cancel" }],
+      });
+      assert.equal(afterImmediateCancel.stopReason, "end_turn");
+      assert.ok(
+        updates.some(
+          (u) =>
+            u.sessionId === "openclaw_oc_sess_42" &&
+            u.update?.content?.text === "Echo: after-same-batch-cancel",
+        ),
+      );
+      const dispatchedPrompts = fs
+        .readFileSync(fakeOcPromptLogFile, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      assert.ok(
+        !dispatchedPrompts.some((p) => p.text === "same-batch-cancel"),
+        "same-batch cancelled prompt must not be dispatched to openclaw CLI",
+      );
+      assert.ok(
+        dispatchedPrompts.some((p) => p.text === "after-same-batch-cancel"),
+        "subsequent prompt after same-batch cancel must be dispatched normally",
+      );
+
+      // session/load and session/resume normalization
+      const loaded = await rpc("session/load", {
+        sessionId: "openclaw_oc_sess_42",
+        cwd: ".",
+        mcpServers: [{ name: "strip-me" }],
+      });
+      assert.equal(loaded.sessionId, "openclaw_oc_sess_42");
+      assert.ok(path.isAbsolute(loaded.cwd));
+
+      const resumed = await rpc("session/resume", {
+        sessionId: "openclaw_oc_sess_42",
+        cwd: ".",
+        mcpServers: [{ name: "strip-me" }],
+      });
+      assert.equal(resumed.sessionId, "openclaw_oc_sess_42");
+      assert.ok(path.isAbsolute(resumed.cwd));
+
+      // Gateway disconnect interruption + error verbatim + child exit -> automatic respawn recovery
+      assert.equal(Number(fs.readFileSync(fakeOcSpawnCountFile, "utf8").trim()), 1);
+      const discResp = await rpcRaw("session/prompt", {
+        sessionId: "openclaw_oc_sess_42",
+        prompt: [{ type: "text", text: "trigger-disconnect" }],
+      });
+      assert.ok(discResp.error, "disconnect prompt should return upstream error verbatim");
+      assert.match(discResp.error.message, /^Gateway disconnected: local gateway closed \(1006\)$/);
+      assert.ok(
+        updates.some(
+          (u) =>
+            u.sessionId === "openclaw_oc_sess_42" &&
+            String(u.update?.content?.text || "").includes("[OpenClaw interruption]"),
+        ),
+      );
+
+      // Wait briefly for fake child exit so adapter resets child state, then verify clean respawn
+      await new Promise((r) => setTimeout(r, 80));
+      const recovered = await rpc("session/new", { cwd: ".", mcpServers: [] });
+      assert.equal(recovered.sessionId, "openclaw_oc_sess_42");
+      const recoveredPrompt = await rpc("session/prompt", {
+        sessionId: recovered.sessionId,
+        prompt: [{ type: "text", text: "after-respawn" }],
+      });
+      assert.equal(recoveredPrompt.stopReason, "end_turn");
+      assert.equal(
+        Number(fs.readFileSync(fakeOcSpawnCountFile, "utf8").trim()),
+        2,
+        "adapter must respawn a fresh openclaw acp child after unexpected exit",
+      );
+
+      // Mid-run unexpected exit with synthetic stderr marker must not leak raw stderr or local paths
+      const midrunCrashResp = await rpcRaw("session/prompt", {
+        sessionId: recovered.sessionId,
+        prompt: [{ type: "text", text: "trigger-midrun-exit" }],
+      });
+      assert.ok(midrunCrashResp.error, "mid-run child exit should reject pending RPC");
+      assert.match(midrunCrashResp.error.message, /^openclaw_acp_exited:/);
+      assert.match(midrunCrashResp.error.message, /exited unexpectedly with exit code 1/i);
+      assert.match(midrunCrashResp.error.message, /local OpenClaw Gateway is running/i);
+      const serializedMidrun = JSON.stringify(midrunCrashResp);
+      assert.ok(
+        !serializedMidrun.includes("SYNTHETIC_MIDRUN_STDERR_MARKER"),
+        "mid-run exit error must not leak raw child stderr marker",
+      );
+      assert.ok(
+        !serializedMidrun.includes("/home/fixture/runtime-secret.log"),
+        "mid-run exit error must not leak raw local path from child stderr",
+      );
+
+      // Verify clean respawn after mid-run crash as well
+      const afterCrashNew = await rpc("session/new", { cwd: ".", mcpServers: [] });
+      assert.equal(afterCrashNew.sessionId, "openclaw_oc_sess_42");
+      assert.equal(
+        Number(fs.readFileSync(fakeOcSpawnCountFile, "utf8").trim()),
+        3,
+        "adapter must respawn cleanly after mid-run unexpected exit",
+      );
+    },
+  );
+
+  // 5d. Env session routing defaults (AGENTHUB_OPENCLAW_SESSION & AGENTHUB_OPENCLAW_SESSION_LABEL)
+  const [ocEnvDefaultNew, ocEnvOverrideNew] = await callAdapter(
+    openclawDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCLAW_BINARY: fakeOcBin,
+      FAKE_OC_MODE: "online",
+      AGENTHUB_OPENCLAW_SESSION: "env-session-key",
+      AGENTHUB_OPENCLAW_SESSION_LABEL: "Env Session Label",
+    },
+    [
+      ["session/new", { cwd: ".", mcpServers: [] }],
+      ["session/new", { cwd: ".", mcpServers: [], _meta: { sessionKey: "explicit-override" } }],
+    ],
+  );
+  assert.deepEqual(ocEnvDefaultNew.echoMeta, {
+    sessionKey: "env-session-key",
+    sessionLabel: "Env Session Label",
+  });
+  assert.deepEqual(ocEnvOverrideNew.echoMeta, {
+    sessionKey: "explicit-override",
+    sessionLabel: "Env Session Label",
+  });
+  console.log("PASS: openclaw ACP plugin fixture test");
 
   // 8. Child process & probe diagnostics hardening tests
   const diagDir = path.join(tmpHome, "diag-fixtures");
