@@ -295,6 +295,62 @@
       ]
     },
     {
+      "id": "openclaw",
+      "name": "OpenClaw",
+      "display_name": "OpenClaw",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "OpenClaw local Gateway ACP bridge plugin supporting session discovery, launch, resume, streaming, cancellation, and tool approvals",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/openclaw",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "openclaw_",
+      "icon": "icon.svg",
+      "aliases": [
+        "open_claw"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "openclaw"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/openclaw/adapter.mjs",
+          "sha256": "7b63bf3b6dc48002e0ff0d13964fe7cad6f9d52afb9baf7f1fa24b09aa0b39ea",
+          "size": 18403
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/openclaw/icon.svg",
+          "sha256": "3d2098e9d2d1da99a798efc40182c046d7c59dda29fbd43f3ba194f55d561f65",
+          "size": 570
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/openclaw/plugin.json",
+          "sha256": "9da28477ad3fe2352f645cf7952d62022c4728dadceabc621f69ab657471f070",
+          "size": 868
+        }
+      ]
+    },
+    {
       "id": "qoder_cli",
       "name": "Qoder CLI",
       "display_name": "Qoder CLI",
