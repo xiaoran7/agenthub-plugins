@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
-export default async function validate({ rootDir, registry, tmpHome, callAdapter }) {
+export default async function validate({ rootDir, registry, tmpHome, callAdapter, callAdapterRaw }) {
   // 8. Goose native ACP plugin isolated fake-CLI tests
   {
   const gooseEntry = registry.plugins.find((p) => p.id === "goose");
@@ -30,6 +30,9 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.equal(gMissingInit.protocolVersion, 1);
   assert.equal(gMissingProbe.available, false);
   assert.equal(gMissingProbe.binary_path, null);
+  assert.equal(gMissingProbe.version, null);
+  assert.ok(gMissingProbe.error.includes("GOOSE_BINARY"));
+  assert.ok(gMissingProbe.error.includes(missingBinPath));
   assert.deepEqual(gMissingDisc.sessions, []);
   assert.deepEqual(gMissingModels.models, []);
   assert.deepEqual(gMissingHist.items, []);
@@ -953,6 +956,242 @@ rl.on("line", (line) => {
   }
 
   console.log("PASS: goose native ACP fake-CLI end-to-end test");
+
+  // 5g. Hardening: invalid overrides, probe diagnostics, sanitized child exits, and bounded timeouts
+  const gooseDiagDir = path.join(tmpHome, "goose-diag-fixtures");
+  fs.mkdirSync(gooseDiagDir, { recursive: true });
+
+  const makeFakeGooseBin = (name, scriptSource) => {
+    const scriptPath = path.join(gooseDiagDir, `${name}.mjs`);
+    fs.writeFileSync(scriptPath, scriptSource);
+    if (process.platform === "win32") {
+      const cmdPath = path.join(gooseDiagDir, `${name}.cmd`);
+      fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+      return cmdPath;
+    }
+    const binPath = path.join(gooseDiagDir, name);
+    fs.writeFileSync(binPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+    fs.chmodSync(binPath, 0o755);
+    return binPath;
+  };
+
+  // Directory GOOSE_BINARY override probe
+  const [gDirProbe] = await callAdapter(
+    gooseDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", GOOSE_BINARY: gooseDiagDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(gDirProbe.available, false);
+  assert.equal(gDirProbe.binary_path, null);
+  assert.equal(gDirProbe.version, null);
+  assert.ok(gDirProbe.error.includes("GOOSE_BINARY"));
+  assert.ok(gDirProbe.error.includes(gooseDiagDir));
+
+  const gooseEmailCanary = "synthetic.goose+diag@example.invalid";
+  const gooseNoteCanary = "GOOSE_PRIVATE_CANARY_8a7b6c";
+
+  // Exit-2 failing probe & child exit fixture (must not leak raw stderr canaries)
+  const exit2GooseBin = makeFakeGooseBin(
+    "goose-exit2",
+    `process.stderr.write("Unexpected internal failure\\nAccount: ${gooseEmailCanary}\\nNote: ${gooseNoteCanary}\\n");\nprocess.exit(2);\n`,
+  );
+  const [gExit2Probe] = await callAdapter(
+    gooseDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", GOOSE_BINARY: exit2GooseBin },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(gExit2Probe.available, false);
+  assert.equal(gExit2Probe.binary_path, exit2GooseBin);
+  assert.equal(gExit2Probe.version, null);
+  assert.ok(gExit2Probe.error.includes("code 2"));
+  assert.ok(gExit2Probe.error.includes("process exit error"));
+  const gExit2ProbeSerialized = JSON.stringify(gExit2Probe);
+  assert.ok(!gExit2ProbeSerialized.includes(gooseEmailCanary));
+  assert.ok(!gExit2ProbeSerialized.includes(gooseNoteCanary));
+
+  // Probe timeout fixture
+  const hangGooseBin = makeFakeGooseBin("goose-hang", `process.on("SIGTERM", () => {});\nsetInterval(() => {}, 60_000);\n`);
+  const [gTimeoutProbe] = await callAdapter(
+    gooseDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PATH: "",
+      GOOSE_BINARY: hangGooseBin,
+      GOOSE_PROBE_TIMEOUT_MS: "150",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(gTimeoutProbe.available, false);
+  assert.equal(gTimeoutProbe.binary_path, hangGooseBin);
+  assert.equal(gTimeoutProbe.version, null);
+  assert.match(gTimeoutProbe.error || "", /timed out/i);
+  assert.match(gTimeoutProbe.error || "", /probe timeout/i);
+
+  // POSIX-only non-executable (0644 EACCES) and SIGTERM probe tests
+  if (process.platform !== "win32") {
+    const nonExecGoose = path.join(gooseDiagDir, "goose-non-exec");
+    fs.writeFileSync(nonExecGoose, "#!/bin/sh\necho goose 1.64.0\n");
+    fs.chmodSync(nonExecGoose, 0o644);
+
+    const [gNonExecProbe] = await callAdapter(
+      gooseDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", GOOSE_BINARY: nonExecGoose },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(gNonExecProbe.available, false);
+    assert.equal(gNonExecProbe.binary_path, nonExecGoose);
+    assert.equal(gNonExecProbe.version, null);
+    assert.match(gNonExecProbe.error || "", /EACCES|permission/i);
+    assert.ok(gNonExecProbe.error.includes("GOOSE_BINARY"));
+
+    const [gEaccesSpawn, gAliveAfterEacces] = await callAdapterRaw(
+      gooseDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", GOOSE_BINARY: nonExecGoose },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["initialize", { protocolVersion: 1 }],
+      ],
+    );
+    assert.equal(gEaccesSpawn.error?.code, -32000);
+    assert.match(gEaccesSpawn.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(gEaccesSpawn.error?.message?.includes(nonExecGoose));
+    assert.equal(gAliveAfterEacces.result?.protocolVersion, 1);
+
+    const sigtermGooseBin = makeFakeGooseBin(
+      "goose-sigterm",
+      `process.stderr.write("Account: ${gooseEmailCanary}\\nNote: ${gooseNoteCanary}\\n");\nprocess.kill(process.pid, "SIGTERM");\n`,
+    );
+    const [gSigtermProbe] = await callAdapter(
+      gooseDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", GOOSE_BINARY: sigtermGooseBin },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(gSigtermProbe.available, false);
+    assert.equal(gSigtermProbe.binary_path, sigtermGooseBin);
+    assert.equal(gSigtermProbe.version, null);
+    assert.ok(gSigtermProbe.error.includes("SIGTERM"));
+    assert.ok(gSigtermProbe.error.includes("signal termination"));
+    const gSigtermSerialized = JSON.stringify(gSigtermProbe);
+    assert.ok(!gSigtermSerialized.includes(gooseEmailCanary));
+    assert.ok(!gSigtermSerialized.includes(gooseNoteCanary));
+  }
+
+  // Sanitized child exit classification: auth error vs generic process exit error (no stderr leaks)
+  const authFailGooseBin = makeFakeGooseBin(
+    "goose-auth-fail",
+    `process.stderr.write("Authentication required: please login\\nAccount: ${gooseEmailCanary}\\nNote: ${gooseNoteCanary}\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
+  );
+  const [gAuthExitResp] = await callAdapterRaw(
+    gooseDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", GOOSE_BINARY: authFailGooseBin },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assert.equal(gAuthExitResp.error?.code, -32000);
+  assert.ok(gAuthExitResp.error?.message?.includes("code 1"));
+  assert.ok(gAuthExitResp.error?.message?.includes("authentication error"));
+  const gAuthExitSerialized = JSON.stringify(gAuthExitResp);
+  assert.ok(!gAuthExitSerialized.includes(gooseEmailCanary));
+  assert.ok(!gAuthExitSerialized.includes(gooseNoteCanary));
+
+  const [gGenericExitResp] = await callAdapterRaw(
+    gooseDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", GOOSE_BINARY: exit2GooseBin },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assert.equal(gGenericExitResp.error?.code, -32000);
+  assert.ok(gGenericExitResp.error?.message?.includes("code 2"));
+  assert.ok(gGenericExitResp.error?.message?.includes("process exit error"));
+  const gGenericExitSerialized = JSON.stringify(gGenericExitResp);
+  assert.ok(!gGenericExitSerialized.includes(gooseEmailCanary));
+  assert.ok(!gGenericExitSerialized.includes(gooseNoteCanary));
+  assert.notEqual(gAuthExitResp.error?.message, gGenericExitResp.error?.message);
+
+  // Control RPC timeout (GOOSE_ACP_REQUEST_TIMEOUT_MS) on hung initialize + clean respawn recovery
+  const initHungMarker = path.join(gooseDiagDir, "goose-init-hung.marker");
+  const flakyInitGooseBin = makeFakeGooseBin(
+    "goose-flaky-init",
+    `import fs from "node:fs";
+import readline from "node:readline";
+const marker = ${JSON.stringify(initHungMarker)};
+const out = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    if (!fs.existsSync(marker)) {
+      fs.writeFileSync(marker, "hung\\n");
+      setInterval(() => {}, 60_000);
+      return;
+    }
+    out({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "goose", version: "1.64.0-fake" } },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    out({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "recovered_after_init_timeout" } });
+  }
+});
+`,
+  );
+  const reqTimeoutSession = startInteractiveAdapter(gooseDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    PATH: "",
+    GOOSE_BINARY: flakyInitGooseBin,
+    GOOSE_ACP_REQUEST_TIMEOUT_MS: "750",
+  });
+  try {
+    await reqTimeoutSession.rpc("initialize", { protocolVersion: 1 });
+    const timedOutNew = await reqTimeoutSession.rpcRaw("session/new", { cwd: tmpHome });
+    assert.equal(timedOutNew.error?.code, -32000);
+    assert.match(timedOutNew.error?.message || "", /timed out/i);
+    assert.match(timedOutNew.error?.message || "", /initialize/i);
+
+    const recoveredNew = await reqTimeoutSession.rpc("session/new", { cwd: tmpHome });
+    assert.equal(recoveredNew.sessionId, "goose_recovered_after_init_timeout");
+  } finally {
+    reqTimeoutSession.close();
+  }
+
+  // Prompt timeout (GOOSE_ACP_PROMPT_TIMEOUT_MS) while awaiting permission + clean same-session recovery
+  const promptTimeoutSession = startInteractiveAdapter(gooseDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    PATH: "",
+    GOOSE_BINARY: fakeGooseBin,
+    GOOSE_ACP_PROMPT_TIMEOUT_MS: "180",
+  });
+  try {
+    await promptTimeoutSession.rpc("initialize", { protocolVersion: 1 });
+    const ptNew = await promptTimeoutSession.rpc("session/new", { cwd: tmpHome });
+    const ptSid = ptNew.sessionId;
+    const hangingPromptPromise = promptTimeoutSession.rpcRaw("session/prompt", {
+      sessionId: ptSid,
+      prompt: [{ type: "text", text: "need_perm" }],
+    });
+    const pendingPerm = await promptTimeoutSession.waitIncomingRequest();
+    assert.equal(pendingPerm.method, "session/request_permission");
+    const timedOutPrompt = await hangingPromptPromise;
+    assert.equal(timedOutPrompt.error?.code, -32000);
+    assert.match(timedOutPrompt.error?.message || "", /timed out/i);
+    assert.match(timedOutPrompt.error?.message || "", /session\/prompt/i);
+
+    const recoveryAfterPromptTimeout = await promptTimeoutSession.rpc("session/prompt", {
+      sessionId: ptSid,
+      prompt: [{ type: "text", text: "recovered-after-prompt-timeout" }],
+    });
+    assert.equal(recoveryAfterPromptTimeout.stopReason, "end_turn");
+  } finally {
+    promptTimeoutSession.close();
+  }
+
+  console.log("PASS: goose probe, exit classification, and timeout hardening tests");
 
   }
 }

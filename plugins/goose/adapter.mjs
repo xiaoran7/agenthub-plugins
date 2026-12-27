@@ -7,6 +7,7 @@ import {
   toNativeId,
   isValidNativeSessionId,
   resolveSpawnSpec,
+  inspectGooseBinary,
   discoverGooseBinary,
   getAcpSpawnArgs,
   resolveEnabledExtensions,
@@ -15,12 +16,201 @@ import {
   extractModelsFromSessionResult,
   updatesToHistoryItems,
 } from "./support.mjs";
-export { isValidNativeSessionId, resolveSpawnSpec, discoverGooseBinary, resolveEnabledExtensions } from "./support.mjs";
+export {
+  isValidNativeSessionId,
+  resolveSpawnSpec,
+  inspectGooseBinary,
+  discoverGooseBinary,
+  resolveEnabledExtensions,
+} from "./support.mjs";
 
 
 const PLUGIN_NAME = "agenthub-goose-acp";
 const PLUGIN_VERSION = "1.0.0";
 const META_RPC_TIMEOUT_MS = 4500;
+const STDERR_CAPTURE_LIMIT = 4096;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
+
+function formatGooseSpawnError(bin, err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES") {
+    return new Error(
+      `Failed to launch Goose CLI (${bin}): permission denied (EACCES). Ensure the binary is executable (for example, chmod +x) or update GOOSE_BINARY.`,
+    );
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  return new Error(
+    `Failed to launch Goose CLI (${bin}): ${detail}. Verify that Goose CLI is installed and GOOSE_BINARY points to a valid executable.`,
+  );
+}
+
+function classifyGooseExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'goose acp' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run 'goose configure' in a terminal to sign in or refresh your provider credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'goose acp' in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Goose CLI is installed properly or update GOOSE_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'goose acp' in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'goose acp' in a terminal to inspect local diagnostics and check your installation or provider configuration.",
+  };
+}
+
+function formatGooseExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyGooseExitDiagnostics(code, signal, stderrText);
+  return new Error(`Goose CLI ACP process ${status} (${category}). ${hint}`);
+}
+
+function classifyGooseProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `Goose CLI version probe timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'goose --version' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Goose CLI version probe failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update GOOSE_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Goose CLI version probe failed (missing binary or dependency: ENOENT). Verify that Goose CLI is installed properly or update GOOSE_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Goose CLI version probe failed (invalid executable: ENOEXEC). Verify that GOOSE_BINARY points to a runnable executable.";
+  }
+  return `Goose CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Goose CLI is installed and GOOSE_BINARY points to a valid executable.`;
+}
+
+function probeGooseBinary(bin) {
+  const probeTimeoutMs = resolveTimeoutMs("GOOSE_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+  let probeSpec;
+  try {
+    probeSpec = resolveSpawnSpec(bin, ["--version"]);
+  } catch {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error:
+        "Goose CLI version probe failed (invalid executable specification). Verify GOOSE_BINARY points to a valid executable.",
+    };
+  }
+  const out = spawnSync(probeSpec.command, probeSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
+    maxBuffer: 1024 * 1024,
+    ...probeSpec.options,
+  });
+  if (out.error) {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: classifyGooseProbeSpawnError(out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyGooseExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Goose CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyGooseExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Goose CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  const firstLine = (out.stdout || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean);
+  return {
+    available: true,
+    binary_path: bin,
+    version: firstLine ? firstLine.slice(0, 80) : null,
+    error: null,
+  };
+}
 
 function writeOut(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
@@ -64,7 +254,13 @@ const historyInFlight = new Map();
 const sessionChains = new Map();
 
 function writeToChild(msg) {
-  if (!childProc || childProc.killed || childProc.exitCode !== null || !childProc.stdin.writable) {
+  if (
+    !childProc ||
+    childProc.killed ||
+    childProc.exitCode !== null ||
+    childProc.signalCode !== null ||
+    !childProc.stdin.writable
+  ) {
     return false;
   }
   try {
@@ -89,53 +285,71 @@ function cancelPendingPermissionsForSession(nativeSessionId) {
   }
 }
 
-function handleChildExit(reason) {
-  const err = new Error(reason || "goose acp process exited unexpectedly");
+function handleChildExit(proc, error) {
+  const err =
+    error instanceof Error
+      ? error
+      : new Error(error || "Goose CLI ACP process exited unexpectedly.");
 
-  for (const [, p] of childPending.entries()) {
+  for (const [reqKey, p] of Array.from(childPending.entries())) {
+    if (p.proc !== proc) continue;
+    childPending.delete(reqKey);
     if (p.timer) clearTimeout(p.timer);
     p.reject(err);
   }
-  childPending.clear();
 
-  pendingPermissions.clear();
+  if (childProc === proc) {
+    pendingPermissions.clear();
 
-  for (const [nativeSessionId, promptState] of Array.from(activePrompts.entries())) {
-    if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);
-    activePrompts.delete(nativeSessionId);
-    if (!promptState.settled) {
-      promptState.settled = true;
-      if (promptState.cancelling) {
-        sendResult(promptState.hostReqId, { stopReason: "cancelled" });
-      } else {
-        sendError(promptState.hostReqId, -32000, err.message);
+    for (const [nativeSessionId, promptState] of Array.from(activePrompts.entries())) {
+      if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);
+      activePrompts.delete(nativeSessionId);
+      if (!promptState.settled) {
+        promptState.settled = true;
+        if (promptState.cancelling) {
+          sendResult(promptState.hostReqId, { stopReason: "cancelled" });
+        } else {
+          sendError(promptState.hostReqId, -32000, err.message);
+        }
       }
+      promptState.finish?.();
     }
-    promptState.finish?.();
-  }
 
-  childProc = null;
-  childInitialized = false;
-  childInitPromise = null;
+    childProc = null;
+    childInitialized = false;
+    childInitPromise = null;
+  }
 }
 
 function ensureGooseChild() {
-  if (childProc && !childProc.killed && childProc.exitCode === null) {
+  if (childProc && !childProc.killed && childProc.exitCode === null && childProc.signalCode === null) {
     return childProc;
   }
-  const bin = discoverGooseBinary();
+  const { binary: bin, error } = inspectGooseBinary();
   if (!bin) {
-    throw new Error("goose CLI not found in GOOSE_BINARY, PATH, ~/.local/bin, or ~/.cargo/bin");
+    throw new Error(error);
   }
   const spawnArgs = getAcpSpawnArgs(bin);
   const spec = resolveSpawnSpec(bin, spawnArgs);
   const proc = spawn(spec.command, spec.args, {
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "pipe"],
     ...spec.options,
   });
   childProc = proc;
   childInitialized = false;
   childInitPromise = null;
+
+  const stderrCollector = createStderrCollector();
+  if (proc.stderr) {
+    proc.stderr.on("data", (chunk) => stderrCollector.append(chunk));
+  }
+  if (proc.stdin) {
+    proc.stdin.on("error", () => {
+      // Handled by proc error/close listeners
+    });
+  }
+
+  let closed = false;
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
@@ -155,7 +369,10 @@ function ensureGooseChild() {
         childPending.delete(key);
         if (pending.timer) clearTimeout(pending.timer);
         if (msg.error) {
-          const err = new Error(msg.error.message || "goose_acp_error");
+          const err = new Error(
+            msg.error.message ||
+              "Goose CLI ACP returned an unspecified error. Check your Goose CLI configuration and try again.",
+          );
           err.code = typeof msg.error.code === "number" ? msg.error.code : -32000;
           pending.reject(err);
         } else {
@@ -215,46 +432,63 @@ function ensureGooseChild() {
   });
 
   proc.on("error", (err) => {
-    if (childProc === proc) {
-      handleChildExit(`goose acp spawn error: ${err.message}`);
-    }
+    if (closed) return;
+    closed = true;
+    handleChildExit(proc, formatGooseSpawnError(bin, err));
   });
 
-  proc.on("exit", (code, signal) => {
-    if (childProc === proc) {
-      const detail = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
-      handleChildExit(`goose acp exited (${detail})`);
-    }
+  proc.on("close", (code, signal) => {
+    if (closed) return;
+    closed = true;
+    handleChildExit(proc, formatGooseExitError(code, signal, stderrCollector.getText()));
   });
 
   return proc;
 }
 
-function childRequest(method, params, timeoutMs = 0) {
+function childRequest(method, params, timeoutMs) {
   const proc = ensureGooseChild();
   const id = childNextId++;
   const key = String(id);
+  const effectiveTimeoutMs =
+    timeoutMs === undefined
+      ? resolveTimeoutMs("GOOSE_ACP_REQUEST_TIMEOUT_MS", DEFAULT_CONTROL_TIMEOUT_MS)
+      : timeoutMs;
   return new Promise((resolve, reject) => {
     let timer = null;
-    if (timeoutMs > 0) {
+    if (effectiveTimeoutMs > 0) {
       timer = setTimeout(() => {
         if (childPending.has(key)) {
           childPending.delete(key);
-          reject(new Error(`goose acp request timed out: ${method}`));
+          if (method === "initialize" && !childInitialized && childProc === proc && !proc.killed) {
+            try {
+              proc.kill("SIGTERM");
+            } catch {
+              // ignore
+            }
+            childProc = null;
+            childInitialized = false;
+            childInitPromise = null;
+          }
+          reject(
+            new Error(
+              `Goose CLI request '${method}' timed out after ${formatDuration(effectiveTimeoutMs)}. Run 'goose acp' in a terminal to verify the CLI is responsive.`,
+            ),
+          );
         }
-      }, timeoutMs);
+      }, effectiveTimeoutMs);
     }
-    childPending.set(key, { resolve, reject, timer });
+    childPending.set(key, { resolve, reject, timer, proc });
     const ok = writeToChild({ jsonrpc: "2.0", id, method, params });
     if (!ok) {
       childPending.delete(key);
       if (timer) clearTimeout(timer);
-      reject(new Error("goose acp stdin is not writable"));
+      reject(new Error("Goose CLI ACP stdin is not writable. Retry or restart the session."));
     }
   });
 }
 
-async function ensureChildInit(timeoutMs = META_RPC_TIMEOUT_MS) {
+async function ensureChildInit(timeoutMs) {
   ensureGooseChild();
   if (childInitialized) return;
   if (childInitPromise) return childInitPromise;
@@ -279,7 +513,11 @@ async function ensureChildInit(timeoutMs = META_RPC_TIMEOUT_MS) {
 
 function handleSessionCancel(params = {}, requestId = undefined) {
   const nativeId = toNativeId(String(params.sessionId || ""));
-  cancelPendingPermissionsForSession(nativeId || null);
+  if (!isValidNativeSessionId(nativeId)) {
+    if (requestId !== undefined && requestId !== null) sendError(requestId, -32602, "Invalid sessionId");
+    return;
+  }
+  cancelPendingPermissionsForSession(nativeId);
 
   const promptState = nativeId ? activePrompts.get(nativeId) : null;
   const shouldForwardCancel =
@@ -500,35 +738,17 @@ async function handleRequest(msg) {
       }
 
       case "agenthub/probe": {
-        const bin = discoverGooseBinary();
-        let version = null;
-        if (bin) {
-          try {
-            const probeSpec = resolveSpawnSpec(bin, ["--version"]);
-            const out = spawnSync(probeSpec.command, probeSpec.args, {
-              encoding: "utf8",
-              timeout: 2500,
-              ...probeSpec.options,
-            });
-            if (out.status === 0) {
-              const firstLine = (out.stdout || "")
-                .split(/\r?\n/)
-                .map((l) => l.trim())
-                .find(Boolean);
-              version = firstLine ? firstLine.slice(0, 80) : null;
-            }
-          } catch {
-            version = null;
-          }
+        const { binary: bin, error } = inspectGooseBinary();
+        if (!bin) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error,
+          });
+          break;
         }
-        sendResult(id, {
-          available: Boolean(bin),
-          binary_path: bin,
-          version,
-          error: bin
-            ? null
-            : "goose CLI not found in GOOSE_BINARY, PATH, ~/.local/bin, or ~/.cargo/bin",
-        });
+        sendResult(id, probeGooseBinary(bin));
         break;
       }
 
@@ -666,9 +886,43 @@ async function handleRequest(msg) {
           const reqId = childNextId++;
           const reqKey = String(reqId);
           promptState.childReqKey = reqKey;
+          const proc = ensureGooseChild();
+          const promptTimeoutMs = resolveTimeoutMs(
+            "GOOSE_ACP_PROMPT_TIMEOUT_MS",
+            DEFAULT_PROMPT_TIMEOUT_MS,
+          );
 
           const childPromise = new Promise((resolve, reject) => {
-            childPending.set(reqKey, { resolve, reject, timer: null });
+            const timer = setTimeout(() => {
+              if (!childPending.has(reqKey)) return;
+              childPending.delete(reqKey);
+              if (promptState.cancelTimer) {
+                clearTimeout(promptState.cancelTimer);
+                promptState.cancelTimer = null;
+              }
+              if (activePrompts.get(nativeId) === promptState) {
+                activePrompts.delete(nativeId);
+              }
+              cancelPendingPermissionsForSession(nativeId);
+              if (
+                childProc === proc &&
+                !proc.killed &&
+                proc.exitCode === null &&
+                proc.signalCode === null
+              ) {
+                writeToChild({
+                  jsonrpc: "2.0",
+                  method: "session/cancel",
+                  params: { sessionId: nativeId },
+                });
+              }
+              reject(
+                new Error(
+                  `Goose CLI request 'session/prompt' timed out after ${formatDuration(promptTimeoutMs)}. Run 'goose acp' in a terminal to verify the CLI is responsive.`,
+                ),
+              );
+            }, promptTimeoutMs);
+            childPending.set(reqKey, { resolve, reject, timer, proc });
             const ok = writeToChild({
               jsonrpc: "2.0",
               id: reqId,
@@ -677,7 +931,10 @@ async function handleRequest(msg) {
             });
             if (!ok) {
               childPending.delete(reqKey);
-              reject(new Error("goose acp stdin is not writable"));
+              clearTimeout(timer);
+              reject(
+                new Error("Goose CLI ACP stdin is not writable. Retry or restart the session."),
+              );
             }
           });
 
@@ -689,7 +946,7 @@ async function handleRequest(msg) {
           cancelPendingPermissionsForSession(nativeId);
           if (!promptState.settled) {
             promptState.settled = true;
-            sendResult(id, res);
+            sendResult(id, promptState.cancelling ? { stopReason: "cancelled" } : res);
           }
         } catch (err) {
           if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);

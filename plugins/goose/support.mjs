@@ -87,10 +87,29 @@ function isRegularFile(filePath) {
   }
 }
 
-export function discoverGooseBinary(env = process.env, platform = process.platform) {
+export function inspectGooseBinary(env = process.env, platform = process.platform) {
   const override = (env.GOOSE_BINARY || "").trim();
   if (override) {
-    return isRegularFile(override) ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `GOOSE_BINARY points to a path that does not exist: ${override}. Update or unset GOOSE_BINARY to use default Goose CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `GOOSE_BINARY must point to a file, not a directory: ${override}. Update or unset GOOSE_BINARY to use default Goose CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `GOOSE_BINARY cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset GOOSE_BINARY and try again.`,
+      };
+    }
   }
 
   const home = homeDir(env);
@@ -107,7 +126,7 @@ export function discoverGooseBinary(env = process.env, platform = process.platfo
     path.join(home, "AppData", "Roaming", "npm", "goose-acp.cmd"),
   ];
   for (const c of candidates) {
-    if (isRegularFile(c)) return c;
+    if (isRegularFile(c)) return { binary: c, error: null };
   }
 
   const pathEnv = (env.PATH || "").split(path.delimiter).filter(Boolean);
@@ -117,11 +136,19 @@ export function discoverGooseBinary(env = process.env, platform = process.platfo
     for (const dir of pathEnv) {
       for (const ext of exts) {
         const full = path.join(dir, `${name}${ext}`);
-        if (isRegularFile(full)) return full;
+        if (isRegularFile(full)) return { binary: full, error: null };
       }
     }
   }
-  return null;
+  return {
+    binary: null,
+    error:
+      "Goose CLI was not found in GOOSE_BINARY, PATH, ~/.local/bin, or ~/.cargo/bin. Install Goose or set GOOSE_BINARY to its executable path.",
+  };
+}
+
+export function discoverGooseBinary(env = process.env, platform = process.platform) {
+  return inspectGooseBinary(env, platform).binary;
 }
 
 function getAcpSpawnArgs(bin) {

@@ -6079,7 +6079,7 @@ rl.on("line", async (line) => {
   }
 
   await (await import("./validate-cursor-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, cmdShim, jsTarget, shimDir });
-  await (await import("./validate-goose.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-goose.mjs")).default({ rootDir, registry, tmpHome, callAdapter, callAdapterRaw });
   // 8. Child process & probe diagnostics hardening tests
   const diagDir = path.join(tmpHome, "diag-fixtures");
   fs.mkdirSync(diagDir, { recursive: true });
