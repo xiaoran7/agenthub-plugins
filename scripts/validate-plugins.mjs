@@ -1537,6 +1537,9 @@ try {
   const { resolveSpawnSpec: resolveGooseSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/goose/adapter.mjs")).href
   );
+  const { resolveSpawnSpec: resolveFastAgentSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/fast-agent/adapter.mjs")).href
+  );
   const { resolveSpawnSpec: resolveVibeSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/mistral-vibe/adapter.mjs")).href
   );
@@ -1593,6 +1596,7 @@ try {
     resolveDshSpawn,
     resolveOpenClawSpawn,
     resolveGooseSpawn,
+    resolveFastAgentSpawn,
     resolveRepomixSpawn,
     resolveVibeSpawn,
     resolveClineSpawn,
@@ -7858,6 +7862,7 @@ rl.on("line", async (line) => {
   }
   console.log("PASS: ccs ACP plugin isolated fake-CLI tests");
   await (await import("./validate-cc-switch.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-fast-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }

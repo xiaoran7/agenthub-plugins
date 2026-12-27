@@ -537,6 +537,74 @@
       ]
     },
     {
+      "id": "fast_agent",
+      "name": "Fast Agent",
+      "display_name": "Fast Agent",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Fast Agent native ACP stdio adapter supporting session discovery, replay history, streaming prompts, and interactive tool approvals",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/fast-agent",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "fastagent_",
+      "session_prefixes": [
+        "fastagent_"
+      ],
+      "icon": "icon.svg",
+      "aliases": [
+        "fast-agent",
+        "fast_agent_acp",
+        "fast-agent-acp"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "fast-agent-acp",
+          "fast-agent"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/fast-agent/adapter.mjs",
+          "sha256": "cdbb53770cf442fee239b241d17d67d8c716a2baf157ad8dd3a3065ebaee0ed4",
+          "size": 26967
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/fast-agent/icon.svg",
+          "sha256": "5cba9dcb0173380cbc01eea620cc3d997b6be5830f75c791114a3b635a69d4db",
+          "size": 277
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/fast-agent/plugin.json",
+          "sha256": "95f186433945dc5df640cd38eebb682724f843c4226f2722cda2b8f92026413a",
+          "size": 994
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/fast-agent/support.mjs",
+          "sha256": "29ac132ad13b88b8d6e42983ca0f8fe5fd3d32c2599b838f566f925d6abf4ddc",
+          "size": 10774
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
