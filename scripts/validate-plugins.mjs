@@ -611,7 +611,16 @@ rl.on("line", (line) => {
     const sid = String(params.sessionId || "");
     const delayMs = Number(process.env.FAKE_KIRO_LOAD_DELAY_MS || "0");
     const emitAndReply = () => {
-      if (process.env.FAKE_KIRO_SINGLE_HISTORY_ITEM === "1") {
+      if (process.env.FAKE_KIRO_HISTORY_TEXT) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: process.env.FAKE_KIRO_HISTORY_TEXT } },
+          },
+        });
+      } else if (process.env.FAKE_KIRO_SINGLE_HISTORY_ITEM === "1") {
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -687,6 +696,22 @@ rl.on("line", (line) => {
 
     if (text === "TRIGGER_CRASH") {
       process.exit(1);
+    }
+
+    if (text === "TRIGGER_DELAYED_LIVE") {
+      const promptDelayMs = Number(process.env.FAKE_KIRO_PROMPT_DELAY_MS || "70");
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "LIVE" } },
+          },
+        });
+        send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      }, promptDelayMs);
+      return;
     }
 
     if (text === "TRIGGER_CANCEL") {
@@ -1196,6 +1221,150 @@ rl.on("line", (line) => {
   }
   await runConcurrentKiroHistoryTests();
   console.log("PASS: kiro_cli concurrent agenthub/history isolation & zero-leak tests");
+
+  // 4h. Concurrent session/prompt & agenthub/history mutual exclusion (both orders, cross-session concurrency, non-blocking cancel & approval)
+  async function runConcurrentPromptAndHistoryTests() {
+    const pluginDir = path.join(rootDir, "plugins/kiro-cli");
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        KIRO_BINARY: fakeKiroBin,
+        KIRO_WORKSPACE_TRUST: "trusted",
+        FAKE_KIRO_MODE: "v3",
+        FAKE_KIRO_PROMPT_DELAY_MS: "70",
+        FAKE_KIRO_LOAD_DELAY_MS: "180",
+        FAKE_KIRO_HISTORY_TEXT: "PAST",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const liveUpdates = [];
+    let nextId = 1;
+    let permHandler = null;
+
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+        return;
+      }
+      if (msg.method === "session/update") {
+        liveUpdates.push(msg.params);
+        return;
+      }
+      if (msg.method === "session/request_permission" && permHandler) {
+        const reply = permHandler(msg);
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: reply }) + "\n");
+      }
+    });
+
+    const rpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const notify = (method, params = {}) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    };
+
+    try {
+      await rpc("initialize", { protocolVersion: 1 });
+      const newA = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+      const newB = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+      const sidA = newA.result.sessionId;
+      const sidB = newB.result.sessionId;
+
+      // Order 1: session/prompt first, then agenthub/history concurrently on same session
+      liveUpdates.length = 0;
+      const [promptRes1, histRes1] = await Promise.all([
+        rpc("session/prompt", { sessionId: sidA, prompt: [{ text: "TRIGGER_DELAYED_LIVE" }] }),
+        rpc("agenthub/history", { sessionId: sidA, cwd: tmpHome }),
+      ]);
+      assert.equal(promptRes1.result?.stopReason, "end_turn");
+      assert.equal(liveUpdates.length, 1, "Order 1: host must receive exactly 1 live session/update");
+      assert.equal(liveUpdates[0].sessionId, sidA);
+      assert.equal(liveUpdates[0].update?.content?.text, "LIVE");
+      assert.equal(histRes1.result?.items?.length, 1, "Order 1: history must contain only PAST");
+      assert.equal(histRes1.result.items[0].type, "userMessage");
+      assert.equal(histRes1.result.items[0].text, "PAST");
+
+      // Order 2: agenthub/history first, then session/prompt concurrently on same session
+      liveUpdates.length = 0;
+      const [histRes2, promptRes2] = await Promise.all([
+        rpc("agenthub/history", { sessionId: sidA, cwd: tmpHome }),
+        rpc("session/prompt", { sessionId: sidA, prompt: [{ text: "TRIGGER_DELAYED_LIVE" }] }),
+      ]);
+      assert.equal(promptRes2.result?.stopReason, "end_turn");
+      assert.equal(liveUpdates.length, 1, "Order 2: host must receive exactly 1 live session/update");
+      assert.equal(liveUpdates[0].sessionId, sidA);
+      assert.equal(liveUpdates[0].update?.content?.text, "LIVE");
+      assert.equal(histRes2.result?.items?.length, 1, "Order 2: history must contain only PAST");
+      assert.equal(histRes2.result.items[0].type, "userMessage");
+      assert.equal(histRes2.result.items[0].text, "PAST");
+
+      // Cross-session concurrency: sidB prompt (70ms) must not be blocked by sidA history (180ms)
+      liveUpdates.length = 0;
+      const completionOrder = [];
+      const [crossHistA, crossPromptB] = await Promise.all([
+        rpc("agenthub/history", { sessionId: sidA, cwd: tmpHome }).then((r) => {
+          completionOrder.push("sidA_history");
+          return r;
+        }),
+        rpc("session/prompt", { sessionId: sidB, prompt: [{ text: "TRIGGER_DELAYED_LIVE" }] }).then((r) => {
+          completionOrder.push("sidB_prompt");
+          return r;
+        }),
+      ]);
+      assert.equal(crossPromptB.result?.stopReason, "end_turn");
+      assert.equal(completionOrder[0], "sidB_prompt", "Different session prompt should complete concurrently before sidA history");
+      assert.equal(liveUpdates.length, 1);
+      assert.equal(liveUpdates[0].sessionId, sidB);
+      assert.equal(liveUpdates[0].update?.content?.text, "LIVE");
+      assert.equal(crossHistA.result?.items?.length, 1);
+      assert.equal(crossHistA.result.items[0].text, "PAST");
+
+      // Non-blocking permission approval while agenthub/history is queued behind session/prompt
+      liveUpdates.length = 0;
+      permHandler = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+      const [permPromptRes, permHistRes] = await Promise.all([
+        rpc("session/prompt", { sessionId: sidA, prompt: [{ text: "TRIGGER_PERM_ALLOW" }] }),
+        rpc("agenthub/history", { sessionId: sidA, cwd: tmpHome }),
+      ]);
+      assert.equal(permPromptRes.result?.permissionOutcome, "allow_once");
+      assert.equal(permHistRes.result?.items?.length, 1);
+      assert.equal(permHistRes.result.items[0].text, "PAST");
+      assert.ok(liveUpdates.every((u) => u.update?.content?.text !== "PAST"));
+
+      // Non-blocking session/cancel while agenthub/history is queued behind session/prompt
+      liveUpdates.length = 0;
+      const cancelPromptP = rpc("session/prompt", { sessionId: sidA, prompt: [{ text: "TRIGGER_CANCEL" }] });
+      const cancelHistP = rpc("agenthub/history", { sessionId: sidA, cwd: tmpHome });
+      await new Promise((r) => setTimeout(r, 30));
+      notify("session/cancel", { sessionId: sidA });
+      const [cancelPromptRes, cancelHistRes] = await Promise.all([cancelPromptP, cancelHistP]);
+      assert.equal(cancelPromptRes.result?.stopReason, "cancelled");
+      assert.equal(cancelHistRes.result?.items?.length, 1);
+      assert.equal(cancelHistRes.result.items[0].text, "PAST");
+      assert.ok(liveUpdates.some((u) => u.update?._meta?.kiro?.failureReason === "cancelled"));
+      assert.ok(liveUpdates.every((u) => u.update?.content?.text !== "PAST"));
+    } finally {
+      child.kill();
+    }
+  }
+  await runConcurrentPromptAndHistoryTests();
+  console.log("PASS: kiro_cli concurrent prompt & history mutual exclusion, cross-session & non-blocking cancel/approval tests");
 
   // 5. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");

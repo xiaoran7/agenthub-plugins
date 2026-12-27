@@ -224,7 +224,7 @@ const hostPermissions = new Map();
 const sessionMeta = new Map();
 const activeTurns = new Map();
 const historyCollectors = new Map();
-const sessionLoadQueues = new Map();
+const sessionOperationQueues = new Map();
 const inflightHistoryLoads = new Map();
 
 let recentStderr = [];
@@ -756,14 +756,14 @@ async function handleModels(params) {
   }
 }
 
-function enqueueSessionLoad(nativeId, task) {
-  const prev = sessionLoadQueues.get(nativeId) || Promise.resolve();
+function enqueueSessionOperation(nativeId, task) {
+  const prev = sessionOperationQueues.get(nativeId) || Promise.resolve();
   const run = prev.catch(() => {}).then(task);
   const tail = run.catch(() => {});
-  sessionLoadQueues.set(nativeId, tail);
+  sessionOperationQueues.set(nativeId, tail);
   tail.finally(() => {
-    if (sessionLoadQueues.get(nativeId) === tail) {
-      sessionLoadQueues.delete(nativeId);
+    if (sessionOperationQueues.get(nativeId) === tail) {
+      sessionOperationQueues.delete(nativeId);
     }
   });
   return run;
@@ -794,12 +794,21 @@ async function handleHistory(params) {
     return inflight;
   }
 
-  const deadline = Date.now() + getMetadataTimeoutMs();
-  const loadPromise = enqueueSessionLoad(nativeId, async () => {
+  const timeoutMs = getMetadataTimeoutMs();
+  const deadline = Date.now() + timeoutMs;
+  let timedOut = false;
+
+  const queuedLoad = enqueueSessionOperation(nativeId, async () => {
+    if (timedOut || Date.now() >= deadline) {
+      return { items: [] };
+    }
     const collector = [];
     try {
       const remaining = () => Math.max(250, deadline - Date.now());
       await ensureChildInit(remaining());
+      if (timedOut || Date.now() >= deadline) {
+        return { items: [] };
+      }
       // Register update collector BEFORE calling session/load
       historyCollectors.set(nativeId, collector);
       const res = await childRequest(
@@ -820,6 +829,19 @@ async function handleHistory(params) {
         historyCollectors.delete(nativeId);
       }
     }
+  });
+
+  let timeoutTimer = null;
+  const loadPromise = Promise.race([
+    queuedLoad,
+    new Promise((resolve) => {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        resolve({ items: [] });
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
   });
 
   inflightHistoryLoads.set(dedupeKey, loadPromise);
@@ -1014,7 +1036,6 @@ async function handleRequest(msg) {
       }
 
       case "session/load": {
-        await ensureChildInit();
         const nativeSid = toNativeId(String(params.sessionId || "").trim());
         if (!nativeSid) {
           throw makeRpcError(-32602, "session/load requires a non-empty sessionId");
@@ -1024,14 +1045,15 @@ async function handleRequest(msg) {
         const mcpServers = Array.isArray(params.mcpServers)
           ? params.mcpServers
           : (cached?.mcpServers || []);
-        const res = await enqueueSessionLoad(nativeSid, () =>
-          childRequest("session/load", {
+        const res = await enqueueSessionOperation(nativeSid, async () => {
+          await ensureChildInit();
+          return childRequest("session/load", {
             ...params,
             sessionId: nativeSid,
             cwd,
             mcpServers,
-          }),
-        );
+          });
+        });
         cacheModelsIfPresent(res);
         sessionMeta.set(nativeSid, { cwd, mcpServers, model: cached?.model || null });
         sendResult(id, { ...res, sessionId: toPrefixedId(nativeSid) });
@@ -1039,26 +1061,28 @@ async function handleRequest(msg) {
       }
 
       case "session/prompt": {
-        await ensureChildInit();
         const nativeSid = toNativeId(String(params.sessionId || "").trim());
         if (!nativeSid) {
           throw makeRpcError(-32602, "session/prompt requires a non-empty sessionId");
         }
-        activeTurns.set(nativeSid, { startedAt: Date.now() });
-        try {
-          const res = await childRequest("session/prompt", {
-            ...params,
-            sessionId: nativeSid,
-          });
-          sendResult(id, res);
-        } finally {
-          activeTurns.delete(nativeSid);
-          for (const [permKey, entry] of hostPermissions.entries()) {
-            if (entry.sessionId === nativeSid) {
-              hostPermissions.delete(permKey);
+        const res = await enqueueSessionOperation(nativeSid, async () => {
+          await ensureChildInit();
+          activeTurns.set(nativeSid, { startedAt: Date.now() });
+          try {
+            return await childRequest("session/prompt", {
+              ...params,
+              sessionId: nativeSid,
+            });
+          } finally {
+            activeTurns.delete(nativeSid);
+            for (const [permKey, entry] of hostPermissions.entries()) {
+              if (entry.sessionId === nativeSid) {
+                hostPermissions.delete(permKey);
+              }
             }
           }
-        }
+        });
+        sendResult(id, res);
         break;
       }
 

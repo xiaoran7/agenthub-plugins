@@ -157,8 +157,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/kiro-cli/adapter.mjs",
-          "sha256": "1dcd1697394966ebfe349c44270f0f4c49d86e6845c7f790af79179849fc20c1",
-          "size": 36563
+          "sha256": "ae0aa7afdd161381bbe554cece1abcca030ec8f6ef20e6def02b0c0e4d072a7f",
+          "size": 37267
         },
         {
           "path": "icon.svg",
