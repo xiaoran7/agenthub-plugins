@@ -6,6 +6,10 @@
 
 - **`hermes_agent` (`plugins/hermes-agent`)**：新增零依赖 Nous Hermes Agent（上游 `NousResearch/hermes-agent` `v1.1.1`）ACP stdio 插件，支持 `hermes acp --version` / `--check` 探活、显式 `HERMES_HOME` 与 `-p`/`--profile` 隔离、并发多会话流式对话、会话加载/恢复/取消/关闭、双向审批、`state.db` / `config.yaml` 只读发现与优雅降级、Windows `.cmd`/`.bat` shim 解析，并在 `scripts/validate-plugins.mjs` 补齐 6 组隔离假 CLI 自动化测试（不含真实凭据与在线推理）。
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
