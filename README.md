@@ -18,6 +18,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `augment_code` | [Augment Code](plugins/augment-code) | `agent` | `augment_` | discover, launch, resume, models, history, approvals |
 | `openclaw` | [OpenClaw](plugins/openclaw) | `agent` | `openclaw_` | discover, launch, resume, approvals |
 | `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `agent` | `qoder_` | discover, launch, resume, history, approvals |
+| `ccs` | [CCS (Claude Code Switch)](plugins/ccs) | `agent` | `ccs_` | discover, launch, resume |
 | `magpie` | [Magpie Gateway](plugins/magpie) | `gateway` | — *(read-only gateway)* | models (read-only) |
 | `repomix` | [Repomix Context Preview](plugins/repomix) | `tool` | `repomix_` | discover, history (read-only local allowlist) |
 
