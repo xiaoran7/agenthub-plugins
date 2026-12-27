@@ -4,6 +4,64 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "augment_code",
+      "name": "Augment Code",
+      "display_name": "Augment Code",
+      "version": "0.1.0",
+      "category": "agent",
+      "description": "Augment Code (Auggie CLI) ACP 适配插件，支持本地会话发现、历史读取、工作区进程隔离与自动索引上传拦截",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/augment-code",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "augment_",
+      "icon": "icon.svg",
+      "aliases": [
+        "augment",
+        "auggie"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true,
+        "slash_commands": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "auggie"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/augment-code/adapter.mjs",
+          "sha256": "18ec4ede5bd62a8c00d2f8ad1ac12b68430ec3519f6bd32b17dd98dfb9195271",
+          "size": 32607
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/augment-code/icon.svg",
+          "sha256": "0b2f788a690737518f65840d4cf9fe9027e7412f9b7164847b28487fb9d5573c",
+          "size": 317
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/augment-code/plugin.json",
+          "sha256": "a2aba23fa8929054a6a518bf6e133e6bdae56b4c39d7605852079074c1be473c",
+          "size": 925
+        }
+      ]
+    },
+    {
       "id": "copilot_cli",
       "name": "Copilot CLI",
       "display_name": "GitHub Copilot CLI",
@@ -349,6 +407,18 @@
           "url": "plugins/magpie/plugin.json",
           "sha256": "153668530a6e57b631060728a8d80fb674f19adf8244a1843a9764e462e468d0",
           "size": 862
+        },
+        {
+          "path": "pricing.mjs",
+          "url": "plugins/magpie/pricing.mjs",
+          "sha256": "263e290b81ccc26b0b2ad42f85e361edbc585a6b21cb515bee445b458fff6619",
+          "size": 11686
+        },
+        {
+          "path": "usage.mjs",
+          "url": "plugins/magpie/usage.mjs",
+          "sha256": "d2abfed4ddf028d56a031a24f0eda4653a2218c9898321c7f2c5b7552137b35d",
+          "size": 25008
         }
       ]
     },
