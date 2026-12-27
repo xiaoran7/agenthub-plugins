@@ -8,6 +8,7 @@
   - Implemented `agenthub/probe` with `COPILOT_AUTO_UPDATE=false`, `COPILOT_CLI_BIN`/PATH/Windows `.cmd` shim discovery, `--acp --stdio` verification (with `--acp` fallback for older CLIs), and actionable missing-binary and `copilot login` diagnostics.
   - Bridged `initialize` (integer `protocolVersion: 1`), `session/new` (mapping JSON-RPC `-32000` `Authentication required` to `copilot login` guidance), `session/prompt` streaming (`session/update`), `session/cancel`, and numeric-zero-safe (`id === 0`) bidirectional `session/request_permission` handling that preserves the child process and session map after permission refusals.
   - Extended `scripts/validate-plugins.mjs` with isolated fake-CLI tests (missing binary, unauthenticated `-32000`, two-turn streaming + `session/cancel`, `id: 0` permission refusal + continuation, `--stdio` fallback, and Windows `copilot.cmd` -> `npm-loader.js` shim resolution) and regenerated `registry.json`.
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
 
 ### Fixed & Improved
 
