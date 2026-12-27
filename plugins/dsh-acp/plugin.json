@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "id": "dsh_acp",
+  "name": "DSH ACP",
+  "display_name": "DeepSeek Harness (DSH ACP)",
+  "version": "1.0.0",
+  "category": "agent",
+  "description": "DeepSeek Harness (@deepseek-ai/dsh v0.4.0-rc.1) 独立 ACP Profile 适配插件，支持隔离 Profile 启动、会话发现与恢复、模型/推理强度配置、流式输出与一次一审权限桥接",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/dsh-acp",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "dshacp_",
+  "icon": "icon.svg",
+  "aliases": [
+    "dsh_acp",
+    "deepseek_dsh"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "dsh"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "resume": true,
+    "models": true,
+    "history": false,
+    "approvals": true
+  }
+}

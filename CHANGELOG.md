@@ -6,6 +6,7 @@
 
 - **`magpie` 官方只读网关插件 (`plugins/magpie/`)**：新增零依赖 Node 24+ ACP 只读网关插件（`category: "gateway"`，非会话能力集 `discover/launch/resume/history/approvals: false`、`models: true`），支持显式数据面配置下的 `initialize`、`agenthub/probe` 健康探测、`agenthub/models` 模型目录（含上下文长度/模态/推理/工具/视觉能力分级与路由元数据），显式以 `-32601` 拒绝 `session/new`、`session/load`、`session/prompt`，并内置防 3xx 重定向、超时中止、401/403 不缓存 fail-closed、512 KiB 响应体上限、IPv6 字面量地址请求支持（如 `http://[::1]:<port>`）、跨源凭证剥离（显式非空但无效的 `MAGPIE_CREDENTIAL_ORIGIN` 禁止回退 base origin、抑制凭据发送并以 `invalid_config` fail-closed）与禁用/未配置零请求保障；同步在 `README.md` 说明只读能力、端点与凭据作用域及配置错误行为；严格遵守已合并契约门禁（不引入未合并的 A1/A3/P1 推测字段或 MCP 工具执行）。
 - **本地隔离 HTTP 安全测试套件 (`scripts/validate-plugins.mjs`)**：新增基于临时本地 `node:http` 假服务器的 Magpie 网关安全回归测试，覆盖健康探测、模型能力分级与路由元数据、会话 RPC 拒绝、禁用/未配置零请求、HTTP 403 fail-closed 与非缓存、超时中止、HTTP 3xx 重定向拒绝、跨源凭证剥离、`MAGPIE_CREDENTIAL_ORIGIN` 未配置/合法异源/无效非空三组凭据作用域与 `invalid_config` 校验、IPv6 回环（`[::1]`）请求与同源/异源凭据校验以及响应体大小上限校验。
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
 
 ### Fixed & Improved
 
