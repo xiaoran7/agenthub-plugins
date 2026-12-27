@@ -42,8 +42,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/gemini-cli/adapter.mjs",
-          "sha256": "a578dcd54d63723d07777966e1362e3e81cefb9131d9600ed3c0ce956d563d92",
-          "size": 25069
+          "sha256": "dcb8ab3c46770206520195a42a1d5787fac6aea3b7ac11bacf0b680a4cbcb36e",
+          "size": 27654
         },
         {
           "path": "icon.svg",
@@ -99,8 +99,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/grok-build/adapter.mjs",
-          "sha256": "f7d96dd5818163dc82e9d2f3fa538678800b150361f6e0ebd6446bd194e8c527",
-          "size": 24212
+          "sha256": "792143d0faa529178020bbd8446bf09bd203bc5c4b00496c75b939b897ca4ce2",
+          "size": 26763
         },
         {
           "path": "icon.svg",

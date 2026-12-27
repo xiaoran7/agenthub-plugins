@@ -10,6 +10,7 @@ const PLUGIN_NAME = "agenthub-grok-build-acp";
 const PLUGIN_VERSION = "1.0.1";
 const STDERR_CAPTURE_LIMIT = 4096;
 const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
 
 function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
@@ -481,6 +482,78 @@ function formatGrokExitError(code, signal, stderrText) {
   return new Error(`Grok CLI ${status} (${category}). ${hint}`);
 }
 
+function classifyGrokProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `Grok CLI version probe timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'grok --version' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Grok CLI version probe failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update GROK_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Grok CLI version probe failed (missing binary or dependency: ENOENT). Verify that Grok CLI is installed properly or update GROK_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Grok CLI version probe failed (invalid executable: ENOEXEC). Verify that GROK_BINARY points to a runnable executable.";
+  }
+  return `Grok CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Grok CLI is installed and GROK_BINARY points to a valid executable.`;
+}
+
+function probeGrokBinary(binary) {
+  const probeTimeoutMs = resolveTimeoutMs("GROK_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+  let probeSpec;
+  try {
+    probeSpec = resolveSpawnSpec(binary, ["--version"]);
+  } catch {
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: "Grok CLI version probe failed (invalid executable specification). Verify GROK_BINARY points to a valid executable.",
+    };
+  }
+  const out = spawnSync(probeSpec.command, probeSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    maxBuffer: 1024 * 1024,
+    ...probeSpec.options,
+  });
+  if (out.error) {
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: classifyGrokProbeSpawnError(out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyGrokExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: `Grok CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyGrokExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: `Grok CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  return {
+    available: true,
+    binary_path: binary,
+    version: (out.stdout || "").trim().slice(0, 80) || null,
+    error: null,
+  };
+}
+
 function runGrokPrompt(nativeId, text, meta) {
   if (!isValidNativeSessionId(nativeId)) {
     return Promise.reject(new Error("Invalid sessionId"));
@@ -634,18 +707,16 @@ async function handleRequest(msg) {
       }
       case "agenthub/probe": {
         const { binary, error } = inspectGrokBinary();
-        let version = null;
-        if (binary) {
-          const probeSpec = resolveSpawnSpec(binary, ["--version"]);
-          const out = spawnSync(probeSpec.command, probeSpec.args, { encoding: "utf8", timeout: 2500, ...probeSpec.options });
-          if (out.status === 0) version = (out.stdout || "").trim().slice(0, 80) || null;
+        if (!binary) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error,
+          });
+          break;
         }
-        sendResult(id, {
-          available: Boolean(binary),
-          binary_path: binary,
-          version,
-          error: binary ? null : error,
-        });
+        sendResult(id, probeGrokBinary(binary));
         break;
       }
       case "agenthub/discover": {

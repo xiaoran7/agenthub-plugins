@@ -10,6 +10,7 @@ const PLUGIN_VERSION = "1.0.1";
 const STDERR_CAPTURE_LIMIT = 4096;
 const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
 
 function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
@@ -499,6 +500,78 @@ function formatGeminiExitError(code, signal, stderrText) {
   return new Error(`Gemini CLI ACP process ${status} (${category}). ${hint}`);
 }
 
+function classifyGeminiProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `Gemini CLI version probe timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'gemini --version' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Gemini CLI version probe failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update GEMINI_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Gemini CLI version probe failed (missing binary or dependency: ENOENT). Verify that Gemini CLI is installed properly or update GEMINI_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Gemini CLI version probe failed (invalid executable: ENOEXEC). Verify that GEMINI_BINARY points to a runnable executable.";
+  }
+  return `Gemini CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Gemini CLI is installed and GEMINI_BINARY points to a valid executable.`;
+}
+
+function probeGeminiBinary(bin) {
+  const probeTimeoutMs = resolveTimeoutMs("GEMINI_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+  let probeSpec;
+  try {
+    probeSpec = resolveSpawnSpec(bin, ["--version"]);
+  } catch {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: "Gemini CLI version probe failed (invalid executable specification). Verify GEMINI_BINARY points to a valid executable.",
+    };
+  }
+  const out = spawnSync(probeSpec.command, probeSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    maxBuffer: 1024 * 1024,
+    ...probeSpec.options,
+  });
+  if (out.error) {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: classifyGeminiProbeSpawnError(out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyGeminiExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Gemini CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyGeminiExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Gemini CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  return {
+    available: true,
+    binary_path: bin,
+    version: (out.stdout || "").trim().slice(0, 80) || null,
+    error: null,
+  };
+}
+
 function ensureGeminiChild() {
   if (childProc && !childProc.killed && childProc.exitCode === null && childProc.signalCode === null) {
     return childProc;
@@ -670,18 +743,16 @@ async function handleRequest(msg) {
       }
       case "agenthub/probe": {
         const { binary: bin, error } = inspectGeminiBinary();
-        let version = null;
-        if (bin) {
-          const probeSpec = resolveSpawnSpec(bin, ["--version"]);
-          const out = spawnSync(probeSpec.command, probeSpec.args, { encoding: "utf8", timeout: 2500, ...probeSpec.options });
-          if (out.status === 0) version = (out.stdout || "").trim().slice(0, 80) || null;
+        if (!bin) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error,
+          });
+          break;
         }
-        sendResult(id, {
-          available: Boolean(bin),
-          binary_path: bin,
-          version,
-          error: bin ? null : error,
-        });
+        sendResult(id, probeGeminiBinary(bin));
         break;
       }
       case "agenthub/discover": {
