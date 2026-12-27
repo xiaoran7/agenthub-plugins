@@ -10,10 +10,31 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 
 | Plugin ID | Name | Category | Session Prefix | Capabilities |
 | --- | --- | --- | --- | --- |
+| `dsh_acp` | [DeepSeek Harness (DSH ACP)](plugins/dsh-acp) | `agent` | `dshacp_` | discover, launch, resume, models, approvals |
 | `zcode` | [ZCode](plugins/zcode) | `agent` | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `agent` | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `agent` | `gemini_` | discover, launch, resume, models, history, approvals |
 | `mcp_inspector` | [MCP Inspector](plugins/mcp-inspector) | `tool` | `mcpinsp_` | discover, history (read-only) |
+
+### DeepSeek Harness (`dsh_acp`) Setup & Capability Gaps
+
+`dsh_acp` targets upstream `@deepseek-ai/dsh` (`dsh-v0.4.0-rc.1`) and runs in an isolated ACP profile so your default `dsh` profile remains untouched:
+
+```bash
+npm install -g @deepseek-ai/dsh@0.4.0-rc.1
+# Adapter spawns:
+dsh --profile agenthub-acp --from-default-profile acp
+```
+
+Optional environment overrides: `DSH_BINARY` (executable or Windows `.cmd` shim path), `DSH_PROFILE` (default `agenthub-acp`), `DSH_PATCH` (`--patch <path>`), and `DSH_HOME` (state directory isolation).
+
+| Capability | AgentHub ACP Expectation | `@deepseek-ai/dsh` `dsh-v0.4.0-rc.1` | `dsh_acp` Plugin Bridge |
+| --- | --- | --- | --- |
+| Session resume | `session/load` | Omitted; provides `session/resume` | Translates `session/load` -> `session/resume` with active-session check and absolute `cwd` validation |
+| Session discovery | `agenthub/discover` | Paginated `session/list` | Paginates `session/list` and prefixes IDs with `dshacp_` |
+| Model / effort | `agenthub/models` + `_meta.model` / `_meta.effort` | `configOptions` + `session/set_config_option` | Lists models and translates `_meta.model` / `_meta.effort` to `session/set_config_option` |
+| Tool approvals | Enriched `toolCall` (`title`, `kind`, `rawInput`) | Minimal `toolCall.toolCallId`, one-shot `allow-once` / `reject-once` | Caches `tool_call` metadata to enrich prompts; enforces fail-closed one-shot handling |
+| History replay | `agenthub/history` | Not exposed in `dsh-v0.4.0-rc.1` | Honestly declares `history: false` (no synthetic history) |
 
 ## Plugin Manifest v1 (`plugin.json`)
 
