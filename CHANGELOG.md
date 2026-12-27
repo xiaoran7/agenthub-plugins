@@ -9,6 +9,10 @@
   - Bridged `initialize` (integer `protocolVersion: 1`), `session/new` (mapping JSON-RPC `-32000` `Authentication required` to `copilot login` guidance), `session/prompt` streaming (`session/update`), `session/cancel`, and numeric-zero-safe (`id === 0`) bidirectional `session/request_permission` handling that preserves the child process and session map after permission refusals.
   - Extended `scripts/validate-plugins.mjs` with isolated fake-CLI tests (missing binary, unauthenticated `-32000`, two-turn streaming + `session/cancel`, `id: 0` permission refusal + continuation, `--stdio` fallback, and Windows `copilot.cmd` -> `npm-loader.js` shim resolution) and regenerated `registry.json`.
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
