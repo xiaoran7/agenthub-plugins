@@ -4,6 +4,63 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "dsh_acp",
+      "name": "DSH ACP",
+      "display_name": "DeepSeek Harness (DSH ACP)",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "DeepSeek Harness (@deepseek-ai/dsh v0.4.0-rc.1) 独立 ACP Profile 适配插件，支持隔离 Profile 启动、会话发现与恢复、模型/推理强度配置、流式输出与一次一审权限桥接",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/dsh-acp",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "dshacp_",
+      "icon": "icon.svg",
+      "aliases": [
+        "dsh_acp",
+        "deepseek_dsh"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "dsh"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/dsh-acp/adapter.mjs",
+          "sha256": "1e289b59c62f960b3348f876a60ce0e2ff07173c288840925c61f48d71140d8d",
+          "size": 28657
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/dsh-acp/icon.svg",
+          "sha256": "11a0811a836ce0b86f4c916dd249a8293bc0c6a303997fec36bd57194520987d",
+          "size": 446
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/dsh-acp/plugin.json",
+          "sha256": "3786e3a229fd42122ddbef132e348f4c2362f82fd8238ee96308fa8996b6c2f0",
+          "size": 966
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
@@ -99,8 +156,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/grok-build/adapter.mjs",
-          "sha256": "792143d0faa529178020bbd8446bf09bd203bc5c4b00496c75b939b897ca4ce2",
-          "size": 26763
+          "sha256": "561e1e432904a03306478cc45e4fd46c8963c07ea2fba66329113527876c653d",
+          "size": 28942
         },
         {
           "path": "icon.svg",
@@ -170,6 +227,64 @@
           "url": "plugins/kimi-cli/plugin.json",
           "sha256": "aeaf1eefdf6339b641d5d9a7efa4e91d159a40801bbef3d41ae97a0c0369a1a8",
           "size": 934
+        }
+      ]
+    },
+    {
+      "id": "qoder_cli",
+      "name": "Qoder CLI",
+      "display_name": "Qoder CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Qoder CLI ACP 适配插件，支持离线本地会话发现、历史读取、Windows npm shim 解析与 --acp 协议代理",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/qoder-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "qoder_",
+      "icon": "icon.svg",
+      "aliases": [
+        "qoder",
+        "qodercli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "qodercli",
+          "qoder"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/qoder-cli/adapter.mjs",
+          "sha256": "82cb5f561f18a55c44452161eba5755de86ca1fe2622208f9dabac27df71904e",
+          "size": 28839
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/qoder-cli/icon.svg",
+          "sha256": "59db33e3f02fd8686bdfc939f87bd9b07b960b9b42fd8505dfc80657b9dffbb0",
+          "size": 478
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/qoder-cli/plugin.json",
+          "sha256": "f06a4ff62b46ebffb4c2d4d15ce3944c598c286ad9b408d4f6d41985807e838c",
+          "size": 887
         }
       ]
     },
