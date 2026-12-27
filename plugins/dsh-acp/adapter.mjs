@@ -187,6 +187,7 @@ let childNextId = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
 const activeSessions = new Map();
+const inFlightPrompts = new Map();
 const toolCallCache = new Map();
 const cachedUpstreamModels = new Map();
 
@@ -535,7 +536,7 @@ function findConfigOptionId(configOptions, category, fallbackIds) {
   return fallbackIds[0];
 }
 
-async function applyMetaConfigOptions(nativeSessionId, meta) {
+async function applyMetaConfigOptions(nativeSessionId, meta, shouldAbort = null) {
   if (!meta || typeof meta !== "object") return;
   const state = activeSessions.get(nativeSessionId) || {
     cwd: "",
@@ -558,7 +559,12 @@ async function applyMetaConfigOptions(nativeSessionId, meta) {
         state.configOptions = res.configOptions;
         ingestConfigOptions(res.configOptions);
       }
+      activeSessions.set(nativeSessionId, state);
     }
+  }
+
+  if (shouldAbort && shouldAbort()) {
+    return;
   }
 
   if (typeof meta.effort === "string" && meta.effort.trim()) {
@@ -776,16 +782,42 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid sessionId");
           break;
         }
-        await ensureChildInit();
-        if (params._meta) {
-          await applyMetaConfigOptions(nativeId, params._meta);
+        let turns = inFlightPrompts.get(nativeId);
+        if (!turns) {
+          turns = new Set();
+          inFlightPrompts.set(nativeId, turns);
         }
-        const upstreamParams = {
-          sessionId: nativeId,
-          prompt: params.prompt,
-        };
-        const res = await childRequest("session/prompt", upstreamParams);
-        sendResult(id, res);
+        const turn = { cancelled: false, dispatched: false };
+        turns.add(turn);
+        try {
+          await ensureChildInit();
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          if (params._meta) {
+            await applyMetaConfigOptions(nativeId, params._meta, () => turn.cancelled);
+          }
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          turn.dispatched = true;
+          const upstreamParams = {
+            sessionId: nativeId,
+            prompt: params.prompt,
+          };
+          const res = await childRequest("session/prompt", upstreamParams);
+          sendResult(id, res);
+        } finally {
+          const currentTurns = inFlightPrompts.get(nativeId);
+          if (currentTurns) {
+            currentTurns.delete(turn);
+            if (currentTurns.size === 0) {
+              inFlightPrompts.delete(nativeId);
+            }
+          }
+        }
         break;
       }
       default: {
@@ -828,19 +860,22 @@ if (isMain) {
     }
     if (msg.method === "session/cancel") {
       const nativeId = toNativeId(String(msg.params?.sessionId || ""));
-      if (
-        isValidNativeSessionId(nativeId) &&
-        childProc &&
-        !childProc.killed &&
-        childProc.exitCode === null
-      ) {
-        childProc.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            method: "session/cancel",
-            params: { sessionId: nativeId },
-          }) + "\n",
-        );
+      if (isValidNativeSessionId(nativeId)) {
+        const turns = inFlightPrompts.get(nativeId);
+        if (turns) {
+          for (const turn of turns) {
+            turn.cancelled = true;
+          }
+        }
+        if (childProc && !childProc.killed && childProc.exitCode === null) {
+          childProc.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/cancel",
+              params: { sessionId: nativeId },
+            }) + "\n",
+          );
+        }
       }
       return;
     }

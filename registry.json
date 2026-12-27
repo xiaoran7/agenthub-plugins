@@ -43,8 +43,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/dsh-acp/adapter.mjs",
-          "sha256": "4a6c081d1e7d3e48759184fa188e047d3ebd6cbb284265bfba07240503c2cbe5",
-          "size": 27477
+          "sha256": "1e289b59c62f960b3348f876a60ce0e2ff07173c288840925c61f48d71140d8d",
+          "size": 28657
         },
         {
           "path": "icon.svg",

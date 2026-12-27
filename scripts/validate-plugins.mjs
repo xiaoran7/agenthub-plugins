@@ -532,6 +532,9 @@ try {
       'const initDelayMs = Number(process.env.FAKE_DSH_INIT_DELAY_MS || "0");',
       'const rejectDupInit = process.env.FAKE_DSH_REJECT_DUPLICATE_INIT === "1";',
       'const failFirstInit = process.env.FAKE_DSH_FAIL_FIRST_INIT === "1";',
+      'const holdConfigUntilCancel = process.env.FAKE_DSH_HOLD_CONFIG_UNTIL_CANCEL === "1";',
+      'const heldConfigReplies = [];',
+      'let heldConfigReleased = false;',
       'let initAttempt = 0;',
       'let initAccepted = 0;',
       'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
@@ -547,6 +550,13 @@ try {
       '  if (msg.method === "session/cancel") {',
       '    const sid = msg.params?.sessionId;',
       '    logEvent({ type: "cancel", sessionId: sid });',
+      '    if (heldConfigReplies.length > 0) {',
+      '      heldConfigReleased = true;',
+      '      while (heldConfigReplies.length > 0) {',
+      '        const reply = heldConfigReplies.shift();',
+      '        reply();',
+      '      }',
+      '    }',
       '    const waiter = pendingCancel.get(sid);',
       '    if (waiter) {',
       '      pendingCancel.delete(sid);',
@@ -586,10 +596,16 @@ try {
       '    write({ jsonrpc: "2.0", id, result: { sessionId: params.sessionId, configOptions } });',
       '  } else if (method === "session/set_config_option") {',
       '    logEvent({ type: "set_config_option", params });',
-      '    write({ jsonrpc: "2.0", id, result: { configOptions } });',
+      '    const sendReply = () => write({ jsonrpc: "2.0", id, result: { configOptions } });',
+      '    if (holdConfigUntilCancel && !heldConfigReleased) {',
+      '      heldConfigReplies.push(sendReply);',
+      '    } else {',
+      '      sendReply();',
+      '    }',
       '  } else if (method === "session/prompt") {',
       '    const sid = params.sessionId;',
       '    const text = Array.isArray(params.prompt) ? (params.prompt[0]?.text || "") : "";',
+      '    logEvent({ type: "prompt", sessionId: sid, text });',
       '    if (text === "cancel-me") {',
       '      pendingCancel.set(sid, { id });',
       '      write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working..." } } } });',
@@ -940,6 +956,73 @@ try {
   assert.equal(retryEvents.filter((e) => e.type === "spawn").length, 1);
   assert.equal(retryEvents.filter((e) => e.type === "initialize").length, 2);
   console.log("PASS: dsh_acp concurrent cold-start initialize deduplication & retry test");
+
+  // 5f. Cancel during delayed prompt preparation prevents upstream session/prompt dispatch
+  const prepCancelLog = path.join(fakeDshDir, "fake-dsh-prep-cancel.jsonl");
+  const readJsonl = (filePath) =>
+    fs.existsSync(filePath)
+      ? fs
+          .readFileSync(filePath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : [];
+  const waitForLogEvent = async (filePath, predicate, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const events = readJsonl(filePath);
+      if (events.some(predicate)) return events;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("Timed out waiting for fake DSH log event");
+  };
+  const dshPrepCancelClient = createInteractiveAdapter(dshPluginDir, {
+    ...dshBaseEnv,
+    FAKE_DSH_LOG: prepCancelLog,
+    FAKE_DSH_HOLD_CONFIG_UNTIL_CANCEL: "1",
+  });
+  try {
+    const newSess = await dshPrepCancelClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    const sid = newSess.result.sessionId;
+
+    const cancelledPromptPromise = dshPrepCancelClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "cancelled-during-prep" }],
+      _meta: { model: "deepseek-reasoner", effort: "high" },
+    });
+    await waitForLogEvent(
+      prepCancelLog,
+      (e) => e.type === "set_config_option" && e.params?.value === "deepseek-reasoner",
+    );
+    dshPrepCancelClient.notify("session/cancel", { sessionId: sid });
+    const cancelledResp = await cancelledPromptPromise;
+    assert.equal(cancelledResp.error, undefined);
+    assert.equal(cancelledResp.result.stopReason, "cancelled");
+
+    const afterCancelEvents = readJsonl(prepCancelLog);
+    assert.equal(afterCancelEvents.filter((e) => e.type === "cancel").length, 1);
+    assert.equal(afterCancelEvents.filter((e) => e.type === "prompt").length, 0);
+    assert.equal(afterCancelEvents.filter((e) => e.type === "set_config_option").length, 1);
+
+    const nextTurnResp = await dshPrepCancelClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "next-turn-after-prep-cancel" }],
+    });
+    assert.equal(nextTurnResp.error, undefined);
+    assert.equal(nextTurnResp.result.stopReason, "end_turn");
+
+    const finalEvents = readJsonl(prepCancelLog);
+    const prompts = finalEvents.filter((e) => e.type === "prompt");
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].text, "next-turn-after-prep-cancel");
+  } finally {
+    dshPrepCancelClient.close();
+  }
+  console.log("PASS: dsh_acp cancel during delayed prompt preparation test");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }
