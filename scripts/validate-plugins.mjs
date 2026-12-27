@@ -928,14 +928,15 @@ rl.on("line", (line) => {
     nextPermDecision = "once";
     const updatesBeforeCross = ocUpdates.length;
     const crossHistPromise = ocRpc("agenthub/history", { sessionId: "opencode_ses_new_1" });
-    const crossPermPromise = ocRpc("session/prompt", {
-      sessionId: "opencode_ses_new_1",
-      prompt: [{ type: "text", text: "approve:once" }],
-    });
     const crossOtherPromptPromise = ocRpc("session/prompt", {
       sessionId: "opencode_ses_new_2",
       prompt: [{ type: "text", text: "delayed:OTHER_LIVE" }],
     });
+    const crossPermPromise = ocRpc("session/prompt", {
+      sessionId: "opencode_ses_new_1",
+      prompt: [{ type: "text", text: "approve:once" }],
+    });
+    const crossPerm = await crossPermPromise;
     ocChild.stdin.write(
       JSON.stringify({
         jsonrpc: "2.0",
@@ -943,9 +944,8 @@ rl.on("line", (line) => {
         params: { sessionId: "opencode_ses_new_2" },
       }) + "\n",
     );
-    const [crossHist, crossPerm, crossOtherPrompt] = await Promise.all([
+    const [crossHist, crossOtherPrompt] = await Promise.all([
       crossHistPromise,
-      crossPermPromise,
       crossOtherPromptPromise,
     ]);
     assert.deepEqual(
