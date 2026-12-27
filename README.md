@@ -14,6 +14,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
+| `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `qoder_` | discover, launch, resume, history, approvals |
 | `pi_coding_agent` | [Pi Coding Agent](plugins/pi-coding-agent) | `pi_agent_` | discover, launch, resume, models, history |
 
 ### Pi Coding Agent (`pi_coding_agent`) Usage Notes

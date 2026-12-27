@@ -22,6 +22,7 @@ if printf '%s\n' "$STAGED_FILES" | grep -Eq '^(plugins/|scripts/|registry\.json$
 
   git checkout-index --all --prefix="$TMP_DIR/"
 
+  node "$TMP_DIR/scripts/check-plugin-manifests.mjs"
   node "$TMP_DIR/scripts/validate-plugins.mjs"
   node "$TMP_DIR/scripts/build-registry.mjs"
 

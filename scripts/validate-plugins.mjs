@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -365,6 +366,307 @@ try {
     assert.notEqual(gLoadSymlink.result?.cwd, "/canary/outside/cwd");
   }
   console.log("PASS: grok_build ACP plugin fixture test");
+
+  // 2c. Grok Build async tail history regression tests
+  const { readTailLines } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
+  );
+  const fullFileTail = (filePath, maxLines = 600) =>
+    fs.readFileSync(filePath, "utf8").split(/\r?\n/).filter(Boolean).slice(-maxLines);
+
+  const tailGrokHome = path.join(tmpHome, ".grok-tail-test");
+  const createGrokSession = (sessionId, updatesContent) => {
+    const sessDir = path.join(tailGrokHome, "sessions", "grp1", sessionId);
+    fs.mkdirSync(sessDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessDir, "summary.json"),
+      JSON.stringify({
+        info: { id: sessionId, cwd: "/tmp/grokproj" },
+        generated_title: sessionId,
+        current_model_id: "grok-3-developer",
+        last_active_at: "2026-11-20T00:00:00.000Z",
+      }),
+    );
+    const updatesPath = path.join(sessDir, "updates.jsonl");
+    fs.writeFileSync(updatesPath, updatesContent);
+    return updatesPath;
+  };
+
+  // Empty (0-byte) and blank-only files
+  const emptyUpdates = createGrokSession("s_tail_empty", "");
+  const blankUpdates = createGrokSession("s_tail_blank", "\n\n\r\n\r\n\n");
+  assert.deepEqual(await readTailLines(emptyUpdates, 600), []);
+  assert.deepEqual(await readTailLines(blankUpdates, 600), []);
+
+  // Under 600 lines without trailing newline (offset-0 first line intact across multiple chunks)
+  const underLines = [
+    JSON.stringify({ type: "user", text: "first line at offset zero" }),
+    JSON.stringify({ type: "text", data: "part 1 " }),
+    JSON.stringify({ type: "text", data: "part 2" }),
+    JSON.stringify({ type: "end" }),
+  ];
+  const underUpdates = createGrokSession("s_tail_under", underLines.join("\n"));
+  assert.deepEqual(await readTailLines(underUpdates, 600), fullFileTail(underUpdates, 600));
+  assert.deepEqual(await readTailLines(underUpdates, 600, 16), fullFileTail(underUpdates, 600));
+
+  // Over 600 lines with mixed CRLF endings and blank lines
+  const overRawParts = [];
+  for (let i = 1; i <= 750; i += 1) {
+    const sep = i % 2 === 0 ? "\r\n" : "\n";
+    if (i % 5 === 0) overRawParts.push(sep);
+    if (i % 3 === 1) {
+      overRawParts.push(JSON.stringify({ type: "user", text: `u_${i}` }) + sep);
+    } else if (i % 3 === 2) {
+      overRawParts.push(JSON.stringify({ type: "text", data: `a_${i}` }) + sep);
+    } else {
+      overRawParts.push(JSON.stringify({ type: "end" }) + sep);
+    }
+  }
+  const overUpdates = createGrokSession("s_tail_over", overRawParts.join(""));
+  const overTail = await readTailLines(overUpdates, 600);
+  const overExpected = fullFileTail(overUpdates, 600);
+  assert.equal(overTail.length, 600);
+  assert.deepEqual(overTail, overExpected);
+
+  // Single line exceeding 64 KiB
+  const hugePayload = "L".repeat(90 * 1024);
+  const hugeUpdates = createGrokSession(
+    "s_tail_huge_line",
+    [
+      JSON.stringify({ type: "user", text: "before huge" }),
+      JSON.stringify({ type: "user", text: hugePayload }),
+      JSON.stringify({ type: "text", data: "after huge" }),
+      JSON.stringify({ type: "end" }),
+    ].join("\n") + "\n",
+  );
+  assert.deepEqual(await readTailLines(hugeUpdates, 600), fullFileTail(hugeUpdates, 600));
+
+  // Multi-byte UTF-8 characters spanning a 64 KiB chunk boundary
+  const chunkBytes = 64 * 1024;
+  const tailAfterBoundary = JSON.stringify({ type: "text", data: "tail-end" }) + "\n" + JSON.stringify({ type: "end" }) + "\n";
+  const tailAfterBytes = Buffer.byteLength(tailAfterBoundary, "utf8");
+  const utf8Marker = "边界测试🚀中文";
+  const utf8LinePrefix = '{"type":"user","text":"';
+  const utf8LineSuffix = '"}\n';
+  // Place the 4-byte emoji / 3-byte CJK bytes directly across fileSize - 65536
+  const fillerAfterMarkerLen = chunkBytes - tailAfterBytes - Buffer.byteLength(utf8LineSuffix, "utf8") - 5;
+  assert.ok(fillerAfterMarkerLen > 0);
+  const utf8Line = `${utf8LinePrefix}${"p".repeat(1024)}${utf8Marker}${"q".repeat(fillerAfterMarkerLen)}${utf8LineSuffix}`;
+  const utf8PrefixLine = JSON.stringify({ type: "user", text: "prefix-before-utf8" }) + "\n";
+  const utf8Updates = createGrokSession("s_tail_utf8", utf8PrefixLine + utf8Line + tailAfterBoundary);
+  const utf8FileSize = fs.statSync(utf8Updates).size;
+  const utf8BoundaryOffset = utf8FileSize - chunkBytes;
+  const utf8FullBuf = fs.readFileSync(utf8Updates);
+  const markerOffset = utf8FullBuf.indexOf(Buffer.from(utf8Marker, "utf8"));
+  assert.ok(
+    utf8BoundaryOffset > markerOffset && utf8BoundaryOffset < markerOffset + Buffer.byteLength(utf8Marker, "utf8"),
+    "UTF-8 marker must straddle the 64 KiB chunk boundary",
+  );
+  const utf8Tail = await readTailLines(utf8Updates, 600);
+  assert.deepEqual(utf8Tail, fullFileTail(utf8Updates, 600));
+  assert.ok(utf8Tail.some((l) => l.includes(utf8Marker)));
+  assert.ok(!utf8Tail.some((l) => l.includes("\uFFFD")));
+
+  // End-to-end agenthub/history parity checks
+  const [histEmpty, histBlank, histUnder, histOver, histHuge, histUtf8] = await callAdapter(
+    path.join(rootDir, "plugins/grok-build"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: tailGrokHome },
+    [
+      ["agenthub/history", { sessionId: "grok_s_tail_empty" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_blank" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_under" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_over" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_huge_line" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_utf8" }],
+    ],
+  );
+  assert.deepEqual(histEmpty.items, []);
+  assert.deepEqual(histBlank.items, []);
+  assert.deepEqual(histUnder.items, [
+    { id: "grok_hist_1", type: "userMessage", text: "first line at offset zero" },
+    { id: "grok_hist_2", type: "agentMessage", text: "part 1 part 2" },
+  ]);
+  assert.equal(histOver.items.length, 400);
+  assert.equal(histOver.items[0].id, "grok_hist_1");
+  assert.equal(histOver.items[0].text, "u_151");
+  assert.equal(histOver.items[histOver.items.length - 1].id, "grok_hist_400");
+  assert.equal(histOver.items[histOver.items.length - 1].text, "a_749");
+  assert.equal(histHuge.items.length, 3);
+  assert.equal(histHuge.items[1].text, hugePayload);
+  assert.equal(histUtf8.items.length, 3);
+  assert.ok(histUtf8.items[1].text.includes(utf8Marker));
+  assert.ok(!histUtf8.items[1].text.includes("\uFFFD"));
+
+  // Bounded tail read, handle close in finally, and bytesRead === 0 truncation handling
+  const largeLines = [];
+  for (let i = 1; i <= 40000; i += 1) {
+    largeLines.push(JSON.stringify({ type: "text", data: `line-${i}-${"z".repeat(70)}` }));
+  }
+  const largeUpdates = createGrokSession("s_tail_large", largeLines.join("\n") + "\n");
+  const largeSize = fs.statSync(largeUpdates).size;
+  assert.ok(largeSize > 3 * 1024 * 1024);
+
+  const origOpen = fsp.open;
+  let totalBytesRead = 0;
+  let closedHandles = 0;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origRead = handle.read.bind(handle);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (...readArgs) => {
+      const res = await origRead(...readArgs);
+      totalBytesRead += res.bytesRead;
+      return res;
+    };
+    handle.close = async () => {
+      closedHandles += 1;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const largeTail = await readTailLines(largeUpdates, 600);
+    assert.equal(largeTail.length, 600);
+    assert.deepEqual(largeTail, fullFileTail(largeUpdates, 600));
+    assert.ok(
+      totalBytesRead <= 256 * 1024,
+      `Expected bounded tail read (<= 256 KiB), but read ${totalBytesRead} bytes of ${largeSize}`,
+    );
+    assert.equal(closedHandles, 1);
+  } finally {
+    fsp.open = origOpen;
+  }
+
+  // Simulated concurrent truncation (bytesRead === 0)
+  let truncClosed = false;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (buf) => ({ bytesRead: 0, buffer: buf });
+    handle.close = async () => {
+      truncClosed = true;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const truncTail = await readTailLines(underUpdates, 600);
+    assert.deepEqual(truncTail, []);
+    assert.equal(truncClosed, true);
+  } finally {
+    fsp.open = origOpen;
+  }
+
+  // Non-zero short reads (max 33 bytes per read, chunkSize = 64) with UTF-8 spanning chunk & short-read boundaries
+  const shortReadChunkSize = 64;
+  const shortReadMaxBytes = 33;
+  const shortReadLines = [
+    JSON.stringify({ type: "user", text: "short-read-01-中文边界🚀第一条消息" }),
+    JSON.stringify({ type: "text", data: "short-read-02-跨块解码测试🌟第二段内容" }),
+    JSON.stringify({ type: "end" }),
+    JSON.stringify({ type: "user", text: "short-read-04-多字节汉字🎉第三条记录" }),
+    JSON.stringify({ type: "text", data: "short-read-05-完整保留历史🔥第四段回复" }),
+    JSON.stringify({ type: "end" }),
+    JSON.stringify({ type: "user", text: "short-read-07-尾部对齐校验🧪第五条提问" }),
+    JSON.stringify({ type: "text", data: "short-read-08-最终收尾确认✅第六段总结" }),
+  ];
+  const shortReadUpdates = createGrokSession("s_tail_short_read", shortReadLines.join("\n") + "\n");
+  const shortReadFullBuf = fs.readFileSync(shortReadUpdates);
+  const shortReadSize = shortReadFullBuf.length;
+  // Verify multi-byte UTF-8 sequences actually straddle at least one 64-byte chunk boundary
+  // and at least one 33-byte short-read boundary inside a chunk.
+  let crossesChunkBoundary = false;
+  let crossesShortReadBoundary = false;
+  for (let pos = shortReadSize; pos > 0; ) {
+    const step = Math.min(shortReadChunkSize, pos);
+    pos -= step;
+    if (pos > 0 && (shortReadFullBuf[pos] & 0xc0) === 0x80) {
+      crossesChunkBoundary = true;
+    }
+    const mid = pos + shortReadMaxBytes;
+    if (step > shortReadMaxBytes && (shortReadFullBuf[mid] & 0xc0) === 0x80) {
+      crossesShortReadBoundary = true;
+    }
+  }
+  assert.ok(crossesChunkBoundary, "Short-read fixture must have UTF-8 spanning a 64-byte chunk boundary");
+  assert.ok(crossesShortReadBoundary, "Short-read fixture must have UTF-8 spanning a 33-byte short-read boundary");
+
+  let shortReadCalls = 0;
+  let shortReadClosed = 0;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origRead = handle.read.bind(handle);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (buf, offset, length, position) => {
+      shortReadCalls += 1;
+      const capped = Math.min(length, shortReadMaxBytes);
+      return origRead(buf, offset, capped, position);
+    };
+    handle.close = async () => {
+      shortReadClosed += 1;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const shortAll = await readTailLines(shortReadUpdates, 600, shortReadChunkSize);
+    const expectedAll = fullFileTail(shortReadUpdates, 600);
+    assert.equal(shortAll.length, expectedAll.length);
+    for (let i = 0; i < expectedAll.length; i += 1) {
+      assert.equal(shortAll[i], expectedAll[i], `Short-read line ${i} mismatch`);
+      assert.ok(!shortAll[i].includes("\uFFFD"), `Short-read line ${i} contains replacement char`);
+      assert.doesNotThrow(() => JSON.parse(shortAll[i]), `Short-read line ${i} must remain valid JSON`);
+    }
+
+    const shortLast5 = await readTailLines(shortReadUpdates, 5, shortReadChunkSize);
+    const expectedLast5 = fullFileTail(shortReadUpdates, 5);
+    assert.deepEqual(shortLast5, expectedLast5);
+    assert.ok(
+      shortReadCalls > Math.ceil(shortReadSize / shortReadChunkSize),
+      "Expected multiple short read() calls per chunk",
+    );
+    assert.equal(shortReadClosed, 2);
+  } finally {
+    fsp.open = origOpen;
+  }
+
+  // Simulated mid-chunk concurrent truncation after a tail chunk was already collected:
+  // must not concatenate across the missing byte gap.
+  let midTruncClosed = false;
+  let midTruncCalls = 0;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origRead = handle.read.bind(handle);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (buf, offset, length, position) => {
+      midTruncCalls += 1;
+      if (midTruncCalls === 1) {
+        return origRead(buf, offset, length, position);
+      }
+      if (midTruncCalls === 2) {
+        return origRead(buf, offset, Math.min(length, 20), position);
+      }
+      return { bytesRead: 0, buffer: buf };
+    };
+    handle.close = async () => {
+      midTruncClosed = true;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const midTruncTail = await readTailLines(shortReadUpdates, 600, shortReadChunkSize);
+    const expectedFirstChunkOnly = shortReadFullBuf
+      .subarray(shortReadSize - shortReadChunkSize)
+      .toString("utf8")
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.deepEqual(midTruncTail, expectedFirstChunkOnly);
+    assert.equal(midTruncClosed, true);
+  } finally {
+    fsp.open = origOpen;
+  }
+  console.log("PASS: grok_build async tail history regression tests");
 
   // 3. Gemini CLI synthetic fixture
   const gemProjDir = path.join(tmpHome, ".gemini", "tmp", "hash1");
@@ -1201,9 +1503,9 @@ process.stdin.on("end", () => {
 
   // 4e. Sanitized CLI failure diagnostics: raw stderr must never leak into JSON-RPC errors
   const fakeFailingPiScript = path.join(fakePiDir, "fake-pi-failing.mjs");
-  const syntheticEmail = "synth-owner-42@example.invalid";
-  const syntheticPath = "/home/synth-user/.pi/private/credentials-99.json";
-  const syntheticMarker = "PI_PRIVATE_DIAG_TOKEN_73915";
+  const piSyntheticEmail = "synth-owner-42@example.invalid";
+  const piSyntheticPath = "/home/synth-user/.pi/private/credentials-99.json";
+  const piSyntheticMarker = "PI_PRIVATE_DIAG_TOKEN_73915";
   fs.writeFileSync(
     fakeFailingPiScript,
     `#!/usr/bin/env node
@@ -1239,11 +1541,11 @@ process.stdin.on("data", (chunk) => {
         const mode = String(cmd.message || "");
         if (mode.includes("AUTH_FAIL")) {
           process.stderr.write(
-            "Authentication failed for ${syntheticEmail} using ${syntheticPath} (${syntheticMarker})\\n",
+            "Authentication failed for ${piSyntheticEmail} using ${piSyntheticPath} (${piSyntheticMarker})\\n",
           );
         } else {
           process.stderr.write(
-            "Internal crash for ${syntheticEmail} at ${syntheticPath} token=${syntheticMarker}\\n",
+            "Internal crash for ${piSyntheticEmail} at ${piSyntheticPath} token=${piSyntheticMarker}\\n",
           );
         }
         process.exit(2);
@@ -1279,9 +1581,9 @@ process.stdin.on("data", (chunk) => {
     });
     assert.equal(authErrResp.error?.code, -32000);
     const serializedAuthErr = JSON.stringify(authErrResp);
-    assert.ok(!serializedAuthErr.includes(syntheticEmail), "Raw stderr email leaked into JSON-RPC error");
-    assert.ok(!serializedAuthErr.includes(syntheticPath), "Raw stderr path leaked into JSON-RPC error");
-    assert.ok(!serializedAuthErr.includes(syntheticMarker), "Raw stderr private marker leaked into JSON-RPC error");
+    assert.ok(!serializedAuthErr.includes(piSyntheticEmail), "Raw stderr email leaked into JSON-RPC error");
+    assert.ok(!serializedAuthErr.includes(piSyntheticPath), "Raw stderr path leaked into JSON-RPC error");
+    assert.ok(!serializedAuthErr.includes(piSyntheticMarker), "Raw stderr private marker leaked into JSON-RPC error");
     assert.match(authErrResp.error.message, /exited with code 2/i);
     assert.match(authErrResp.error.message, /authentication error/i);
 
@@ -1292,9 +1594,9 @@ process.stdin.on("data", (chunk) => {
     });
     assert.equal(genericErrResp.error?.code, -32000);
     const serializedGenericErr = JSON.stringify(genericErrResp);
-    assert.ok(!serializedGenericErr.includes(syntheticEmail), "Raw stderr email leaked into generic JSON-RPC error");
-    assert.ok(!serializedGenericErr.includes(syntheticPath), "Raw stderr path leaked into generic JSON-RPC error");
-    assert.ok(!serializedGenericErr.includes(syntheticMarker), "Raw stderr marker leaked into generic JSON-RPC error");
+    assert.ok(!serializedGenericErr.includes(piSyntheticEmail), "Raw stderr email leaked into generic JSON-RPC error");
+    assert.ok(!serializedGenericErr.includes(piSyntheticPath), "Raw stderr path leaked into generic JSON-RPC error");
+    assert.ok(!serializedGenericErr.includes(piSyntheticMarker), "Raw stderr marker leaked into generic JSON-RPC error");
     assert.match(genericErrResp.error.message, /exited with code 2/i);
     assert.match(genericErrResp.error.message, /process exit error/i);
   } finally {
@@ -1345,7 +1647,764 @@ process.stdin.on("data", (chunk) => {
   }
   console.log("PASS: Windows .cmd npm shim resolver tests");
 
-  // 5. DSH ACP (dsh_acp) isolated fake-CLI tests
+  // 5. Qoder CLI plugin tests (isolated fake CLI, missing CLI, offline history, security, Windows shim)
+  const qoderEntry = registry.plugins.find((p) => p.id === "qoder_cli");
+  assert.ok(qoderEntry, "qoder_cli must be registered in registry.json");
+  assert.equal(qoderEntry.session_prefix, "qoder_");
+  assert.equal(qoderEntry.capabilities?.discover, true);
+  assert.equal(qoderEntry.capabilities?.history, true);
+  assert.equal(qoderEntry.capabilities?.launch, true);
+  assert.equal(qoderEntry.capabilities?.resume, true);
+  assert.equal(qoderEntry.capabilities?.approvals, true);
+  assert.equal(qoderEntry.capabilities?.models, false);
+  const allPrefixes = registry.plugins.map((p) => p.session_prefix);
+  assert.equal(new Set(allPrefixes).size, allPrefixes.length, "session_prefix values must be unique");
+
+  const {
+    discoverQoderBinary,
+    resolveQoderConfigDir,
+    resolveSpawnSpec: resolveQoderSpawn,
+  } = await import(pathToFileURL(path.join(rootDir, "plugins/qoder-cli/adapter.mjs")).href);
+
+  // 5a. Config root precedence & binary preference (qodercli > qoder)
+  assert.equal(
+    resolveQoderConfigDir({ QODER_CONFIG_DIR: "/custom/qoder", QODER_CLI_HOME: "/cli-home", HOME: "/home/u" }),
+    path.resolve("/custom/qoder"),
+  );
+  assert.equal(
+    resolveQoderConfigDir({ QODER_CLI_HOME: "/cli-home", HOME: "/home/u" }),
+    path.join(path.resolve("/cli-home"), ".qoder"),
+  );
+  assert.equal(
+    resolveQoderConfigDir({ HOME: "/home/u" }),
+    path.join("/home/u", ".qoder"),
+  );
+
+  const binPrefDir = path.join(tmpHome, "qoder-bin-pref");
+  fs.mkdirSync(binPrefDir, { recursive: true });
+  const qoderFallbackBin = path.join(binPrefDir, "qoder");
+  const qoderCliPreferredBin = path.join(binPrefDir, "qodercli");
+  fs.writeFileSync(qoderFallbackBin, "#!/bin/sh\necho fallback\n");
+  assert.equal(
+    discoverQoderBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: binPrefDir }, "linux"),
+    qoderFallbackBin,
+  );
+  fs.writeFileSync(qoderCliPreferredBin, "#!/bin/sh\necho preferred\n");
+  assert.equal(
+    discoverQoderBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: binPrefDir }, "linux"),
+    qoderCliPreferredBin,
+  );
+
+  // 5b. Missing CLI probe & session/new error handling
+  const emptyHome = path.join(tmpHome, "qoder-empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  const missingCliResps = await callAdapterRaw(
+    path.join(rootDir, "plugins/qoder-cli"),
+    { HOME: emptyHome, USERPROFILE: emptyHome, PATH: "", QODER_BINARY: "" },
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["agenthub/probe", {}],
+      ["session/new", { cwd: emptyHome }],
+    ],
+  );
+  assert.equal(missingCliResps[0].result?.protocolVersion, 1);
+  assert.equal(missingCliResps[1].result?.available, false);
+  assert.equal(missingCliResps[1].result?.binary_path, null);
+  assert.match(String(missingCliResps[1].result?.error || ""), /@qoder-ai\/qodercli/);
+  assert.equal(missingCliResps[2].error?.code, -32000);
+  assert.match(String(missingCliResps[2].error?.message || ""), /@qoder-ai\/qodercli/);
+
+  // 5c. Offline discover & history with space-and-CJK cwd, title precedence, and traversal rejection
+  const qoderConfigDir = path.join(tmpHome, "qoder-cfg");
+  const cjkWorkspace = path.join(tmpHome, "测试 项目", "my workspace");
+  fs.mkdirSync(cjkWorkspace, { recursive: true });
+  const qoderProjDir = path.join(qoderConfigDir, "projects", "-tmp-------my-workspace");
+  fs.mkdirSync(qoderProjDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_custom.jsonl"),
+    [
+      JSON.stringify({
+        type: "user",
+        sessionId: "qsess_custom",
+        cwd: cjkWorkspace,
+        timestamp: "2026-12-26T10:00:00.000Z",
+        message: { role: "user", content: "first user prompt" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        sessionId: "qsess_custom",
+        cwd: cjkWorkspace,
+        timestamp: "2026-12-26T10:00:05.000Z",
+        message: {
+          role: "assistant",
+          model: "qoder-pro",
+          usage: { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 10 },
+          content: [
+            { type: "thinking", thinking: "checking files" },
+            { type: "tool_use", id: "tu_1", name: "read_file", input: { path: "README.md" } },
+            { type: "text", text: "Done inspecting." },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        sessionId: "qsess_custom",
+        cwd: cjkWorkspace,
+        timestamp: "2026-12-26T10:00:06.000Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu_1", content: "file content ok" }],
+        },
+      }),
+      JSON.stringify({ type: "summary", summary: "Summary Title" }),
+      JSON.stringify({ type: "last-prompt", lastPrompt: "Last Prompt Title" }),
+      JSON.stringify({ type: "ai-title", aiTitle: "AI Title" }),
+      JSON.stringify({ type: "custom-title", customTitle: "Custom Title" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_ai.jsonl"),
+    [
+      JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T09:00:00.000Z", content: "u2" }),
+      JSON.stringify({ summary: "Summary 2", lastPrompt: "Last 2", aiTitle: "AI 2" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_last.jsonl"),
+    [
+      JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T08:00:00.000Z", content: "u3" }),
+      JSON.stringify({ summary: "Summary 3", lastPrompt: "Last 3" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_summary.jsonl"),
+    [
+      JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T07:00:00.000Z", content: "u4" }),
+      JSON.stringify({ summary: "Summary 4" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_first.jsonl"),
+    JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T06:00:00.000Z", content: "First User Fallback" }) + "\n",
+  );
+
+  // Outside canary file + symlink escape attempt
+  const qoderOutsideFile = path.join(tmpHome, "outside-qoder.jsonl");
+  fs.writeFileSync(
+    qoderOutsideFile,
+    JSON.stringify({ type: "user", cwd: "/canary/outside", content: "CANARY_QODER_ESCAPE" }) + "\n",
+  );
+  const qoderSymlinkFile = path.join(qoderProjDir, "sym_escape.jsonl");
+  let qoderSymlinkCreated = false;
+  try {
+    fs.symlinkSync(qoderOutsideFile, qoderSymlinkFile);
+    qoderSymlinkCreated = true;
+  } catch {
+    // Symlinks may require elevated privileges on Windows
+  }
+
+  const qoderOfflineReqs = [
+    ["agenthub/discover", {}],
+    ["agenthub/history", { sessionId: "qoder_qsess_custom" }],
+    ["agenthub/history", { sessionId: "qoder_../../../outside-qoder" }],
+    ["agenthub/history", { sessionId: "../outside-qoder" }],
+    ["agenthub/history", { sessionId: "qoder_-flag" }],
+    ["session/load", { sessionId: "qoder_../../../outside-qoder" }],
+    ["session/prompt", { sessionId: "qoder_-flag", prompt: [{ type: "text", text: "hi" }] }],
+  ];
+  if (qoderSymlinkCreated) {
+    qoderOfflineReqs.push(["agenthub/history", { sessionId: "qoder_sym_escape" }]);
+  }
+  const qoderOfflineResps = await callAdapterRaw(
+    path.join(rootDir, "plugins/qoder-cli"),
+    { HOME: emptyHome, USERPROFILE: emptyHome, PATH: "", QODER_CONFIG_DIR: qoderConfigDir },
+    qoderOfflineReqs,
+  );
+  const qDiscSessions = qoderOfflineResps[0].result?.sessions || [];
+  assert.equal(qDiscSessions.length, 5);
+  assert.equal(qDiscSessions.some((s) => s.id === "qoder_sym_escape"), false);
+  const byId = new Map(qDiscSessions.map((s) => [s.id, s]));
+  assert.equal(byId.get("qoder_qsess_custom")?.cwd, cjkWorkspace);
+  assert.equal(byId.get("qoder_qsess_custom")?.title, "Custom Title");
+  assert.equal(byId.get("qoder_qsess_custom")?.model, "qoder-pro");
+  assert.equal(byId.get("qoder_qsess_custom")?.total_tokens, 140);
+  assert.equal(byId.get("qoder_qsess_ai")?.title, "AI 2");
+  assert.equal(byId.get("qoder_qsess_last")?.title, "Last 3");
+  assert.equal(byId.get("qoder_qsess_summary")?.title, "Summary 4");
+  assert.equal(byId.get("qoder_qsess_first")?.title, "First User Fallback");
+
+  const qHistItems = qoderOfflineResps[1].result?.items || [];
+  assert.deepEqual(
+    qHistItems.map((i) => i.type),
+    ["userMessage", "thinking", "commandExecution", "agentMessage"],
+  );
+  assert.equal(qHistItems[0].text, "first user prompt");
+  assert.equal(qHistItems[1].text, "checking files");
+  assert.equal(qHistItems[2].command, "read_file");
+  assert.equal(qHistItems[2].output, "file content ok");
+  assert.equal(qHistItems[3].text, "Done inspecting.");
+  assert.deepEqual(qoderOfflineResps[2].result?.items, []);
+  assert.deepEqual(qoderOfflineResps[3].result?.items, []);
+  assert.deepEqual(qoderOfflineResps[4].result?.items, []);
+  assert.equal(qoderOfflineResps[5].error?.code, -32602);
+  assert.equal(qoderOfflineResps[6].error?.code, -32602);
+  if (qoderSymlinkCreated) {
+    assert.deepEqual(qoderOfflineResps[7].result?.items, []);
+  }
+
+  // 5d. Isolated fake CLI ACP lifecycle: integer protocolVersion 1, two-turn streaming, approvals, resume, cancel
+  const fakeQoderBin = path.join(tmpHome, "fake-qodercli.mjs");
+  fs.writeFileSync(
+    fakeQoderBin,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+
+if (process.argv.includes("--version")) {
+  process.stdout.write("1.2.6-fake\\n");
+  process.exit(0);
+}
+if (!process.argv.includes("--acp")) {
+  process.stderr.write("expected --acp\\n");
+  process.exit(2);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let initialized = false;
+let turnCount = 0;
+let pendingPerm = null;
+let pendingCancelPrompt = null;
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    if (pendingPerm && msg.id === pendingPerm.permId) {
+      const done = pendingPerm;
+      pendingPerm = null;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: done.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "turn1 approved:" + String(msg.result?.outcome?.outcome || "ok") },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: done.promptReqId, result: { stopReason: "end_turn" } });
+    }
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    if (typeof msg.params?.protocolVersion !== "number" || !Number.isInteger(msg.params.protocolVersion) || msg.params.protocolVersion !== 1) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "protocolVersion must be integer 1" } });
+      return;
+    }
+    initialized = true;
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+
+  if (!initialized) {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "not initialized" } });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "native_sess_1", cwd: msg.params?.cwd || "" } });
+    return;
+  }
+
+  if (msg.method === "session/load") {
+    if (String(msg.params?.sessionId || "").startsWith("qoder_")) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "expected unprefixed native sessionId" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, cwd: msg.params.cwd } });
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    if (String(msg.params?.sessionId || "").startsWith("qoder_")) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "expected unprefixed native sessionId" } });
+      return;
+    }
+    turnCount += 1;
+    const sid = msg.params.sessionId;
+    if (turnCount === 1) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking turn 1" } } },
+      });
+      pendingPerm = { permId: "child_perm_1", promptReqId: msg.id, sessionId: sid };
+      send({
+        jsonrpc: "2.0",
+        id: "child_perm_1",
+        method: "session/request_permission",
+        params: { sessionId: sid, toolCall: { toolCallId: "tc1", title: "run check" } },
+      });
+      return;
+    }
+    if (turnCount === 2) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn2 streamed reply" } } },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    pendingCancelPrompt = { promptReqId: msg.id, sessionId: sid };
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "turn3_waiting_cancel" } } },
+    });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    if (pendingCancelPrompt && msg.params?.sessionId === pendingCancelPrompt.sessionId) {
+      const done = pendingCancelPrompt;
+      pendingCancelPrompt = null;
+      send({ jsonrpc: "2.0", id: done.promptReqId, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  // Interactive client for fake Qoder CLI lifecycle verification
+  const qAdapter = spawn(process.execPath, ["adapter.mjs"], {
+    cwd: path.join(rootDir, "plugins/qoder-cli"),
+    env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome, QODER_BINARY: fakeQoderBin },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const qRl = readline.createInterface({ input: qAdapter.stdout, crlfDelay: Infinity });
+    const qPending = new Map();
+    const qUpdates = [];
+    const qPermRequests = [];
+    let qNextId = 1;
+    let onTurn3Started = null;
+
+    qRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && qPending.has(msg.id)) {
+        const p = qPending.get(msg.id);
+        qPending.delete(msg.id);
+        p.resolve(msg);
+      } else if (msg.method === "session/update") {
+        qUpdates.push(msg.params);
+        if (msg.params?.update?.content?.text === "turn3_waiting_cancel" && onTurn3Started) {
+          const cb = onTurn3Started;
+          onTurn3Started = null;
+          cb();
+        }
+      } else if (msg.method === "session/request_permission") {
+        qPermRequests.push(msg);
+        qAdapter.stdin.write(
+          JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } }) + "\n",
+        );
+      }
+    });
+
+    const qRpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = qNextId++;
+        qPending.set(id, { resolve });
+        qAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const qProbeResp = await qRpc("agenthub/probe", {});
+    assert.equal(qProbeResp.result?.available, true);
+    assert.equal(qProbeResp.result?.version, "1.2.6-fake");
+
+    const qNewResp = await qRpc("session/new", { cwd: cjkWorkspace });
+    assert.equal(qNewResp.result?.sessionId, "qoder_native_sess_1");
+    assert.equal(qNewResp.result?.cwd, cjkWorkspace);
+
+    const qTurn1 = await qRpc("session/prompt", {
+      sessionId: "qoder_native_sess_1",
+      prompt: [{ type: "text", text: "hello turn 1" }],
+    });
+    assert.equal(qTurn1.result?.stopReason, "end_turn");
+    assert.equal(qPermRequests.length, 1);
+    assert.equal(qPermRequests[0].params?.sessionId, "qoder_native_sess_1");
+
+    const qTurn2 = await qRpc("session/prompt", {
+      sessionId: "qoder_native_sess_1",
+      prompt: [{ type: "text", text: "hello turn 2" }],
+    });
+    assert.equal(qTurn2.result?.stopReason, "end_turn");
+    assert.ok(qUpdates.some((u) => u.sessionId === "qoder_native_sess_1" && u.update?.content?.text === "turn1 approved:selected"));
+    assert.ok(qUpdates.some((u) => u.sessionId === "qoder_native_sess_1" && u.update?.content?.text === "turn2 streamed reply"));
+
+    const qLoadResp = await qRpc("session/load", { sessionId: "qoder_native_sess_1", cwd: cjkWorkspace });
+    assert.equal(qLoadResp.result?.sessionId, "qoder_native_sess_1");
+
+    const turn3StartedPromise = new Promise((resolve) => {
+      onTurn3Started = resolve;
+    });
+    const turn3Promise = qRpc("session/prompt", {
+      sessionId: "qoder_native_sess_1",
+      prompt: [{ type: "text", text: "long running turn 3" }],
+    });
+    await turn3StartedPromise;
+    qAdapter.stdin.write(
+      JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "qoder_native_sess_1" } }) + "\n",
+    );
+    const qTurn3 = await turn3Promise;
+    assert.equal(qTurn3.result?.stopReason, "cancelled");
+  } finally {
+    qAdapter.kill();
+  }
+
+  // 5e. Windows .cmd npm shim resolution & execution in a space-and-CJK path (without shell: true)
+  const cjkShimDir = path.join(tmpHome, "测试 目录", "npm shims");
+  const qoderShimTargetDir = path.join(cjkShimDir, "node_modules", "@qoder-ai", "qodercli", "bundle");
+  fs.mkdirSync(qoderShimTargetDir, { recursive: true });
+  const qoderJsTarget = path.join(qoderShimTargetDir, "qodercli.js");
+  fs.writeFileSync(
+    qoderJsTarget,
+    'process.stdout.write(JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + "\\n");\n',
+  );
+  const qoderCmdShim = path.join(cjkShimDir, "qodercli.cmd");
+  fs.writeFileSync(
+    qoderCmdShim,
+    '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@qoder-ai\\qodercli\\bundle\\qodercli.js" %*\r\n',
+  );
+  const resolvedQoder = resolveQoderSpawn(qoderCmdShim, ["--acp", "参数 空格"], "win32");
+  assert.equal(resolvedQoder.command, process.execPath);
+  assert.deepEqual(resolvedQoder.args, [qoderJsTarget, "--acp", "参数 空格"]);
+  assert.equal(resolvedQoder.options.windowsHide, true);
+  assert.equal(resolvedQoder.options.shell, undefined);
+
+  const shimExec = spawnSync(resolvedQoder.command, resolvedQoder.args, {
+    cwd: cjkWorkspace,
+    encoding: "utf8",
+    ...resolvedQoder.options,
+  });
+  assert.equal(shimExec.status, 0);
+  const shimOut = JSON.parse(shimExec.stdout.trim());
+  assert.equal(fs.realpathSync(shimOut.cwd), fs.realpathSync(cjkWorkspace));
+  assert.deepEqual(shimOut.args, ["--acp", "参数 空格"]);
+
+  const unresolvableCmd = path.join(cjkShimDir, "plain.cmd");
+  fs.writeFileSync(unresolvableCmd, "@echo off\r\nmybin.exe %*\r\n");
+  assert.throws(() => resolveQoderSpawn(unresolvableCmd, ["--acp"], "win32"));
+
+  // 5f. Child stderr redaction & exit-reason differentiation regression test
+  const syntheticEmail = "synthetic.user@example.invalid";
+  const syntheticNote = "PRIVATE_LOCAL_NOTE_94821";
+  const crashCounterFile = path.join(tmpHome, "qoder-crash-count.txt");
+  const crashingQoderBin = path.join(tmpHome, "crashing-qodercli.mjs");
+  fs.writeFileSync(
+    crashingQoderBin,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    const countFile = process.env.QODER_CRASH_COUNTER;
+    const attempt = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8").trim()) + 1 : 1;
+    fs.writeFileSync(countFile, String(attempt));
+    process.stderr.write("diag email=${syntheticEmail} note=${syntheticNote}\\n");
+    if (attempt === 1) {
+      process.exit(1);
+    }
+    if (attempt === 2) {
+      process.exit(0);
+    }
+    process.kill(process.pid, "SIGTERM");
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const crashReqs = [
+    { jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: cjkWorkspace } },
+    { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: cjkWorkspace } },
+    ...(process.platform !== "win32"
+      ? [{ jsonrpc: "2.0", id: 3, method: "session/new", params: { cwd: cjkWorkspace } }]
+      : []),
+  ];
+  const crashAdapter = spawn(process.execPath, ["adapter.mjs"], {
+    cwd: path.join(rootDir, "plugins/qoder-cli"),
+    env: {
+      ...process.env,
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      QODER_BINARY: crashingQoderBin,
+      QODER_CRASH_COUNTER: crashCounterFile,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const cRl = readline.createInterface({ input: crashAdapter.stdout, crlfDelay: Infinity });
+    const cPending = new Map();
+    cRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && cPending.has(msg.id)) {
+        const p = cPending.get(msg.id);
+        cPending.delete(msg.id);
+        p.resolve(msg);
+      }
+    });
+    const sendCrashReq = (req) =>
+      new Promise((resolve) => {
+        cPending.set(req.id, { resolve });
+        crashAdapter.stdin.write(JSON.stringify(req) + "\n");
+      });
+
+    const exit1Resp = await sendCrashReq(crashReqs[0]);
+    assert.equal(exit1Resp.error?.code, -32000);
+    assert.match(exit1Resp.error?.message || "", /qoder_acp_exited \(code=1\)/);
+    assert.match(exit1Resp.error?.message || "", /qodercli --acp/i);
+    assert.ok(!JSON.stringify(exit1Resp).includes(syntheticEmail), "stderr synthetic email must not leak into JSON-RPC error");
+    assert.ok(!JSON.stringify(exit1Resp).includes(syntheticNote), "stderr synthetic private note must not leak into JSON-RPC error");
+
+    const exit0Resp = await sendCrashReq(crashReqs[1]);
+    assert.equal(exit0Resp.error?.code, -32000);
+    assert.match(exit0Resp.error?.message || "", /qoder_acp_closed \(code=0\)/);
+    assert.notEqual(exit0Resp.error?.message, exit1Resp.error?.message);
+    assert.ok(!JSON.stringify(exit0Resp).includes(syntheticEmail));
+    assert.ok(!JSON.stringify(exit0Resp).includes(syntheticNote));
+
+    if (process.platform !== "win32") {
+      const sigTermResp = await sendCrashReq(crashReqs[2]);
+      assert.equal(sigTermResp.error?.code, -32000);
+      assert.match(sigTermResp.error?.message || "", /qoder_acp_terminated \(signal=SIGTERM\)/);
+      assert.notEqual(sigTermResp.error?.message, exit1Resp.error?.message);
+      assert.notEqual(sigTermResp.error?.message, exit0Resp.error?.message);
+      assert.ok(!JSON.stringify(sigTermResp).includes(syntheticEmail));
+      assert.ok(!JSON.stringify(sigTermResp).includes(syntheticNote));
+    }
+  } finally {
+    crashAdapter.kill();
+  }
+
+  // 5g. Immediate same-batch cancel, in-flight cancel, and next-turn recovery regression test
+  const cancelEventLog = path.join(tmpHome, "qoder-cancel-events.jsonl");
+  const cancelFakeBin = path.join(tmpHome, "cancel-qodercli.mjs");
+  fs.writeFileSync(
+    cancelFakeBin,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const logFile = process.env.QODER_CANCEL_LOG;
+const record = (entry) => fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let activePrompt = null;
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "cancel_sess_1", cwd: msg.params?.cwd || "" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    record({ method: "session/prompt", sessionId: msg.params?.sessionId || "", text });
+    if (text === "inflight_cancelled_prompt") {
+      activePrompt = { id: msg.id, sessionId: msg.params.sessionId };
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "inflight_started" } },
+        },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply:" + text } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    record({ method: "session/cancel", sessionId: msg.params?.sessionId || "" });
+    if (activePrompt && msg.params?.sessionId === activePrompt.sessionId) {
+      const done = activePrompt;
+      activePrompt = null;
+      send({ jsonrpc: "2.0", id: done.id, result: { stopReason: "cancelled" } });
+    }
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const cancelAdapter = spawn(process.execPath, ["adapter.mjs"], {
+    cwd: path.join(rootDir, "plugins/qoder-cli"),
+    env: {
+      ...process.env,
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      QODER_BINARY: cancelFakeBin,
+      QODER_CANCEL_LOG: cancelEventLog,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const kRl = readline.createInterface({ input: cancelAdapter.stdout, crlfDelay: Infinity });
+    const kPending = new Map();
+    const kUpdates = [];
+    let kNextId = 1;
+    let onInflightStarted = null;
+
+    kRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && kPending.has(msg.id)) {
+        const p = kPending.get(msg.id);
+        kPending.delete(msg.id);
+        p.resolve(msg);
+      } else if (msg.method === "session/update") {
+        kUpdates.push(msg.params);
+        if (msg.params?.update?.content?.text === "inflight_started" && onInflightStarted) {
+          const cb = onInflightStarted;
+          onInflightStarted = null;
+          cb();
+        }
+      }
+    });
+
+    const kRpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = kNextId++;
+        kPending.set(id, { resolve });
+        cancelAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const readCancelLog = () => {
+      if (!fs.existsSync(cancelEventLog)) return [];
+      return fs
+        .readFileSync(cancelEventLog, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    };
+
+    const kNew = await kRpc("session/new", { cwd: cjkWorkspace });
+    assert.equal(kNew.result?.sessionId, "qoder_cancel_sess_1");
+
+    // 1) Same-batch two-line write: session/prompt request + session/cancel notification (no id)
+    const batchPromptId = kNextId++;
+    const batchPromptPromise = new Promise((resolve) => {
+      kPending.set(batchPromptId, { resolve });
+    });
+    cancelAdapter.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: batchPromptId,
+        method: "session/prompt",
+        params: {
+          sessionId: "qoder_cancel_sess_1",
+          prompt: [{ type: "text", text: "batch_cancelled_prompt" }],
+        },
+      }) +
+        "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: "qoder_cancel_sess_1" },
+        }) +
+        "\n",
+    );
+    const batchResp = await batchPromptPromise;
+    assert.equal(batchResp.result?.stopReason, "cancelled");
+    assert.deepEqual(
+      readCancelLog(),
+      [],
+      "same-batch cancelled prompt must not dispatch session/prompt or session/cancel to child CLI",
+    );
+
+    // 2) In-flight cancel: prompt is dispatched to child CLI, then cancelled while running
+    const inflightStarted = new Promise((resolve) => {
+      onInflightStarted = resolve;
+    });
+    const inflightPromise = kRpc("session/prompt", {
+      sessionId: "qoder_cancel_sess_1",
+      prompt: [{ type: "text", text: "inflight_cancelled_prompt" }],
+    });
+    await inflightStarted;
+    cancelAdapter.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "qoder_cancel_sess_1" },
+      }) + "\n",
+    );
+    const inflightResp = await inflightPromise;
+    assert.equal(inflightResp.result?.stopReason, "cancelled");
+
+    // 3) Next turn after both cancellations executes normally
+    const nextTurnResp = await kRpc("session/prompt", {
+      sessionId: "qoder_cancel_sess_1",
+      prompt: [{ type: "text", text: "followup_normal_prompt" }],
+    });
+    assert.equal(nextTurnResp.result?.stopReason, "end_turn");
+    assert.ok(
+      kUpdates.some(
+        (u) => u.sessionId === "qoder_cancel_sess_1" && u.update?.content?.text === "reply:followup_normal_prompt",
+      ),
+    );
+
+    const finalEvents = readCancelLog();
+    assert.deepEqual(finalEvents, [
+      { method: "session/prompt", sessionId: "cancel_sess_1", text: "inflight_cancelled_prompt" },
+      { method: "session/cancel", sessionId: "cancel_sess_1" },
+      { method: "session/prompt", sessionId: "cancel_sess_1", text: "followup_normal_prompt" },
+    ]);
+  } finally {
+    cancelAdapter.kill();
+  }
+  console.log("PASS: qoder_cli ACP plugin fixture, lifecycle & Windows shim tests");
+
+  // 6. DSH ACP (dsh_acp) isolated fake-CLI tests
   const dshEntry = registry.plugins.find((p) => p.id === "dsh_acp");
   assert.ok(dshEntry, "Missing dsh_acp entry in registry.json");
   assert.equal(dshEntry.session_prefix, "dshacp_");
@@ -1968,7 +3027,7 @@ process.stdin.on("data", (chunk) => {
   }
   console.log("PASS: dsh_acp cancel during delayed prompt preparation test");
 
-  // 5. Child process & probe diagnostics hardening tests
+  // 7. Child process & probe diagnostics hardening tests
   const diagDir = path.join(tmpHome, "diag-fixtures");
   fs.mkdirSync(diagDir, { recursive: true });
   const missingGeminiPath = path.join(diagDir, "missing-gemini-bin");
