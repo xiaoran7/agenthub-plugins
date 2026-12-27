@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -67,12 +68,13 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
     );
   }
 
-  // 4b. Missing binary probe check
+  // 4b. Explicit OPENHANDS_BINARY override diagnostics (missing path, directory, and unset fallback)
+  const ohMissingPath = path.join(tmpHome, "does-not-exist-openhands");
   const ohMissingEnv = {
     HOME: tmpHome,
     USERPROFILE: tmpHome,
     PATH: "",
-    OPENHANDS_BINARY: path.join(tmpHome, "does-not-exist-openhands"),
+    OPENHANDS_BINARY: ohMissingPath,
   };
   const [ohInitMissing, ohProbeMissing] = await callAdapter(ohPluginDir, ohMissingEnv, [
     ["initialize", { protocolVersion: 1 }],
@@ -81,7 +83,32 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.equal(ohInitMissing.protocolVersion, 1);
   assert.equal(ohProbeMissing.available, false);
   assert.equal(ohProbeMissing.binary_path, null);
-  assert.ok(typeof ohProbeMissing.error === "string" && ohProbeMissing.error.length > 0);
+  assert.equal(ohProbeMissing.version, null);
+  assert.ok(ohProbeMissing.error.includes("OPENHANDS_BINARY"));
+  assert.ok(ohProbeMissing.error.includes(ohMissingPath));
+
+  const ohOverrideDir = path.join(tmpHome, "oh-override-dir");
+  fs.mkdirSync(ohOverrideDir, { recursive: true });
+  const [ohProbeDirOverride] = await callAdapter(
+    ohPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", OPENHANDS_BINARY: ohOverrideDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ohProbeDirOverride.available, false);
+  assert.equal(ohProbeDirOverride.binary_path, null);
+  assert.equal(ohProbeDirOverride.version, null);
+  assert.ok(ohProbeDirOverride.error.includes("OPENHANDS_BINARY"));
+  assert.ok(ohProbeDirOverride.error.includes(ohOverrideDir));
+
+  const [ohProbeUnsetMissing] = await callAdapter(
+    ohPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", OPENHANDS_BINARY: "" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ohProbeUnsetMissing.available, false);
+  assert.equal(ohProbeUnsetMissing.binary_path, null);
+  assert.equal(ohProbeUnsetMissing.version, null);
+  assert.match(ohProbeUnsetMissing.error || "", /openhands CLI not found/i);
 
   // 4c. Local persistence discover / history / models + malformed & symlink rejection
   const ohPersistDir = path.join(tmpHome, ".openhands");
@@ -214,6 +241,9 @@ const rejectDupInit = process.env.FAKE_REJECT_DUP_INIT === "1";
 const failFirstInit = process.env.FAKE_FAIL_FIRST_INIT === "1";
 const multiSession = process.env.FAKE_MULTI_SESSION === "1";
 const cancelMode = process.env.FAKE_CANCEL_MODE === "1";
+const hangInitOnceFile = process.env.FAKE_HANG_INIT_ONCE_FILE || "";
+const hangSetMode = process.env.FAKE_HANG_SET_MODE === "1";
+const manualPermMode = process.env.FAKE_MANUAL_PERM_MODE === "1";
 const logFile = process.env.FAKE_LOG_FILE || "";
 let initCount = 0;
 let initSucceeded = false;
@@ -222,6 +252,9 @@ let sessionSeq = 0;
 let turnCount = 0;
 let pendingTurn2 = null;
 let pendingPerm = null;
+const pendingPermsById = new Map();
+const pendingPromptsBySession = new Map();
+let permCounter = 0;
 
 function logEvent(obj) {
   if (logFile) {
@@ -238,6 +271,15 @@ rl.on("line", (line) => {
   const t = line.trim();
   if (!t.startsWith("{")) return;
   const msg = JSON.parse(t);
+
+  if (msg.id !== undefined && msg.method === undefined && pendingPermsById.has(msg.id)) {
+    const entry = pendingPermsById.get(msg.id);
+    pendingPermsById.delete(msg.id);
+    pendingPromptsBySession.delete(entry.sessionId);
+    logEvent({ method: "permission_reply", sessionId: entry.sessionId, permId: msg.id });
+    send({ jsonrpc: "2.0", id: entry.promptReqId, result: { stopReason: "end_turn" } });
+    return;
+  }
 
   if (msg.id !== undefined && msg.method === undefined && pendingPerm && msg.id === pendingPerm.permId) {
     const { promptReqId, sessionId } = pendingPerm;
@@ -286,6 +328,18 @@ rl.on("line", (line) => {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "duplicate initialize" } });
       return;
     }
+    if (hangInitOnceFile) {
+      let hungOnce = false;
+      try {
+        hungOnce = JSON.parse(fs.readFileSync(hangInitOnceFile, "utf8")).hungOnce === true;
+      } catch {
+        hungOnce = false;
+      }
+      if (!hungOnce) {
+        fs.writeFileSync(hangInitOnceFile, JSON.stringify({ hungOnce: true, pid: process.pid }), "utf8");
+        return;
+      }
+    }
     initInFlight = true;
     const finishInit = () => {
       initInFlight = false;
@@ -323,12 +377,22 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/set_mode") {
+    if (hangSetMode) {
+      return;
+    }
     send({ jsonrpc: "2.0", id: msg.id, result: { modeId: msg.params.modeId } });
     return;
   }
 
   if (msg.method === "session/cancel") {
     logEvent({ method: "session/cancel", sessionId: msg.params?.sessionId || null });
+    const targetSid = msg.params?.sessionId || "";
+    if (targetSid && pendingPromptsBySession.has(targetSid)) {
+      const reqId = pendingPromptsBySession.get(targetSid);
+      pendingPromptsBySession.delete(targetSid);
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "cancelled" } });
+      return;
+    }
     if (pendingTurn2) {
       const reqId = pendingTurn2;
       pendingTurn2 = null;
@@ -340,6 +404,29 @@ rl.on("line", (line) => {
   if (msg.method === "session/prompt") {
     const promptText = String(msg.params?.prompt?.[0]?.text || "");
     logEvent({ method: "session/prompt", sessionId: msg.params?.sessionId || null, text: promptText });
+    if (manualPermMode) {
+      if (promptText.includes("WAIT_PERM")) {
+        const permId = \`child-perm-\${++permCounter}\`;
+        pendingPermsById.set(permId, { promptReqId: msg.id, sessionId: msg.params.sessionId });
+        pendingPromptsBySession.set(msg.params.sessionId, msg.id);
+        send({
+          jsonrpc: "2.0",
+          id: permId,
+          method: "session/request_permission",
+          params: {
+            sessionId: msg.params.sessionId,
+            toolCall: { title: "Manual approval", locations: [{ path: "/workspace/src/main.js" }] },
+            options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
+          },
+        });
+        return;
+      }
+      if (promptText.includes("HANG_PROMPT")) {
+        return;
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
     if (cancelMode) {
       if (promptText.includes("HOLD")) {
         pendingTurn2 = msg.id;
@@ -400,7 +487,7 @@ setInterval(() => {}, 1000);
 `;
   fs.writeFileSync(fakeOhBin, fakeOhScript, { mode: 0o755 });
 
-  async function runOpenHandsLiveSession(extraEnv = {}) {
+  async function runOpenHandsLiveSession(extraEnv = {}, { autoApprovePermissions = true } = {}) {
     const manifest = JSON.parse(fs.readFileSync(path.join(ohPluginDir, "plugin.json"), "utf8"));
     const child = spawn(process.execPath, manifest.runtime.args, {
       cwd: ohPluginDir,
@@ -422,6 +509,7 @@ setInterval(() => {}, 1000);
     let nextId = 1;
 
     let onUpdate = null;
+    let onPerm = null;
 
     rl.on("line", (line) => {
       const t = line.trim();
@@ -436,13 +524,16 @@ setInterval(() => {}, 1000);
         if (onUpdate) onUpdate(msg.params);
       } else if (msg.method === "session/request_permission") {
         permRequests.push(msg);
-        child.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: msg.id,
-            result: { outcome: { outcome: "selected", optionId: "allow_once" } },
-          }) + "\n",
-        );
+        if (onPerm) onPerm(msg);
+        if (autoApprovePermissions) {
+          child.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { outcome: { outcome: "selected", optionId: "allow_once" } },
+            }) + "\n",
+          );
+        }
       }
     });
 
@@ -455,6 +546,29 @@ setInterval(() => {}, 1000);
     const notify = (method, params = {}) => {
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
     };
+    const replyPerm = (permId, optionId = "allow_once") => {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: permId,
+          result: { outcome: { outcome: "selected", optionId } },
+        }) + "\n",
+      );
+    };
+    const waitForPerm = (predicate) =>
+      new Promise((resolve) => {
+        const existing = permRequests.find(predicate);
+        if (existing) {
+          resolve(existing);
+          return;
+        }
+        onPerm = (p) => {
+          if (predicate(p)) {
+            onPerm = null;
+            resolve(p);
+          }
+        };
+      });
     const rpcPromptWithImmediateCancel = (promptParams, cancelParams = {}) =>
       new Promise((resolve) => {
         const id = nextId++;
@@ -487,7 +601,7 @@ setInterval(() => {}, 1000);
         };
       });
 
-    return { child, rpc, notify, rpcPromptWithImmediateCancel, updates, permRequests, waitForUpdate };
+    return { child, rpc, notify, replyPerm, waitForPerm, rpcPromptWithImmediateCancel, updates, permRequests, waitForUpdate };
   }
 
   // Test full two-turn session + permission + path mapping + cancel + EOF reclamation
@@ -751,5 +865,381 @@ setInterval(() => {}, 1000);
   ohCancelSession.child.stdin.end();
   await adapterExit5;
   assert.throws(() => process.kill(cancelPid, 0), { code: "ESRCH" });
-  console.log("PASS: openhands ACP plugin fixture, path-mapping, streaming, cancel, concurrent init & cleanup tests");
+
+  // 4e. Hardened probe negative paths, EACCES launch recovery, and sanitized child exit diagnostics (POSIX)
+  const syntheticEmailCanary = "openhands.user+diag@example.invalid";
+  const syntheticSecretCanary = "OPENHANDS_PRIVATE_CANARY_sk_test_9f8e7d";
+
+  if (process.platform !== "win32") {
+    const ohDiagDir = path.join(tmpHome, "oh-diag-fixtures");
+    fs.mkdirSync(ohDiagDir, { recursive: true });
+
+    const ohNonExecFile = path.join(ohDiagDir, "openhands-non-exec");
+    fs.writeFileSync(ohNonExecFile, "#!/bin/sh\necho OpenHands CLI 1.16.0\n", "utf8");
+    fs.chmodSync(ohNonExecFile, 0o644);
+
+    const ohAuthFailScript = path.join(ohDiagDir, "openhands-auth-fail.mjs");
+    fs.writeFileSync(
+      ohAuthFailScript,
+      `#!${process.execPath}\nprocess.stderr.write("Authentication failed: invalid API key\\nAccount: ${syntheticEmailCanary}\\nSECRET_TOKEN=${syntheticSecretCanary}\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
+      "utf8",
+    );
+    fs.chmodSync(ohAuthFailScript, 0o755);
+
+    const ohGenericFailScript = path.join(ohDiagDir, "openhands-generic-fail.mjs");
+    fs.writeFileSync(
+      ohGenericFailScript,
+      `#!${process.execPath}\nprocess.stderr.write("Unexpected internal failure\\nAccount: ${syntheticEmailCanary}\\nSECRET_TOKEN=${syntheticSecretCanary}\\n");\nprocess.exit(2);\n`,
+      "utf8",
+    );
+    fs.chmodSync(ohGenericFailScript, 0o755);
+
+    const ohSignalScript = path.join(ohDiagDir, "openhands-signal-fail.mjs");
+    fs.writeFileSync(
+      ohSignalScript,
+      `#!${process.execPath}\nprocess.stderr.write("Account: ${syntheticEmailCanary}\\nSECRET_TOKEN=${syntheticSecretCanary}\\n");\nprocess.kill(process.pid, "SIGTERM");\n`,
+      "utf8",
+    );
+    fs.chmodSync(ohSignalScript, 0o755);
+
+    const ohHangScript = path.join(ohDiagDir, "openhands-hang.mjs");
+    fs.writeFileSync(
+      ohHangScript,
+      `#!${process.execPath}\nprocess.on("SIGTERM", () => {});\nsetInterval(() => {}, 60_000);\n`,
+      "utf8",
+    );
+    fs.chmodSync(ohHangScript, 0o755);
+
+    // 0644 non-executable file -> EACCES probe failure
+    const [ohProbeEacces] = await callAdapter(
+      ohPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENHANDS_BINARY: ohNonExecFile },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ohProbeEacces.available, false);
+    assert.equal(ohProbeEacces.binary_path, ohNonExecFile);
+    assert.equal(ohProbeEacces.version, null);
+    assert.match(ohProbeEacces.error || "", /permission error.*EACCES/i);
+
+    // Non-zero exit (code 1 auth & code 2 generic) probe failure without stderr canary leaks
+    const [ohProbeAuthFail] = await callAdapter(
+      ohPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENHANDS_BINARY: ohAuthFailScript },
+      [["agenthub/probe", {}]],
+    );
+    const ohProbeAuthSerialized = JSON.stringify(ohProbeAuthFail);
+    assert.equal(ohProbeAuthFail.available, false);
+    assert.equal(ohProbeAuthFail.binary_path, ohAuthFailScript);
+    assert.equal(ohProbeAuthFail.version, null);
+    assert.ok((ohProbeAuthFail.error || "").includes("code 1"));
+    assert.ok((ohProbeAuthFail.error || "").includes("authentication error"));
+    assert.ok(!ohProbeAuthSerialized.includes(syntheticEmailCanary));
+    assert.ok(!ohProbeAuthSerialized.includes(syntheticSecretCanary));
+
+    const [ohProbeExit2] = await callAdapter(
+      ohPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENHANDS_BINARY: ohGenericFailScript },
+      [["agenthub/probe", {}]],
+    );
+    const ohProbeExit2Serialized = JSON.stringify(ohProbeExit2);
+    assert.equal(ohProbeExit2.available, false);
+    assert.equal(ohProbeExit2.binary_path, ohGenericFailScript);
+    assert.equal(ohProbeExit2.version, null);
+    assert.ok((ohProbeExit2.error || "").includes("code 2"));
+    assert.ok((ohProbeExit2.error || "").includes("process exit error"));
+    assert.ok(!ohProbeExit2Serialized.includes(syntheticEmailCanary));
+    assert.ok(!ohProbeExit2Serialized.includes(syntheticSecretCanary));
+
+    // SIGTERM probe failure without stderr canary leaks
+    const [ohProbeSignal] = await callAdapter(
+      ohPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENHANDS_BINARY: ohSignalScript },
+      [["agenthub/probe", {}]],
+    );
+    const ohProbeSignalSerialized = JSON.stringify(ohProbeSignal);
+    assert.equal(ohProbeSignal.available, false);
+    assert.equal(ohProbeSignal.binary_path, ohSignalScript);
+    assert.equal(ohProbeSignal.version, null);
+    assert.ok((ohProbeSignal.error || "").includes("SIGTERM"));
+    assert.ok((ohProbeSignal.error || "").includes("signal termination"));
+    assert.ok(!ohProbeSignalSerialized.includes(syntheticEmailCanary));
+    assert.ok(!ohProbeSignalSerialized.includes(syntheticSecretCanary));
+
+    // OPENHANDS_PROBE_TIMEOUT_MS timeout probe failure (SIGKILL kills SIGTERM-ignoring hang script)
+    const [ohProbeTimeout] = await callAdapter(
+      ohPluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        OPENHANDS_BINARY: ohHangScript,
+        OPENHANDS_PROBE_TIMEOUT_MS: "150",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ohProbeTimeout.available, false);
+    assert.equal(ohProbeTimeout.binary_path, ohHangScript);
+    assert.equal(ohProbeTimeout.version, null);
+    assert.match(ohProbeTimeout.error || "", /probe timeout|timed out/i);
+
+    // Spawn EACCES handling: returns -32000 and adapter stays alive & responsive
+    const [ohSpawnEacces, ohSpawnAlive] = await callAdapterRaw(
+      ohPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENHANDS_BINARY: ohNonExecFile },
+      [
+        ["session/new", { cwd: ohHostRoot }],
+        ["initialize", { protocolVersion: 1 }],
+      ],
+    );
+    assert.equal(ohSpawnEacces.error?.code, -32000);
+    assert.match(ohSpawnEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(ohSpawnEacces.error?.message?.includes(ohNonExecFile));
+    assert.equal(ohSpawnAlive.result?.protocolVersion, 1);
+
+    // Sanitized child exit diagnostics: auth vs generic vs signal, no stderr canary leaks, no openhands_acp_exited
+    const assertSanitizedOhExit = (resp, expectedCodeText, expectedCategory) => {
+      assert.equal(resp.error?.code, -32000);
+      const msg = resp.error?.message || "";
+      const serialized = JSON.stringify(resp);
+      assert.ok(msg.includes(expectedCodeText), `Expected '${expectedCodeText}' in: ${msg}`);
+      assert.ok(msg.includes(expectedCategory), `Expected '${expectedCategory}' in: ${msg}`);
+      assert.ok(!msg.includes("openhands_acp_exited"), `Legacy openhands_acp_exited present in: ${msg}`);
+      assert.ok(!serialized.includes(syntheticEmailCanary), `Email canary leaked: ${serialized}`);
+      assert.ok(!serialized.includes(syntheticSecretCanary), `Secret canary leaked: ${serialized}`);
+    };
+
+    const [ohAuthExitErr] = await callAdapterRaw(
+      ohPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENHANDS_BINARY: ohAuthFailScript },
+      [["session/new", { cwd: ohHostRoot }]],
+    );
+    assertSanitizedOhExit(ohAuthExitErr, "code 1", "authentication error");
+
+    const [ohGenericExitErr] = await callAdapterRaw(
+      ohPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENHANDS_BINARY: ohGenericFailScript },
+      [["session/new", { cwd: ohHostRoot }]],
+    );
+    assertSanitizedOhExit(ohGenericExitErr, "code 2", "process exit error");
+    assert.notEqual(ohAuthExitErr.error?.message, ohGenericExitErr.error?.message);
+
+    const [ohSignalExitErr] = await callAdapterRaw(
+      ohPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENHANDS_BINARY: ohSignalScript },
+      [["session/new", { cwd: ohHostRoot }]],
+    );
+    assertSanitizedOhExit(ohSignalExitErr, "SIGTERM", "signal termination");
+  }
+
+  // 4f. Control/handshake timeout (OPENHANDS_REQUEST_TIMEOUT_MS) recycles child & recovers cleanly
+  const hangInitOnceFile = path.join(tmpHome, "fake-oh-hang-init-once.json");
+  if (fs.existsSync(hangInitOnceFile)) fs.unlinkSync(hangInitOnceFile);
+  if (fs.existsSync(fakeOhPidFile)) fs.unlinkSync(fakeOhPidFile);
+  const initTimeoutSession = await runOpenHandsLiveSession({
+    FAKE_HANG_INIT_ONCE_FILE: hangInitOnceFile,
+    OPENHANDS_REQUEST_TIMEOUT_MS: "250",
+    OPENHANDS_KILL_GRACE_MS: "80",
+  });
+  const initTimedOut = await initTimeoutSession.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] });
+  assert.equal(initTimedOut.error?.code, -32000);
+  assert.match(initTimedOut.error?.message || "", /timed out/i);
+  assert.match(initTimedOut.error?.message || "", /initialize/i);
+  const hungInfo = JSON.parse(fs.readFileSync(hangInitOnceFile, "utf8"));
+  assert.equal(hungInfo.hungOnce, true);
+
+  // Subsequent session/new spawns a fresh child and succeeds even while/after stale child exits
+  const initRecovered = await initTimeoutSession.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] });
+  assert.equal(initRecovered.error, undefined, `Expected clean recovery after handshake timeout: ${JSON.stringify(initRecovered)}`);
+  assert.equal(initRecovered.result?.sessionId, "openhands_22222222-3333-4444-8555-666666666666");
+  const recoveredPid = Number(fs.readFileSync(fakeOhPidFile, "utf8").trim());
+  assert.notEqual(recoveredPid, hungInfo.pid);
+
+  // Old hung child must be terminated
+  for (let i = 0; i < 40; i += 1) {
+    try {
+      process.kill(hungInfo.pid, 0);
+      await new Promise((r) => setTimeout(r, 10));
+    } catch {
+      break;
+    }
+  }
+  assert.throws(() => process.kill(hungInfo.pid, 0), { code: "ESRCH" });
+
+  const adapterExit6 = new Promise((resolve) => initTimeoutSession.child.once("exit", resolve));
+  initTimeoutSession.child.stdin.end();
+  await adapterExit6;
+  assert.throws(() => process.kill(recoveredPid, 0), { code: "ESRCH" });
+
+  // Non-handshake control RPC timeout (session/set_mode)
+  if (fs.existsSync(fakeOhPidFile)) fs.unlinkSync(fakeOhPidFile);
+  const modeTimeoutSession = await runOpenHandsLiveSession({
+    FAKE_HANG_SET_MODE: "1",
+    OPENHANDS_REQUEST_TIMEOUT_MS: "200",
+  });
+  const modeTimeoutNew = await modeTimeoutSession.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] });
+  assert.equal(modeTimeoutNew.result?.sessionId, "openhands_22222222-3333-4444-8555-666666666666");
+  const modeTimedOut = await modeTimeoutSession.rpc("session/set_mode", {
+    sessionId: modeTimeoutNew.result.sessionId,
+    modeId: "code",
+  });
+  assert.equal(modeTimedOut.error?.code, -32000);
+  assert.match(modeTimedOut.error?.message || "", /timed out/i);
+  assert.match(modeTimedOut.error?.message || "", /session\/set_mode/i);
+  const modeTimeoutPid = Number(fs.readFileSync(fakeOhPidFile, "utf8").trim());
+  const adapterExit7 = new Promise((resolve) => modeTimeoutSession.child.once("exit", resolve));
+  modeTimeoutSession.child.stdin.end();
+  await adapterExit7;
+  assert.throws(() => process.kill(modeTimeoutPid, 0), { code: "ESRCH" });
+
+  // 4g. Prompt timeout (OPENHANDS_PROMPT_TIMEOUT_MS) & session-scoped hostPermissions cleanup on cancel/timeout
+  const permLogFile = path.join(tmpHome, "fake-openhands-perm-scope.log");
+  if (fs.existsSync(permLogFile)) fs.unlinkSync(permLogFile);
+  if (fs.existsSync(fakeOhPidFile)) fs.unlinkSync(fakeOhPidFile);
+  const permScopeSession = await runOpenHandsLiveSession(
+    {
+      FAKE_MULTI_SESSION: "1",
+      FAKE_MANUAL_PERM_MODE: "1",
+      FAKE_LOG_FILE: permLogFile,
+      OPENHANDS_PROMPT_TIMEOUT_MS: "250",
+    },
+    { autoApprovePermissions: false },
+  );
+  const readPermLog = () =>
+    fs.existsSync(permLogFile)
+      ? fs
+          .readFileSync(permLogFile, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      : [];
+
+  const sessA = await permScopeSession.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] });
+  const sessB = await permScopeSession.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] });
+  assert.ok(sessA.result?.sessionId?.startsWith("openhands_"));
+  assert.ok(sessB.result?.sessionId?.startsWith("openhands_"));
+  assert.notEqual(sessA.result.sessionId, sessB.result.sessionId);
+
+  // Trigger pending permissions concurrently on session A and session B
+  const promptAPromise = permScopeSession.rpc("session/prompt", {
+    sessionId: sessA.result.sessionId,
+    prompt: [{ type: "text", text: "WAIT_PERM session A" }],
+  });
+  const permA = await permScopeSession.waitForPerm((p) => p.params?.sessionId === sessA.result.sessionId);
+
+  const promptBPromise = permScopeSession.rpc("session/prompt", {
+    sessionId: sessB.result.sessionId,
+    prompt: [{ type: "text", text: "WAIT_PERM session B" }],
+  });
+  const permB = await permScopeSession.waitForPerm((p) => p.params?.sessionId === sessB.result.sessionId);
+
+  // Cancel session A: must drop ONLY session A's hostPermission and preserve session B's
+  permScopeSession.notify("session/cancel", { sessionId: sessA.result.sessionId });
+  const promptARes = await promptAPromise;
+  assert.equal(promptARes.result?.stopReason, "cancelled");
+
+  // Stale permission reply for cancelled session A must be ignored, while session B's approval succeeds
+  permScopeSession.replyPerm(permA.id, "allow_once");
+  permScopeSession.replyPerm(permB.id, "allow_once");
+  const promptBRes = await promptBPromise;
+  assert.equal(promptBRes.result?.stopReason, "end_turn");
+
+  const permRepliesAfterCancel = readPermLog().filter((e) => e.method === "permission_reply");
+  assert.equal(permRepliesAfterCancel.length, 1);
+  assert.equal(permRepliesAfterCancel[0].sessionId, sessB.result.sessionId.replace(/^openhands_/, ""));
+
+  // Prompt timeout on session A: returns timeout error, sends session/cancel, clears A's pending permission, and recovers
+  const timedOutPrompt = await permScopeSession.rpc("session/prompt", {
+    sessionId: sessA.result.sessionId,
+    prompt: [{ type: "text", text: "HANG_PROMPT" }],
+  });
+  assert.equal(timedOutPrompt.error?.code, -32000);
+  assert.match(timedOutPrompt.error?.message || "", /timed out/i);
+  assert.match(timedOutPrompt.error?.message || "", /session\/prompt/i);
+  await new Promise((r) => setTimeout(r, 60));
+
+  const cancelsAfterTimeout = readPermLog().filter((e) => e.method === "session/cancel");
+  assert.equal(cancelsAfterTimeout.length, 2);
+  assert.equal(cancelsAfterTimeout[1].sessionId, sessA.result.sessionId.replace(/^openhands_/, ""));
+
+  // Subsequent normal turn on session A succeeds after timeout
+  const recoveredTurnA = await permScopeSession.rpc("session/prompt", {
+    sessionId: sessA.result.sessionId,
+    prompt: [{ type: "text", text: "Normal turn after timeout" }],
+  });
+  assert.equal(recoveredTurnA.result?.stopReason, "end_turn");
+
+  const permScopePid = Number(fs.readFileSync(fakeOhPidFile, "utf8").trim());
+  const adapterExit8 = new Promise((resolve) => permScopeSession.child.once("exit", resolve));
+  permScopeSession.child.stdin.end();
+  await adapterExit8;
+  assert.throws(() => process.kill(permScopePid, 0), { code: "ESRCH" });
+
+  console.log("PASS: openhands ACP plugin fixture, path-mapping, streaming, cancel, concurrent init, diagnostics, timeouts & cleanup tests");
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+
+if (isMain) {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const registry = JSON.parse(fs.readFileSync(path.join(rootDir, "registry.json"), "utf8"));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-openhands-validate-"));
+
+  function callAdapterRaw(pluginDir, envOverrides, requests) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, manifest.runtime.args, {
+        cwd: pluginDir,
+        env: { ...process.env, ...envOverrides },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const responses = new Map();
+      let stderr = "";
+      child.stderr.on("data", (d) => {
+        stderr += d.toString("utf8");
+      });
+      const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) return;
+        const msg = JSON.parse(trimmed);
+        if (msg.id !== undefined) {
+          responses.set(msg.id, msg);
+          if (responses.size === requests.length) {
+            child.kill();
+          }
+        }
+      });
+      child.on("close", () => {
+        if (responses.size !== requests.length) {
+          reject(
+            new Error(
+              `Expected ${requests.length} responses from ${pluginDir}, got ${responses.size}. stderr: ${stderr}`,
+            ),
+          );
+          return;
+        }
+        resolve(requests.map((_, idx) => responses.get(idx + 1)));
+      });
+      requests.forEach(([method, params], idx) => {
+        child.stdin.write(
+          JSON.stringify({ jsonrpc: "2.0", id: idx + 1, method, params: params ?? {} }) + "\n",
+        );
+      });
+    });
+  }
+
+  async function callAdapter(pluginDir, envOverrides, requests) {
+    const raw = await callAdapterRaw(pluginDir, envOverrides, requests);
+    return raw.map((msg) => {
+      assert.equal(msg.error, undefined, `Unexpected RPC error from ${pluginDir}: ${JSON.stringify(msg.error)}`);
+      return msg.result;
+    });
+  }
+
+  try {
+    await validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 }
