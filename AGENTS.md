@@ -25,6 +25,7 @@ Run the exact commands executed by CI (`.github/workflows/ci.yml`) before commit
 ```bash
 node scripts/check-syntax.mjs
 node scripts/check-hygiene.mjs
+node scripts/test-adapter-contract.mjs --dir examples/minimal-acp
 node scripts/check-plugin-manifests.mjs
 node scripts/validate-plugins.mjs
 node scripts/build-registry.mjs

@@ -156,6 +156,11 @@ export function validateCapabilities(capabilities, category, context = "") {
     throw new Error(formatError(context, "capabilities must be a plain object"));
   }
   const caps = capabilities ?? {};
+  for (const key of Object.keys(caps)) {
+    if (!CAPABILITY_KEYS.includes(key)) {
+      throw new Error(formatError(context, `Unknown v1 key in capabilities: ${key}`));
+    }
+  }
   for (const key of CAPABILITY_KEYS) {
     if (Object.prototype.hasOwnProperty.call(caps, key) && caps[key] !== undefined) {
       if (typeof caps[key] !== "boolean") {

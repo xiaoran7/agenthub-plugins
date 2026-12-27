@@ -5,7 +5,7 @@
   "display_name": "ZCode Agent",
   "version": "1.0.1",
   "category": "agent",
-  "description": "ZCode / OpenCode ACP 适配插件，支持本地 SQLite 会话发现、历史回放、模型列表与双向审批",
+  "description": "ZCode ACP 适配插件，支持本地 SQLite 会话发现、历史回放、模型列表与双向审批",
   "author": "Tanner",
   "license": "MIT",
   "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/zcode",
@@ -13,7 +13,6 @@
   "session_prefix": "zcode_",
   "icon": "icon.png",
   "aliases": [
-    "opencode",
     "z_code"
   ],
   "runtime": {
