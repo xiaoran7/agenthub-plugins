@@ -789,6 +789,70 @@ try {
     },
   );
 
+  // Generic single-field /health responses (/status fixed 404) must stay unconfirmed (not proxy online)
+  for (const [fixtureName, healthPayload] of [
+    ["cc-switch-timestamp-only", { timestamp: "2026-01-01T00:00:00Z" }],
+    ["cc-switch-maintenance-only", { status: "maintenance" }],
+  ]) {
+    await withLoopbackServer(
+      (req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        if (req.url === "/health") {
+          res.statusCode = 200;
+          res.end(JSON.stringify(healthPayload));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: "not_found" }));
+      },
+      async (port) => {
+        const probe = await probeCcLocalProxy("127.0.0.1", port);
+        assert.equal(probe.portReachable, true);
+        assert.equal(probe.reachable, false);
+        assert.equal(probe.health, null);
+        assert.equal(probe.status, null);
+        assert.equal(probe.reason, "unrecognized_proxy_response");
+
+        const dir = createProxyOnlyConfigDir(fixtureName, port);
+        const diag = await collectCcDiagnostics({ CC_SWITCH_CONFIG_DIR: dir });
+        assert.equal(diag.proxyReachable, false);
+        const [discRes, histRes] = await callAdapter(
+          path.join(rootDir, "plugins/cc-switch"),
+          { HOME: tmpHome, USERPROFILE: tmpHome, CC_SWITCH_CONFIG_DIR: dir },
+          [
+            ["agenthub/discover", {}],
+            ["agenthub/history", { sessionId: "ccswitch_overview" }],
+          ],
+        );
+        assert.equal(discRes.sessions[0].title.includes("proxy online"), false);
+        assert.match(discRes.sessions[0].title, /proxy offline/);
+        assert.match(histRes.items[0].text, /port reachable, unrecognized proxy/);
+      },
+    );
+  }
+
+  // Generic single-field /status response (/health fixed 404) must also stay unconfirmed
+  await withLoopbackServer(
+    (req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/status") {
+        res.statusCode = 200;
+        res.end(JSON.stringify({ running: true }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not_found" }));
+    },
+    async (port) => {
+      const probe = await probeCcLocalProxy("127.0.0.1", port);
+      assert.equal(probe.portReachable, true);
+      assert.equal(probe.reachable, false);
+      assert.equal(probe.health, null);
+      assert.equal(probe.status, null);
+      assert.equal(probe.reason, "unrecognized_proxy_response");
+    },
+  );
+
   // Only /status valid (/health returns 200 HTML) -> confirmed proxy, health must be "unknown" (not "ok")
   await withLoopbackServer(
     (req, res) => {

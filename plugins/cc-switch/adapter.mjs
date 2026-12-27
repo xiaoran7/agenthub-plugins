@@ -338,46 +338,76 @@ function httpGetJsonNoOrigin(host, port, reqPath, timeoutMs = PROXY_TIMEOUT_MS) 
   });
 }
 
+const EXPECTED_HEALTH_STATUSES = new Set(["ok", "healthy", "degraded", "unhealthy"]);
+
+function isValidHealthTimestamp(value) {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > 64) return false;
+    return Number.isFinite(Date.parse(trimmed));
+  }
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
 function sanitizeHealthPayload(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-  const status =
+  const rawStatus =
     typeof data.status === "string" && data.status.trim().length > 0
       ? data.status.trim().slice(0, 64)
       : null;
-  const timestamp =
-    (typeof data.timestamp === "string" && data.timestamp.trim().length > 0) ||
-    (typeof data.timestamp === "number" && Number.isFinite(data.timestamp))
-      ? data.timestamp
+  const status =
+    rawStatus !== null && EXPECTED_HEALTH_STATUSES.has(rawStatus.toLowerCase())
+      ? rawStatus
       : null;
-  if (status === null && timestamp === null) return null;
+  const timestamp = isValidHealthTimestamp(data.timestamp)
+    ? typeof data.timestamp === "string"
+      ? data.timestamp.trim()
+      : data.timestamp
+    : null;
+  if (status === null || timestamp === null) return null;
   return { status, timestamp };
 }
 
 function sanitizeStatusPayload(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const running = typeof data.running === "boolean" ? data.running : null;
-  const port = typeof data.port === "number" && Number.isFinite(data.port) ? data.port : null;
+  const port =
+    typeof data.port === "number" && Number.isInteger(data.port) && data.port >= 1 && data.port <= 65535
+      ? data.port
+      : null;
   const totalRequests =
-    typeof data.total_requests === "number" && Number.isFinite(data.total_requests)
+    typeof data.total_requests === "number" &&
+    Number.isFinite(data.total_requests) &&
+    data.total_requests >= 0
       ? data.total_requests
       : null;
   const successRequests =
-    typeof data.success_requests === "number" && Number.isFinite(data.success_requests)
+    typeof data.success_requests === "number" &&
+    Number.isFinite(data.success_requests) &&
+    data.success_requests >= 0
       ? data.success_requests
       : null;
   const failedRequests =
-    typeof data.failed_requests === "number" && Number.isFinite(data.failed_requests)
+    typeof data.failed_requests === "number" &&
+    Number.isFinite(data.failed_requests) &&
+    data.failed_requests >= 0
       ? data.failed_requests
       : null;
   const hasActiveTargets = Array.isArray(data.active_targets);
-  if (
-    running === null &&
-    port === null &&
-    totalRequests === null &&
-    successRequests === null &&
-    failedRequests === null &&
-    !hasActiveTargets
-  ) {
+  const recognizedFieldCount = [
+    running !== null,
+    port !== null,
+    totalRequests !== null,
+    successRequests !== null,
+    failedRequests !== null,
+    hasActiveTargets,
+  ].filter(Boolean).length;
+  const hasProxySpecificField =
+    totalRequests !== null ||
+    successRequests !== null ||
+    failedRequests !== null ||
+    hasActiveTargets;
+  if (recognizedFieldCount < 2 || !hasProxySpecificField) {
     return null;
   }
   const activeTargets = hasActiveTargets
