@@ -5,6 +5,15 @@
 ### Added
 
 - **`qwen_code` (`plugins/qwen-code`)**：新增零依赖 Qwen Code ACP 插件（目标上游 `QwenLM/qwen-code` `v0.32.0`，原生 `qwen --acp` stdio 协议），支持 `qwen_` 会话前缀重写、`_meta.model` / `session/set_model`（含 `session/set_config_option` 回退与 `qwen-route:v1:` 透传）、`session/set_mode`、`session/cancel`、双向 `session/request_permission`、显式 UTF-8 `StringDecoder` 与严格 `\n` 分行中文流式输出、`tool_call`/`tool_call_update` 完整透传与 `tool_result` 历史回放重建、严格隔离的 `~/.qwen/projects/<sanitized-cwd>/chats/`（含 `.cwd.json` / `.title.json` 与路径/符号链接逃逸防线，零读取 `~/.gemini` 或 `GEMINI_*`），并在 `scripts/validate-plugins.mjs` 补充完整隔离假 CLI 回归测试与 Windows `.cmd` 垫片解析校验。
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
+
+### Fixed & Improved
+
+- **Adapter child-process and probe diagnostics (`gemini_cli`, `zcode`, `grok_build`)**:
+  - Captured child `stderr` in bounded 4 KiB buffers for safe local error classification, attached child `error` and `close` handlers to prevent uncaught `EACCES`/`EPIPE` crashes, and replaced raw internal snake_case error codes with plain-language diagnostics including exit codes/signals, error categories, and recovery steps without echoing raw `stderr` into JSON-RPC responses.
+  - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
+  - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
+  - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
 
 ### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
 
