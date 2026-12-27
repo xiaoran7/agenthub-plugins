@@ -10,26 +10,138 @@ function assertClose(actual, expected, eps = 1e-9, message = "") {
   );
 }
 
+export function validateMagpieIntegrationBoundary({ magpieDir, registry }) {
+  const usageModulePath = path.join(magpieDir, "usage.mjs");
+  const pricingModulePath = path.join(magpieDir, "pricing.mjs");
+  const manifestPath = path.join(magpieDir, "plugin.json");
+
+  assert.ok(fs.existsSync(usageModulePath), "Missing standalone plugins/magpie/usage.mjs");
+  assert.ok(fs.existsSync(pricingModulePath), "Missing standalone plugins/magpie/pricing.mjs");
+
+  const magpieEntry = registry.plugins.find((p) => p.id === "magpie");
+  const hasManifest = fs.existsSync(manifestPath);
+
+  if (!hasManifest) {
+    assert.equal(
+      magpieEntry,
+      undefined,
+      "registry.json must not declare a magpie entry when plugins/magpie/plugin.json is absent",
+    );
+    return { mode: "standalone", manifest: null, registryEntry: null };
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.id, "magpie", "plugins/magpie/plugin.json must declare id 'magpie'");
+  assert.equal(
+    manifest.category,
+    "gateway",
+    "plugins/magpie/plugin.json must declare category 'gateway'",
+  );
+  assert.equal(
+    manifest.capabilities?.launch,
+    false,
+    "Magpie gateway plugin must declare capabilities.launch === false",
+  );
+  assert.equal(
+    manifest.capabilities?.resume,
+    false,
+    "Magpie gateway plugin must declare capabilities.resume === false",
+  );
+  assert.equal(
+    manifest.runtime?.protocol,
+    "acp",
+    "Magpie gateway plugin must use ACP stdio runtime protocol",
+  );
+  assert.ok(
+    Array.isArray(manifest.runtime?.args) && manifest.runtime.args.length > 0,
+    "Magpie gateway plugin runtime.args must declare an entrypoint script",
+  );
+
+  const entryScriptRel = manifest.runtime.args.find(
+    (arg) => typeof arg === "string" && !arg.startsWith("-"),
+  );
+  assert.ok(entryScriptRel, "Magpie gateway plugin runtime.args must include an entrypoint path");
+  assert.ok(
+    fs.existsSync(path.join(magpieDir, entryScriptRel)),
+    `Magpie gateway plugin entrypoint missing on disk: ${entryScriptRel}`,
+  );
+
+  assert.ok(
+    magpieEntry,
+    "registry.json must include 'magpie' entry when plugins/magpie/plugin.json is present",
+  );
+  assert.equal(magpieEntry.category, "gateway");
+  assert.equal(magpieEntry.capabilities?.launch, false);
+  assert.equal(magpieEntry.capabilities?.resume, false);
+
+  const registeredPaths = new Set((magpieEntry.files ?? []).map((f) => f.path));
+  for (const requiredFile of ["plugin.json", "usage.mjs", "pricing.mjs", entryScriptRel]) {
+    assert.ok(
+      registeredPaths.has(requiredFile),
+      `registry.json magpie entry must include "${requiredFile}"`,
+    );
+  }
+
+  return { mode: "integrated", manifest, registryEntry: magpieEntry };
+}
+
 export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) {
   const magpieDir = path.join(rootDir, "plugins", "magpie");
   const usageModulePath = path.join(magpieDir, "usage.mjs");
 
-  // 0. Merged-contract boundary guard: standalone usage.mjs ONLY; no premature plugin.json / adapter.mjs
-  assert.ok(fs.existsSync(usageModulePath), "Missing standalone plugins/magpie/usage.mjs");
-  assert.equal(
-    fs.existsSync(path.join(magpieDir, "plugin.json")),
-    false,
-    "Phase 1 must not create plugins/magpie/plugin.json before A1/P2/A5 merge",
+  // 0. Capability & registry consistency check (compatible with both standalone usage module and #40 gateway integration)
+  validateMagpieIntegrationBoundary({ magpieDir, registry });
+
+  // 0b. Synthetic integration check ensuring #40-style manifest/entrypoint/registry validation works once merged
+  const syntheticIntegratedDir = path.join(tmpHome, "magpie-integrated-check");
+  fs.mkdirSync(syntheticIntegratedDir, { recursive: true });
+  fs.writeFileSync(path.join(syntheticIntegratedDir, "usage.mjs"), "export {};\n", "utf8");
+  fs.writeFileSync(path.join(syntheticIntegratedDir, "pricing.mjs"), "export {};\n", "utf8");
+  fs.writeFileSync(path.join(syntheticIntegratedDir, "adapter.mjs"), "export {};\n", "utf8");
+  fs.writeFileSync(
+    path.join(syntheticIntegratedDir, "plugin.json"),
+    JSON.stringify({
+      schema_version: 1,
+      id: "magpie",
+      category: "gateway",
+      capabilities: {
+        discover: false,
+        launch: false,
+        resume: false,
+        models: true,
+        history: false,
+        approvals: false,
+      },
+      runtime: { protocol: "acp", command: "node", args: ["adapter.mjs"] },
+    }),
+    "utf8",
   );
-  assert.equal(
-    fs.existsSync(path.join(magpieDir, "adapter.mjs")),
-    false,
-    "Phase 1 must not create plugins/magpie/adapter.mjs before A1/P2/A5 merge",
-  );
-  assert.equal(
-    registry.plugins.some((p) => p.id === "magpie" || p.id.includes("magpie")),
-    false,
-    "registry.json must remain unchanged without any premature magpie entry",
+  const integratedBoundary = validateMagpieIntegrationBoundary({
+    magpieDir: syntheticIntegratedDir,
+    registry: {
+      plugins: [
+        {
+          id: "magpie",
+          category: "gateway",
+          capabilities: { launch: false, resume: false, models: true },
+          files: [
+            { path: "plugin.json" },
+            { path: "adapter.mjs" },
+            { path: "usage.mjs" },
+            { path: "pricing.mjs" },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(integratedBoundary.mode, "integrated");
+  assert.throws(
+    () =>
+      validateMagpieIntegrationBoundary({
+        magpieDir: syntheticIntegratedDir,
+        registry: { plugins: [] },
+      }),
+    /registry\.json must include 'magpie' entry/,
   );
 
   const magpie = await import(pathToFileURL(usageModulePath).href);
