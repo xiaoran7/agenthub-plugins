@@ -959,6 +959,200 @@ rl.on("line", (line) => {
   } finally {
     crashAdapter.kill();
   }
+
+  // 5g. Immediate same-batch cancel, in-flight cancel, and next-turn recovery regression test
+  const cancelEventLog = path.join(tmpHome, "qoder-cancel-events.jsonl");
+  const cancelFakeBin = path.join(tmpHome, "cancel-qodercli.mjs");
+  fs.writeFileSync(
+    cancelFakeBin,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const logFile = process.env.QODER_CANCEL_LOG;
+const record = (entry) => fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let activePrompt = null;
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "cancel_sess_1", cwd: msg.params?.cwd || "" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    record({ method: "session/prompt", sessionId: msg.params?.sessionId || "", text });
+    if (text === "inflight_cancelled_prompt") {
+      activePrompt = { id: msg.id, sessionId: msg.params.sessionId };
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "inflight_started" } },
+        },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply:" + text } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    record({ method: "session/cancel", sessionId: msg.params?.sessionId || "" });
+    if (activePrompt && msg.params?.sessionId === activePrompt.sessionId) {
+      const done = activePrompt;
+      activePrompt = null;
+      send({ jsonrpc: "2.0", id: done.id, result: { stopReason: "cancelled" } });
+    }
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const cancelAdapter = spawn(process.execPath, ["adapter.mjs"], {
+    cwd: path.join(rootDir, "plugins/qoder-cli"),
+    env: {
+      ...process.env,
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      QODER_BINARY: cancelFakeBin,
+      QODER_CANCEL_LOG: cancelEventLog,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const kRl = readline.createInterface({ input: cancelAdapter.stdout, crlfDelay: Infinity });
+    const kPending = new Map();
+    const kUpdates = [];
+    let kNextId = 1;
+    let onInflightStarted = null;
+
+    kRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && kPending.has(msg.id)) {
+        const p = kPending.get(msg.id);
+        kPending.delete(msg.id);
+        p.resolve(msg);
+      } else if (msg.method === "session/update") {
+        kUpdates.push(msg.params);
+        if (msg.params?.update?.content?.text === "inflight_started" && onInflightStarted) {
+          const cb = onInflightStarted;
+          onInflightStarted = null;
+          cb();
+        }
+      }
+    });
+
+    const kRpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = kNextId++;
+        kPending.set(id, { resolve });
+        cancelAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const readCancelLog = () => {
+      if (!fs.existsSync(cancelEventLog)) return [];
+      return fs
+        .readFileSync(cancelEventLog, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    };
+
+    const kNew = await kRpc("session/new", { cwd: cjkWorkspace });
+    assert.equal(kNew.result?.sessionId, "qoder_cancel_sess_1");
+
+    // 1) Same-batch two-line write: session/prompt request + session/cancel notification (no id)
+    const batchPromptId = kNextId++;
+    const batchPromptPromise = new Promise((resolve) => {
+      kPending.set(batchPromptId, { resolve });
+    });
+    cancelAdapter.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: batchPromptId,
+        method: "session/prompt",
+        params: {
+          sessionId: "qoder_cancel_sess_1",
+          prompt: [{ type: "text", text: "batch_cancelled_prompt" }],
+        },
+      }) +
+        "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: "qoder_cancel_sess_1" },
+        }) +
+        "\n",
+    );
+    const batchResp = await batchPromptPromise;
+    assert.equal(batchResp.result?.stopReason, "cancelled");
+    assert.deepEqual(
+      readCancelLog(),
+      [],
+      "same-batch cancelled prompt must not dispatch session/prompt or session/cancel to child CLI",
+    );
+
+    // 2) In-flight cancel: prompt is dispatched to child CLI, then cancelled while running
+    const inflightStarted = new Promise((resolve) => {
+      onInflightStarted = resolve;
+    });
+    const inflightPromise = kRpc("session/prompt", {
+      sessionId: "qoder_cancel_sess_1",
+      prompt: [{ type: "text", text: "inflight_cancelled_prompt" }],
+    });
+    await inflightStarted;
+    cancelAdapter.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "qoder_cancel_sess_1" },
+      }) + "\n",
+    );
+    const inflightResp = await inflightPromise;
+    assert.equal(inflightResp.result?.stopReason, "cancelled");
+
+    // 3) Next turn after both cancellations executes normally
+    const nextTurnResp = await kRpc("session/prompt", {
+      sessionId: "qoder_cancel_sess_1",
+      prompt: [{ type: "text", text: "followup_normal_prompt" }],
+    });
+    assert.equal(nextTurnResp.result?.stopReason, "end_turn");
+    assert.ok(
+      kUpdates.some(
+        (u) => u.sessionId === "qoder_cancel_sess_1" && u.update?.content?.text === "reply:followup_normal_prompt",
+      ),
+    );
+
+    const finalEvents = readCancelLog();
+    assert.deepEqual(finalEvents, [
+      { method: "session/prompt", sessionId: "cancel_sess_1", text: "inflight_cancelled_prompt" },
+      { method: "session/cancel", sessionId: "cancel_sess_1" },
+      { method: "session/prompt", sessionId: "cancel_sess_1", text: "followup_normal_prompt" },
+    ]);
+  } finally {
+    cancelAdapter.kill();
+  }
   console.log("PASS: qoder_cli ACP plugin fixture, lifecycle & Windows shim tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

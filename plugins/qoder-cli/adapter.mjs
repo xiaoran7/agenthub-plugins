@@ -578,6 +578,42 @@ let childInitPromise = null;
 let childNextId = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
+const activePromptTurns = new Map();
+
+function registerPromptTurn(nativeId) {
+  const turn = { cancelled: false, dispatched: false };
+  let turns = activePromptTurns.get(nativeId);
+  if (!turns) {
+    turns = new Set();
+    activePromptTurns.set(nativeId, turns);
+  }
+  turns.add(turn);
+  return turn;
+}
+
+function unregisterPromptTurn(nativeId, turn) {
+  const turns = activePromptTurns.get(nativeId);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    activePromptTurns.delete(nativeId);
+  }
+}
+
+function cancelPromptTurns(nativeId) {
+  const turns = activePromptTurns.get(nativeId);
+  if (!turns || turns.size === 0) {
+    return { hadActiveTurns: false, hasDispatchedTurn: false };
+  }
+  let hasDispatchedTurn = false;
+  for (const turn of turns) {
+    turn.cancelled = true;
+    if (turn.dispatched) {
+      hasDispatchedTurn = true;
+    }
+  }
+  return { hadActiveTurns: true, hasDispatchedTurn };
+}
 
 export function formatChildExitError(code, signal) {
   if (signal) {
@@ -799,10 +835,20 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid sessionId");
           break;
         }
-        await ensureChildInit();
-        const nextParams = { ...params, sessionId: nativeId };
-        const res = await childRequest("session/prompt", nextParams);
-        sendResult(id, res);
+        const turn = registerPromptTurn(nativeId);
+        try {
+          await ensureChildInit();
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          const nextParams = { ...params, sessionId: nativeId };
+          turn.dispatched = true;
+          const res = await childRequest("session/prompt", nextParams);
+          sendResult(id, res);
+        } finally {
+          unregisterPromptTurn(nativeId, turn);
+        }
         break;
       }
       default: {
@@ -848,7 +894,13 @@ if (isMain) {
         }
         return;
       }
-      if (childProc && !childProc.killed && childProc.exitCode === null) {
+      const { hadActiveTurns, hasDispatchedTurn } = cancelPromptTurns(nativeId);
+      if (
+        (!hadActiveTurns || hasDispatchedTurn) &&
+        childProc &&
+        !childProc.killed &&
+        childProc.exitCode === null
+      ) {
         const nextParams = { ...(msg.params || {}), sessionId: nativeId };
         childProc.stdin.write(
           JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",

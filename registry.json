@@ -157,8 +157,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/qoder-cli/adapter.mjs",
-          "sha256": "0a3f4d39812b2b4f9f02ad1647a0682f6502157c4d94d5b7b716ca2f9b7d5f83",
-          "size": 27445
+          "sha256": "82cb5f561f18a55c44452161eba5755de86ca1fe2622208f9dabac27df71904e",
+          "size": 28839
         },
         {
           "path": "icon.svg",
