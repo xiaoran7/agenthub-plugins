@@ -37,6 +37,8 @@ export const FORBIDDEN_CLI_FLAGS = Object.freeze([
 
 const PREFLIGHT_SKIP_DIRS = new Set([".git", "node_modules"]);
 const MAX_PREFLIGHT_FILES = 10_000;
+const STDERR_CAPTURE_LIMIT = 4_096;
+const DEFAULT_PROBE_TIMEOUT_MS = 2_500;
 
 function homeDir() {
   return process.env.USERPROFILE || process.env.HOME || os.homedir();
@@ -575,6 +577,98 @@ export function evaluateTokenBudget({ stdout, stdoutTruncated, tokenBudget, maxS
   };
 }
 
+export function classifyRepomixExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the preview or run 'repomix --version' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(secretlint|security\s+check|suspicious\s+files?|potential\s+secrets?|sensitive\s+information)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "security check failure",
+      hint: "Remove or ignore sensitive files, then run 'repomix' locally to inspect diagnostics.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and directory permissions, then run 'repomix' locally to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Repomix CLI is installed properly or update REPOMIX_BINARY.",
+    };
+  }
+  if (/\b(unknown\s+option|invalid\s+(?:option|argument|config)|repomix\.config)\b/i.test(text)) {
+    return {
+      category: "configuration or argument error",
+      hint: "Verify your Repomix CLI version (v1.19.0+) and local configuration.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'repomix' in a terminal to inspect local diagnostics.",
+  };
+}
+
+export function formatRepomixExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyRepomixExitDiagnostics(code, signal, stderrText);
+  return new Error(`Repomix preview ${status} (${category}). ${hint}`);
+}
+
+function formatRepomixSpawnError(err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES" || code === "EPERM") {
+    return new Error(
+      `Failed to launch Repomix CLI (permission error: ${code}). Ensure the binary is executable or update REPOMIX_BINARY.`,
+    );
+  }
+  if (code === "ENOENT") {
+    return new Error(
+      "Failed to launch Repomix CLI (missing binary or dependency: ENOENT). Verify that Repomix CLI is installed properly or update REPOMIX_BINARY.",
+    );
+  }
+  if (code === "ENOEXEC") {
+    return new Error(
+      "Failed to launch Repomix CLI (invalid executable: ENOEXEC). Verify that REPOMIX_BINARY points to a runnable executable.",
+    );
+  }
+  return new Error(
+    `Failed to launch Repomix CLI (spawn error${code ? `: ${code}` : ""}). Verify that Repomix CLI is installed and REPOMIX_BINARY points to a valid executable.`,
+  );
+}
+
+function classifyRepomixProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `Repomix CLI version probe timed out after ${timeoutMs}ms (probe timeout). Run 'repomix --version' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Repomix CLI version probe failed (permission error: ${code}). Ensure the binary is executable or update REPOMIX_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Repomix CLI version probe failed (missing binary or dependency: ENOENT). Verify that Repomix CLI is installed properly or update REPOMIX_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Repomix CLI version probe failed (invalid executable: ENOEXEC). Verify that REPOMIX_BINARY points to a runnable executable.";
+  }
+  return `Repomix CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Repomix CLI is installed and REPOMIX_BINARY points to a valid executable.`;
+}
+
 function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs }) {
   const spawnSpec = resolveSpawnSpec(binary, args);
   return new Promise((resolve, reject) => {
@@ -588,6 +682,7 @@ function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs })
     let stdoutBytes = 0;
     let stdoutTruncated = false;
     let stderrBuf = "";
+    let stderrBytes = 0;
     let timedOut = false;
     let settled = false;
 
@@ -637,16 +732,19 @@ function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs })
     });
 
     child.stderr.on("data", (chunk) => {
-      if (stderrBuf.length < 16_384) {
-        stderrBuf += chunk.toString("utf8");
-      }
+      if (stderrBytes >= STDERR_CAPTURE_LIMIT) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = STDERR_CAPTURE_LIMIT - stderrBytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      stderrBuf += slice.toString("utf8");
+      stderrBytes += slice.length;
     });
 
     child.on("error", (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      reject(err);
+      reject(formatRepomixSpawnError(err));
     });
 
     child.on("close", (code, signal) => {
@@ -654,16 +752,15 @@ function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs })
       settled = true;
       clearTimeout(timer);
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = redactSecrets(stderrBuf.trim());
       if (timedOut) {
         reject(new Error(`Repomix preview timed out after ${timeoutMs}ms`));
         return;
       }
-      if (code !== 0 && !stdoutTruncated) {
-        reject(new Error(stderr || `Repomix exited with code ${code}${signal ? ` (${signal})` : ""}`));
+      if ((code !== 0 || signal) && !stdoutTruncated) {
+        reject(formatRepomixExitError(code, signal, stderrBuf));
         return;
       }
-      resolve({ stdout, stderr, stdoutBytes, stdoutTruncated });
+      resolve({ stdout, stdoutBytes, stdoutTruncated });
     });
   });
 }
@@ -816,22 +913,34 @@ async function handleRequest(msg) {
         let version = null;
         let probeError = null;
         let available = false;
+        let probeSpec;
         try {
-          const probeSpec = resolveSpawnSpec(binary, ["--version"]);
+          probeSpec = resolveSpawnSpec(binary, ["--version"]);
+        } catch {
+          probeError =
+            "Repomix CLI version probe failed (invalid executable specification). Verify REPOMIX_BINARY points to a valid executable.";
+        }
+        if (probeSpec) {
           const out = spawnSync(probeSpec.command, probeSpec.args, {
             encoding: "utf8",
-            timeout: 2500,
+            timeout: DEFAULT_PROBE_TIMEOUT_MS,
+            maxBuffer: 1024 * 1024,
             ...probeSpec.options,
           });
-          if (!out.error && out.status === 0) {
+          if (out.error) {
+            probeError = classifyRepomixProbeSpawnError(out.error, DEFAULT_PROBE_TIMEOUT_MS);
+          } else if (out.signal) {
+            const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+            const { category, hint } = classifyRepomixExitDiagnostics(out.status, out.signal, stderrText);
+            probeError = `Repomix CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`;
+          } else if (out.status !== 0) {
+            const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+            const { category, hint } = classifyRepomixExitDiagnostics(out.status, null, stderrText);
+            probeError = `Repomix CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`;
+          } else {
             version = (out.stdout || "").trim().slice(0, 80) || null;
             available = true;
-          } else {
-            const detail = out.error?.message || out.stderr || `repomix --version exited with status ${out.status}`;
-            probeError = redactSecrets(String(detail).trim()).slice(0, 200);
           }
-        } catch (err) {
-          probeError = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200);
         }
         sendResult(id, {
           available,
