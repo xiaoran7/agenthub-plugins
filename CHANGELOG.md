@@ -6,6 +6,7 @@
 
 - **`opencode` (`plugins/opencode`)**：新增原生 [OpenCode](https://github.com/anomalyco/opencode) ACP 适配插件（`id: "opencode"`、`session_prefix: "opencode_"`、`aliases: ["opencode_cli"]`），支持 `OPENCODE_BINARY` / PATH 探测、Windows `.cmd`/`.bat` shim 解析、AgentHub `"1.0"` 与 `opencode acp` 整数 `protocolVersion: 1` 协议转换、流式 `session/update` 前缀重写、`session/cancel`、`session/load` / `session/resume`、`session/request_permission`（`once` / `always` / `reject`）双向审批，以及基于 ACP 的 `agenthub/discover`、`agenthub/history` 与 `agenthub/models`；并在 `scripts/validate-plugins.mjs` 中补充隔离的 fake-CLI 协议回归测试。
 - **`zcode` (`plugins/zcode`)**：从 `plugin.json` 的 `aliases` 中移除 `"opencode"` 并将 `description` 更新为仅支持 ZCode，消除与独立 `opencode` 插件的路由冲突。
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
 
 ### Fixed & Improved
 
