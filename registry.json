@@ -44,8 +44,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/copilot-cli/adapter.mjs",
-          "sha256": "d5bdbadc61f75a2b1047bba9e574637688eb68d4c1d5a12055c2a186951129cd",
-          "size": 20619
+          "sha256": "2105c38eecd0fe534d2c3112fea91c73fc43879504f21168d7a003567967dcf1",
+          "size": 22157
         },
         {
           "path": "icon.svg",

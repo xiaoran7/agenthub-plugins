@@ -191,6 +191,32 @@ let activeChild = null;
 let initPromise = null;
 let childNextId = 1;
 const sessionMap = new Map();
+const activeTurns = new Map();
+
+function resolveSessionIds(rawSessionId) {
+  const rawSid = String(rawSessionId || "");
+  const nativeSid = sessionMap.get(rawSid) || toNativeId(rawSid);
+  const sessionKey = nativeSid ? toPrefixedId(nativeSid) : rawSid;
+  return { rawSid, nativeSid, sessionKey };
+}
+
+function registerTurn(sessionKey, turn) {
+  let turns = activeTurns.get(sessionKey);
+  if (!turns) {
+    turns = new Set();
+    activeTurns.set(sessionKey, turns);
+  }
+  turns.add(turn);
+}
+
+function unregisterTurn(sessionKey, turn) {
+  const turns = activeTurns.get(sessionKey);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    activeTurns.delete(sessionKey);
+  }
+}
 
 function isInstanceAlive(instance) {
   return Boolean(instance && instance.proc && !instance.proc.killed && instance.proc.exitCode === null);
@@ -619,12 +645,34 @@ async function runProbe() {
 }
 
 function forwardCancel(params = {}) {
-  if (!isInstanceAlive(activeChild)) return;
-  const rawSid = String(params.sessionId || "");
-  const nativeId = sessionMap.get(rawSid) || toNativeId(rawSid);
-  const nextParams = { ...params, sessionId: nativeId };
+  const { nativeSid, sessionKey } = resolveSessionIds(params.sessionId);
+  const turns = activeTurns.get(sessionKey);
+  let hasDispatchedTurn = false;
+  let hasPendingTurn = false;
+  let targetInstance = activeChild;
+
+  if (turns && turns.size > 0) {
+    for (const turn of turns) {
+      turn.cancelled = true;
+      if (turn.dispatched) {
+        hasDispatchedTurn = true;
+        if (turn.instance) {
+          targetInstance = turn.instance;
+        }
+      } else {
+        hasPendingTurn = true;
+      }
+    }
+  }
+
+  if (hasPendingTurn && !hasDispatchedTurn) {
+    return;
+  }
+
+  if (!isInstanceAlive(targetInstance)) return;
+  const nextParams = { ...params, sessionId: nativeSid };
   try {
-    activeChild.proc.stdin.write(
+    targetInstance.proc.stdin.write(
       JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
     );
   } catch {
@@ -661,15 +709,26 @@ async function handleRequest(msg) {
         break;
       }
       case "session/prompt": {
-        const instance = await ensureChildInit();
-        const rawSid = String(params.sessionId || "");
-        const nativeSid = sessionMap.get(rawSid) || toNativeId(rawSid);
-        if (rawSid && nativeSid) {
-          sessionMap.set(toPrefixedId(nativeSid), nativeSid);
+        const { rawSid, nativeSid, sessionKey } = resolveSessionIds(params.sessionId);
+        const turn = { cancelled: false, dispatched: false, instance: null };
+        registerTurn(sessionKey, turn);
+        try {
+          const instance = await ensureChildInit();
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          if (rawSid && nativeSid) {
+            sessionMap.set(toPrefixedId(nativeSid), nativeSid);
+          }
+          const nextParams = { ...params, sessionId: nativeSid };
+          turn.dispatched = true;
+          turn.instance = instance;
+          const res = await childRequest(instance, "session/prompt", nextParams);
+          sendResult(id, res ?? {});
+        } finally {
+          unregisterTurn(sessionKey, turn);
         }
-        const nextParams = { ...params, sessionId: nativeSid };
-        const res = await childRequest(instance, "session/prompt", nextParams);
-        sendResult(id, res ?? {});
         break;
       }
       case "session/cancel": {

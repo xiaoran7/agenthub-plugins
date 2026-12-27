@@ -521,6 +521,18 @@ try {
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
     };
 
+    const rpcRawAndNotifyInBatch = (method, params, notifyMethod, notifyParams) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        const payload =
+          JSON.stringify({ jsonrpc: "2.0", id, method, params }) +
+          "\n" +
+          JSON.stringify({ jsonrpc: "2.0", method: notifyMethod, params: notifyParams }) +
+          "\n";
+        child.stdin.write(payload);
+      });
+
     const respond = (id, result) => {
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
     };
@@ -572,7 +584,17 @@ try {
       child.kill();
     };
 
-    return { rpcRaw, notify, respond, notifications, incomingRequests, waitForNotification, waitForRequest, close };
+    return {
+      rpcRaw,
+      notify,
+      rpcRawAndNotifyInBatch,
+      respond,
+      notifications,
+      incomingRequests,
+      waitForNotification,
+      waitForRequest,
+      close,
+    };
   }
 
   // 5a. Missing binary probe
@@ -1076,6 +1098,125 @@ if (args.includes("--stdio")) {
     assert.equal(latePrompt.result?.pid, lateNew1.result?.pid);
   } finally {
     lateExitSession.close();
+  }
+
+  // 5i. Same-batch immediate session/cancel settles as cancelled without dispatching to CLI,
+  // while in-flight cancel forwards to CLI and the next turn still succeeds
+  const immediateCancelTraceFile = path.join(copilotHome, "immediate-cancel-trace.ndjson");
+  const fakeImmediateCancelBin = writeFakeCopilotCli(
+    "fake-copilot-immediate-cancel",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+const traceFile = ${JSON.stringify(immediateCancelTraceFile)};
+const record = (entry) => {
+  fs.appendFileSync(traceFile, JSON.stringify(entry) + "\\n", "utf8");
+};
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let activePrompt = null;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "native_imm_cancel_1" } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    record({ method: "session/prompt", sessionId: msg.params?.sessionId, text });
+    if (text === "in-flight-cancel") {
+      activePrompt = { id: msg.id, sessionId: msg.params.sessionId };
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: msg.params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "in-flight-started" } },
+          },
+        }) + "\\n",
+      );
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    record({ method: "session/cancel", sessionId: msg.params?.sessionId });
+    if (activePrompt && msg.params?.sessionId === activePrompt.sessionId) {
+      const p = activePrompt;
+      activePrompt = null;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: p.id, result: { stopReason: "cancelled" } }) + "\\n");
+    }
+  }
+});
+`,
+  );
+  const immCancelSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeImmediateCancelBin }),
+  );
+  try {
+    const immNew = await immCancelSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] });
+    assert.equal(immNew.error, undefined);
+    assert.equal(immNew.result?.sessionId, "copilot_native_imm_cancel_1");
+
+    // Same-batch two lines in a single stdin.write: session/prompt + session/cancel notification
+    const sameBatchRes = await immCancelSession.rpcRawAndNotifyInBatch(
+      "session/prompt",
+      {
+        sessionId: "copilot_native_imm_cancel_1",
+        prompt: [{ type: "text", text: "same-batch-cancel" }],
+      },
+      "session/cancel",
+      { sessionId: "copilot_native_imm_cancel_1" },
+    );
+    assert.equal(sameBatchRes.error, undefined);
+    assert.equal(sameBatchRes.result?.stopReason, "cancelled");
+
+    // In-flight cancel: wait until prompt is dispatched and running, then cancel
+    const inFlightPromise = immCancelSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_imm_cancel_1",
+      prompt: [{ type: "text", text: "in-flight-cancel" }],
+    });
+    const startedChunk = await immCancelSession.waitForNotification(
+      (n) => n.method === "session/update" && n.params?.update?.content?.text === "in-flight-started",
+    );
+    assert.equal(startedChunk.params.sessionId, "copilot_native_imm_cancel_1");
+    immCancelSession.notify("session/cancel", { sessionId: "copilot_native_imm_cancel_1" });
+    const inFlightRes = await inFlightPromise;
+    assert.equal(inFlightRes.error, undefined);
+    assert.equal(inFlightRes.result?.stopReason, "cancelled");
+
+    // Next turn on the same session executes normally
+    const nextTurnRes = await immCancelSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_imm_cancel_1",
+      prompt: [{ type: "text", text: "next-turn-ok" }],
+    });
+    assert.equal(nextTurnRes.error, undefined);
+    assert.equal(nextTurnRes.result?.stopReason, "end_turn");
+
+    const traceEvents = fs
+      .readFileSync(immediateCancelTraceFile, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(traceEvents, [
+      { method: "session/prompt", sessionId: "native_imm_cancel_1", text: "in-flight-cancel" },
+      { method: "session/cancel", sessionId: "native_imm_cancel_1" },
+      { method: "session/prompt", sessionId: "native_imm_cancel_1", text: "next-turn-ok" },
+    ]);
+  } finally {
+    immCancelSession.close();
   }
   console.log("PASS: copilot_cli ACP plugin isolated fake-CLI tests");
 } finally {
