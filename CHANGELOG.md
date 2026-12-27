@@ -5,6 +5,7 @@
 ### Added
 
 - **`pi_coding_agent` (`plugins/pi-coding-agent`)**：新增 [Pi Coding Agent (`earendil-works/pi`)](https://github.com/earendil-works/pi) 零依赖 ACP 适配插件（`session_prefix: "pi_agent_"`，`approvals: false`），支持严格 LF-only `StringDecoder("utf8")` JSONL 帧解析、v1.12.0 `prompt`/`agent_settled` 自动重试与 `abort` 取消状态机、持久 `pi --mode rpc` 子进程优雅回收、`get_available_models` / `set_model` 模型选择与本地配置回退、离线 JSONL v3 树形会话扫描与历史重建、路径遍历/符号链接逃逸防护及完整伪 CLI 端到端校验。
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
 
 ### Fixed & Improved
 

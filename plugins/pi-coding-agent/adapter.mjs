@@ -819,6 +819,79 @@ function terminateChildProcess(child) {
   });
 }
 
+const STDERR_CAPTURE_LIMIT = 4096;
+
+function formatPiSpawnError(err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES" || code === "EPERM") {
+    return `Failed to launch Pi CLI (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update PI_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Failed to launch Pi CLI (missing binary or dependency: ENOENT). Verify that Pi CLI is installed properly or update PI_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Failed to launch Pi CLI (invalid executable: ENOEXEC). Verify that PI_BINARY points to a runnable executable.";
+  }
+  return `Failed to launch Pi CLI (spawn error${code ? `: ${code}` : ""}). Verify that Pi CLI is installed and PI_BINARY points to a valid executable.`;
+}
+
+function classifyPiExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'pi' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run 'pi' in a terminal to sign in or refresh your credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'pi' in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Pi CLI is installed properly or update PI_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'pi' in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'pi' in a terminal to inspect local diagnostics and check your installation or authentication.",
+  };
+}
+
+function formatPiExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyPiExitDiagnostics(code, signal, stderrText);
+  return `Pi CLI RPC process ${status} (${category}). ${hint}`;
+}
+
 function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeId = null }) {
   const version = probeBinaryVersion(binary);
   const supportsAgentSettled = isVersionAtLeast(version, [1, 12, 0]);
@@ -878,8 +951,8 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
   });
 
   child.stderr.on("data", (chunk) => {
-    if (client.stderrBuf.length < 4096) {
-      client.stderrBuf += chunk.toString("utf8");
+    if (client.stderrBuf.length < STDERR_CAPTURE_LIMIT) {
+      client.stderrBuf = (client.stderrBuf + chunk.toString("utf8")).slice(0, STDERR_CAPTURE_LIMIT);
     }
   });
 
@@ -1093,12 +1166,11 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
   };
 
   child.on("error", (err) => {
-    handleChildTermination(err instanceof Error ? err.message : String(err));
+    handleChildTermination(formatPiSpawnError(err));
   });
 
-  child.on("close", (code) => {
-    const detail = client.stderrBuf.trim() || `pi exited with code ${code}`;
-    handleChildTermination(detail);
+  child.on("close", (code, signal) => {
+    handleChildTermination(formatPiExitError(code, signal, client.stderrBuf));
   });
 
   return client;
