@@ -4,6 +4,121 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "copilot_cli",
+      "name": "Copilot CLI",
+      "display_name": "GitHub Copilot CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "GitHub Copilot CLI ACP stdio adapter supporting launch, streaming, turn cancellation, bidirectional tool permission approvals, and authentication diagnostics",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/copilot-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "copilot_",
+      "icon": "icon.svg",
+      "aliases": [
+        "copilot",
+        "github_copilot",
+        "github-copilot"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": true,
+        "resume": false,
+        "models": false,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "copilot"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/copilot-cli/adapter.mjs",
+          "sha256": "2105c38eecd0fe534d2c3112fea91c73fc43879504f21168d7a003567967dcf1",
+          "size": 22157
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/copilot-cli/icon.svg",
+          "sha256": "4b2f9c2dd0bba7a465849398caabc18d0c4679b2c587912ea729c807ce274f4e",
+          "size": 701
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/copilot-cli/plugin.json",
+          "sha256": "373b724245fa7b01011b82201279c473b80944caa764a2c97a91b237ab3a0233",
+          "size": 956
+        }
+      ]
+    },
+    {
+      "id": "dsh_acp",
+      "name": "DSH ACP",
+      "display_name": "DeepSeek Harness (DSH ACP)",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "DeepSeek Harness (@deepseek-ai/dsh v0.4.0-rc.1) 独立 ACP Profile 适配插件，支持隔离 Profile 启动、会话发现与恢复、模型/推理强度配置、流式输出与一次一审权限桥接",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/dsh-acp",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "dshacp_",
+      "icon": "icon.svg",
+      "aliases": [
+        "dsh_acp",
+        "deepseek_dsh"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "dsh"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/dsh-acp/adapter.mjs",
+          "sha256": "1e289b59c62f960b3348f876a60ce0e2ff07173c288840925c61f48d71140d8d",
+          "size": 28657
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/dsh-acp/icon.svg",
+          "sha256": "11a0811a836ce0b86f4c916dd249a8293bc0c6a303997fec36bd57194520987d",
+          "size": 446
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/dsh-acp/plugin.json",
+          "sha256": "3786e3a229fd42122ddbef132e348f4c2362f82fd8238ee96308fa8996b6c2f0",
+          "size": 966
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
@@ -42,8 +157,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/gemini-cli/adapter.mjs",
-          "sha256": "dcb8ab3c46770206520195a42a1d5787fac6aea3b7ac11bacf0b680a4cbcb36e",
-          "size": 27654
+          "sha256": "ec462f7a3a7a6b4ec445ff2f880db4999599d38572f7281c667544221a0015df",
+          "size": 41803
         },
         {
           "path": "icon.svg",
@@ -99,8 +214,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/grok-build/adapter.mjs",
-          "sha256": "792143d0faa529178020bbd8446bf09bd203bc5c4b00496c75b939b897ca4ce2",
-          "size": 26763
+          "sha256": "561e1e432904a03306478cc45e4fd46c8963c07ea2fba66329113527876c653d",
+          "size": 28942
         },
         {
           "path": "icon.svg",
@@ -171,6 +286,183 @@
           "url": "plugins/hermes-agent/plugin.json",
           "sha256": "36cf68e2b722e408d6fdab8a574faf1cabd368e6c3fd5675b5f433e80712b337",
           "size": 923
+        }
+      ]
+    },
+    {
+      "id": "magpie",
+      "name": "Magpie",
+      "display_name": "Magpie Gateway",
+      "version": "1.0.0",
+      "category": "gateway",
+      "description": "Official read-only Magpie gateway ACP plugin for health probing, model catalog discovery, capability tiering, and route metadata.",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/magpie",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "magpie_",
+      "icon": "icon.svg",
+      "aliases": [
+        "magpie_gateway",
+        "magpie-gateway"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": false,
+        "resume": false,
+        "models": true,
+        "history": false,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "node"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/magpie/adapter.mjs",
+          "sha256": "a286ac1d334bc0501ef4d1793af67ac308b8c72468a4f96e9625ccf9f99cc3f1",
+          "size": 16081
+        },
+        {
+          "path": "http-client.mjs",
+          "url": "plugins/magpie/http-client.mjs",
+          "sha256": "3caebda74608e0b68972c33fda614d3a0802a257cc319e32cf02effa97e72eb0",
+          "size": 10763
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/magpie/icon.svg",
+          "sha256": "6b620920abb76f2feb5d47b9a1bcae5f9efdd927b2f993de13edb76a5cc0e6b2",
+          "size": 457
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/magpie/plugin.json",
+          "sha256": "153668530a6e57b631060728a8d80fb674f19adf8244a1843a9764e462e468d0",
+          "size": 862
+        }
+      ]
+    },
+    {
+      "id": "openclaw",
+      "name": "OpenClaw",
+      "display_name": "OpenClaw",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "OpenClaw local Gateway ACP bridge plugin supporting session discovery, launch, resume, streaming, cancellation, and tool approvals",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/openclaw",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "openclaw_",
+      "icon": "icon.svg",
+      "aliases": [
+        "open_claw"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "openclaw"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/openclaw/adapter.mjs",
+          "sha256": "7b63bf3b6dc48002e0ff0d13964fe7cad6f9d52afb9baf7f1fa24b09aa0b39ea",
+          "size": 18403
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/openclaw/icon.svg",
+          "sha256": "3d2098e9d2d1da99a798efc40182c046d7c59dda29fbd43f3ba194f55d561f65",
+          "size": 570
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/openclaw/plugin.json",
+          "sha256": "9da28477ad3fe2352f645cf7952d62022c4728dadceabc621f69ab657471f070",
+          "size": 868
+        }
+      ]
+    },
+    {
+      "id": "qoder_cli",
+      "name": "Qoder CLI",
+      "display_name": "Qoder CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Qoder CLI ACP 适配插件，支持离线本地会话发现、历史读取、Windows npm shim 解析与 --acp 协议代理",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/qoder-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "qoder_",
+      "icon": "icon.svg",
+      "aliases": [
+        "qoder",
+        "qodercli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "qodercli",
+          "qoder"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/qoder-cli/adapter.mjs",
+          "sha256": "82cb5f561f18a55c44452161eba5755de86ca1fe2622208f9dabac27df71904e",
+          "size": 28839
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/qoder-cli/icon.svg",
+          "sha256": "59db33e3f02fd8686bdfc939f87bd9b07b960b9b42fd8505dfc80657b9dffbb0",
+          "size": 478
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/qoder-cli/plugin.json",
+          "sha256": "f06a4ff62b46ebffb4c2d4d15ce3944c598c286ad9b408d4f6d41985807e838c",
+          "size": 887
         }
       ]
     },
