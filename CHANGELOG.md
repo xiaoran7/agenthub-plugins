@@ -4,6 +4,7 @@
 
 ### Added
 
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
 - **`qoder_cli` (`plugins/qoder-cli`)**: Added zero-dependency Qoder CLI ACP plugin (`schema_version: 1`, prefix `qoder_`, targeting upstream `@qoder-ai/qodercli@1.2.6`) with integer `protocolVersion: 1` stdio ACP bridging (`session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/request_permission`, `session/update`), fast offline `agenthub/probe`/`agenthub/discover`/`agenthub/history` over local JSONL transcripts with real `cwd` extraction, title precedence, and `realpathSync` traversal protection, plus Windows `.cmd` npm shim resolution without `shell: true`. Extended `scripts/validate-plugins.mjs` with isolated fake-CLI, missing-CLI, two-turn streaming, cancellation, traversal, and space-and-CJK Windows shim tests.
 
 ### Fixed & Improved
