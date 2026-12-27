@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "hermes_agent",
+  "name": "Hermes Agent",
+  "display_name": "Nous Hermes Agent",
+  "version": "1.0.0",
+  "category": "agent",
+  "description": "Nous Research Hermes Agent ACP 适配插件，支持 profile 隔离、多会话并发流式对话、会话恢复与只读状态发现",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/hermes-agent",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "hermes_",
+  "icon": "icon.svg",
+  "aliases": [
+    "hermes",
+    "hermes-agent"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "hermes",
+      "hermes-acp"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "resume": true,
+    "models": true,
+    "history": true,
+    "approvals": true
+  }
+}

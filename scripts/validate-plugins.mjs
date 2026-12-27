@@ -41,9 +41,22 @@ function validateRegistryOnDisk(repoRoot, { minPlugins = 1 } = {}) {
   assert.equal(reg.schema_version, 1);
   assert.ok(Array.isArray(reg.plugins) && reg.plugins.length >= minPlugins);
 
+  const seenPrefixes = new Map();
   for (const plugin of reg.plugins) {
     assert.match(plugin.id, /^[a-z][a-z0-9_-]{1,63}$/);
+    assert.ok(plugin.session_prefix, `Missing session_prefix for ${plugin.id}`);
     assert.ok(Array.isArray(plugin.files) && plugin.files.length >= 2);
+    const prefixes = [
+      plugin.session_prefix,
+      ...(Array.isArray(plugin.session_prefixes) ? plugin.session_prefixes : []),
+    ].filter(Boolean);
+    for (const prefix of new Set(prefixes)) {
+      assert.ok(
+        !seenPrefixes.has(prefix),
+        `Duplicate session_prefix "${prefix}" shared by ${seenPrefixes.get(prefix)} and ${plugin.id}`,
+      );
+      seenPrefixes.set(prefix, plugin.id);
+    }
     const pluginDir = resolvePluginDir(repoRoot, plugin);
     validateRegistryEntry(plugin, { pluginDir });
     for (const file of plugin.files) {
@@ -66,7 +79,7 @@ function validateRegistryOnDisk(repoRoot, { minPlugins = 1 } = {}) {
 }
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const registry = validateRegistryOnDisk(rootDir, { minPlugins: 3 });
+const registry = validateRegistryOnDisk(rootDir, { minPlugins: 4 });
 console.log("PASS: registry.json SHA-256, contract & deterministic rebuild validation");
 
 function startAdapterSession(pluginDir, envOverrides = {}) {
@@ -339,6 +352,8 @@ try {
   assert.equal(zHistLegacy.items[0].text, "hello zcode");
   const zEntry = registry.plugins.find((p) => p.id === "zcode");
   assert.ok(zEntry?.session_prefixes?.includes("sess_"));
+  assert.ok(!zEntry?.aliases?.includes("opencode"), "zcode must no longer claim opencode alias");
+  assert.ok(zEntry?.aliases?.includes("z_code"));
   console.log("PASS: zcode ACP plugin fixture test");
 
   // 2. Grok Build synthetic fixture
@@ -810,6 +825,17 @@ try {
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
 
+  await (await import("./validate-opencode.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-ccusage.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-pi-coding-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-kimi-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-hermes-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-repomix.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-mistral-vibe.mjs")).default({ rootDir, tmpHome, callAdapter });
+  await (await import("./validate-openhands.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-kiro-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-factory-droid.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw });
+  await (await import("./validate-qwen-code.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   // 3b. Gemini CLI async cache, invalidation, history fallback, and concurrent initialize tests
   const gemProj2Dir = path.join(tmpHome, ".gemini", "tmp", "hash2");
   const gemChats2Dir = path.join(gemProj2Dir, "chats");
@@ -1295,8 +1321,11 @@ try {
   // 4. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
+  const vibeEntry = registry.plugins.find((p) => p.id === "mistral_vibe");
   assert.equal(gemEntry?.version, "1.0.1");
   assert.equal(grokEntry?.version, "1.0.1");
+  assert.equal(vibeEntry?.version, "1.0.0");
+  assert.equal(vibeEntry?.session_prefix, "vibe_");
 
   const shimDir = path.join(tmpHome, "npm-shims");
   const targetScriptDir = path.join(shimDir, "node_modules", "@acme", "cli", "dist");
@@ -1308,11 +1337,182 @@ try {
     cmdShim,
     '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@acme\\cli\\dist\\index.js" %*\r\n',
   );
+  const repomixBinDir = path.join(shimDir, "node_modules", "repomix", "bin");
+  fs.mkdirSync(repomixBinDir, { recursive: true });
+  const repomixCjsTarget = path.join(repomixBinDir, "repomix.cjs");
+  fs.writeFileSync(repomixCjsTarget, "console.log('1.19.0');\n");
+  const repomixCmdShim = path.join(shimDir, "repomix.cmd");
+  fs.writeFileSync(
+    repomixCmdShim,
+    '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\repomix\\bin\\repomix.cjs" %*\r\n',
+  );
   const { resolveSpawnSpec: resolveGemSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/gemini-cli/adapter.mjs")).href
   );
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveOpencodeSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/opencode/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveCcusageSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/ccusage/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolvePiSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/pi-coding-agent/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveKimiSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/kimi-cli/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveHermesSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/hermes-agent/adapter.mjs")).href
+  );
+  const {
+    resolveSpawnSpec: resolveRepomixSpawn,
+    evaluateTokenBudget: evaluateRepomixBudget,
+    formatRepomixExitError,
+  } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/repomix/adapter.mjs")).href
+  );
+  const signalExitErr = formatRepomixExitError(null, "SIGTERM", "PRIVATE_SIGNAL_MARKER_8811");
+  assert.ok(!signalExitErr.message.includes("PRIVATE_SIGNAL_MARKER_8811"));
+  assert.match(signalExitErr.message, /terminated by signal SIGTERM/i);
+  assert.match(signalExitErr.message, /signal termination/i);
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Total Tokens: 15\n",
+      stdoutTruncated: false,
+      tokenBudget: 20,
+      maxStdoutBytes: 600,
+    }).status,
+    "verified",
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Total Tokens: 500\n",
+      stdoutTruncated: false,
+      tokenBudget: 20,
+      maxStdoutBytes: 600,
+    }).status,
+    "exceeded",
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Total Tokens: 5",
+      stdoutTruncated: true,
+      tokenBudget: 20,
+      maxStdoutBytes: 100,
+    }).status,
+    "unverified",
+  );
+  assert.equal(
+    evaluateRepomixBudget({
+      stdout: "Repomix Token Count Tree\n├── src/index.js (10 tokens)\n",
+      stdoutTruncated: false,
+      tokenBudget: 20,
+      maxStdoutBytes: 600,
+    }).status,
+    "unverified",
+  );
+  const spoofedThenOver = evaluateRepomixBudget({
+    stdout: "src/Total Tokens: 2.txt\nTotal Tokens: 500\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(spoofedThenOver.status, "exceeded");
+  assert.equal(spoofedThenOver.tokens, 500);
+
+  const spoofedOnly = evaluateRepomixBudget({
+    stdout: "src/Token count: 2.txt",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(spoofedOnly.status, "unverified");
+  assert.equal(spoofedOnly.tokens, null);
+
+  const suffixedCount = evaluateRepomixBudget({
+    stdout: "Total Tokens: 5k",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(suffixedCount.status, "unverified");
+  assert.equal(suffixedCount.tokens, null);
+
+  const malformedComma = evaluateRepomixBudget({
+    stdout: "Total Tokens: 1,23\n",
+    stdoutTruncated: false,
+    tokenBudget: 2000,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(malformedComma.status, "unverified");
+  assert.equal(malformedComma.tokens, null);
+
+  const conflictingTotals = evaluateRepomixBudget({
+    stdout: "Total Tokens: 10\nTotal Tokens: 500\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(conflictingTotals.status, "unverified");
+  assert.equal(conflictingTotals.tokens, null);
+  assert.match(conflictingTotals.reason || "", /conflicting total token counts/i);
+
+  const conflictingLabels = evaluateRepomixBudget({
+    stdout: "Total Tokens: 10\nToken count: 500\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(conflictingLabels.status, "unverified");
+  assert.equal(conflictingLabels.tokens, null);
+
+  const validAndMalformed = evaluateRepomixBudget({
+    stdout: "Total Tokens: 10\nTotal Tokens: 5k\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(validAndMalformed.status, "unverified");
+  assert.equal(validAndMalformed.tokens, null);
+
+  const thousandsOk = evaluateRepomixBudget({
+    stdout: "Total Tokens: 1,234\n",
+    stdoutTruncated: false,
+    tokenBudget: 2000,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(thousandsOk.status, "verified");
+  assert.equal(thousandsOk.tokens, 1234);
+
+  const thousandsOver = evaluateRepomixBudget({
+    stdout: "  Total Tokens: 1,234,567 tokens\n",
+    stdoutTruncated: false,
+    tokenBudget: 2000,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(thousandsOver.status, "exceeded");
+  assert.equal(thousandsOver.tokens, 1234567);
+
+  const agreeingDuplicates = evaluateRepomixBudget({
+    stdout: "Total Tokens: 15\nTotal token count: 15\n",
+    stdoutTruncated: false,
+    tokenBudget: 20,
+    maxStdoutBytes: 600,
+  });
+  assert.equal(agreeingDuplicates.status, "verified");
+  assert.equal(agreeingDuplicates.tokens, 15);
+  const {
+    resolveSpawnSpec: resolveDroidSpawn,
+    mapPermissionModeToAutonomyLevel,
+    mapExitCodeToError,
+  } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/factory-droid/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveQwenSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/qwen-code/adapter.mjs")).href
   );
   const { resolveSpawnSpec: resolveCcsSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/ccs/adapter.mjs")).href
@@ -1323,20 +1523,80 @@ try {
   const { resolveSpawnSpec: resolveDshSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/dsh-acp/adapter.mjs")).href
   );
+  const { resolveSpawnSpec: resolveOhSpawn } = await import("../plugins/openhands/adapter.mjs");
+  const { resolveSpawnSpec: resolveKiroSpawn } = await import("../plugins/kiro-cli/adapter.mjs");
+  const { resolveSpawnSpec: resolveClineSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/cline-cli/adapter.mjs")).href
+  );
   const { resolveSpawnSpec: resolveAugmentSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/augment-code/adapter.mjs")).href
   );
   const { resolveSpawnSpec: resolveOpenClawSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/openclaw/adapter.mjs")).href
   );
+  const { resolveSpawnSpec: resolveGooseSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/goose/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveVibeSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/mistral-vibe/adapter.mjs")).href
+  );
+  const { resolveSpawnSpec: resolveMcpInspectorSpawn, discoverInspectorBinary } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/mcp-inspector/adapter.mjs")).href
+  );
+  const fallbackBinDir = path.join(tmpHome, "mcp-fallback-bin");
+  fs.mkdirSync(fallbackBinDir, { recursive: true });
+  const fallbackInspectorBin = path.join(fallbackBinDir, "inspector");
+  fs.writeFileSync(fallbackInspectorBin, "#!/bin/sh\necho 2.21.0\n", "utf8");
+  assert.equal(
+    discoverInspectorBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: fallbackBinDir }, "linux"),
+    fallbackInspectorBin,
+  );
+  assert.equal(mapPermissionModeToAutonomyLevel(undefined), "off");
+  assert.equal(mapPermissionModeToAutonomyLevel("readOnly"), "off");
+  assert.equal(mapPermissionModeToAutonomyLevel("acceptEdits"), "low");
+  assert.equal(mapPermissionModeToAutonomyLevel("bypassPermissions"), "medium");
+  assert.equal(mapPermissionModeToAutonomyLevel("high"), "high");
+
+  const droidSyntheticEmail = "exit-test@example.invalid";
+  const droidSyntheticPrivateNote = "PRIVATE_EXIT_DETAIL";
+  for (const [code, signal, expectedRpcCode, expectedCategory] of [
+    [1, null, -32000, "runtime_error"],
+    [2, null, -32602, "invalid_arguments"],
+    [129, "SIGHUP", -32800, "signal_terminated"],
+    [130, "SIGINT", -32800, "signal_terminated"],
+    [143, "SIGTERM", -32800, "signal_terminated"],
+    [42, null, -32000, "process_exit"],
+  ]) {
+    const mapped = mapExitCodeToError(code, signal, `${droidSyntheticEmail} ${droidSyntheticPrivateNote}`);
+    assert.equal(mapped.code, expectedRpcCode);
+    assert.equal(mapped.data?.category, expectedCategory);
+    assert.equal(mapped.data?.exitCode, code);
+    assert.ok(!mapped.message.includes(droidSyntheticEmail));
+    assert.ok(!mapped.message.includes(droidSyntheticPrivateNote));
+  }
+
   for (const resolver of [
     resolveGemSpawn,
     resolveGrokSpawn,
+    resolveOpencodeSpawn,
+    resolveCcusageSpawn,
+    resolvePiSpawn,
+    resolveKimiSpawn,
+    resolveHermesSpawn,
+    resolveDroidSpawn,
+    resolveQwenSpawn,
     resolveCcsSpawn,
     resolveAugmentSpawn,
     resolveCopilotSpawn,
+    resolveOhSpawn,
+    resolveKiroSpawn,
     resolveDshSpawn,
     resolveOpenClawSpawn,
+    resolveGooseSpawn,
+    resolveRepomixSpawn,
+    resolveVibeSpawn,
+    resolveClineSpawn,
+    resolveMcpInspectorSpawn,
   ]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
@@ -1350,6 +1610,31 @@ try {
     assert.equal(fallback.options.windowsHide, true);
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
+  const resolvedRepomix = resolveRepomixSpawn(repomixCmdShim, ["--version"], "win32");
+  assert.equal(resolvedRepomix.command, process.execPath);
+  assert.deepEqual(resolvedRepomix.args, [repomixCjsTarget, "--version"]);
+  assert.equal(resolvedRepomix.options.shell, undefined);
+  assert.equal(resolvedRepomix.options.windowsHide, true);
+  const vibeExe = resolveVibeSpawn("C:\\Users\\dev\\.local\\bin\\vibe-acp.exe", ["--version"], "win32");
+  assert.equal(vibeExe.command, "C:\\Users\\dev\\.local\\bin\\vibe-acp.exe");
+  assert.deepEqual(vibeExe.args, ["--version"]);
+  assert.equal(vibeExe.options.shell, undefined);
+  assert.equal(vibeExe.options.windowsHide, true);
+  // Cline-specific extensionless npm bin shim: node_modules/cline/bin/cline
+  const clineBinDir = path.join(shimDir, "node_modules", "cline", "bin");
+  fs.mkdirSync(clineBinDir, { recursive: true });
+  const clineBinTarget = path.join(clineBinDir, "cline");
+  fs.writeFileSync(clineBinTarget, "#!/usr/bin/env node\nconsole.log('3.0.77');\n");
+  const clineCmdShim = path.join(shimDir, "cline.cmd");
+  fs.writeFileSync(
+    clineCmdShim,
+    '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\cline\\bin\\cline" %*\r\n',
+  );
+  const resolvedCline = resolveClineSpawn(clineCmdShim, ["--acp"], "win32");
+  assert.equal(resolvedCline.command, process.execPath);
+  assert.deepEqual(resolvedCline.args, [clineBinTarget, "--acp"]);
+  assert.equal(resolvedCline.options.shell, undefined);
+  assert.equal(resolvedCline.options.windowsHide, true);
 
   // 4b. Copilot CLI npm-loader.js .cmd shim and native executable resolution
   const copilotLoaderDir = path.join(shimDir, "node_modules", "@github", "copilot");
@@ -4802,7 +5087,7 @@ rl.on("line", (line) => {
   assert.equal(augEntry.capabilities?.models, true);
   assert.equal(augEntry.capabilities?.history, true);
   assert.equal(augEntry.capabilities?.approvals, true);
-  assert.equal(augEntry.capabilities?.slash_commands, false);
+  assert.equal(Object.hasOwn(augEntry.capabilities, "slash_commands"), false);
 
   const augPluginDir = path.join(rootDir, "plugins/augment-code");
   const augDataDir = path.join(tmpHome, "augment-data");
@@ -5529,6 +5814,8 @@ rl.on("line", async (line) => {
     augSess.close();
   }
 
+  await (await import("./validate-cursor-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, cmdShim, jsTarget, shimDir });
+  await (await import("./validate-goose.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
   // 8. Child process & probe diagnostics hardening tests
   const diagDir = path.join(tmpHome, "diag-fixtures");
   fs.mkdirSync(diagDir, { recursive: true });
@@ -5908,6 +6195,8 @@ rl.on("line", async (line) => {
     console.log("PASS: probe executability, exit/signal/timeout, and healthy control tests");
   }
 
+  await (await import("./validate-cline-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-mcp-inspector.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   // 7. Helper to create isolated temporary plugin repositories under tmpHome
   const fixturesRoot = path.join(tmpHome, "registry-fixtures");
   fs.mkdirSync(fixturesRoot, { recursive: true });
@@ -6170,7 +6459,7 @@ rl.on("line", async (line) => {
   }
 
   // G02: Non-boolean capabilities
-  for (const badCaps of [{ discover: "yes" }, { launch: 1 }, { approvals: "false" }, "invalid"]) {
+  for (const badCaps of [{ discover: "yes" }, { launch: 1 }, { approvals: "false" }, { cancel: true }, "invalid"]) {
     const repo = createFixtureRepo([
       {
         folder: "bad-caps",
@@ -6603,6 +6892,7 @@ rl.on("line", async (line) => {
   // 9. Magpie standalone usage module & 8-rule synthetic parity fixture suite
   await validateMagpieUsageParity({ rootDir, tmpHome, registry });
 
+  await (await import("./validate-jetbrains-junie.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
   // 10. CCS account-profile ACP plugin isolated fake-CLI tests
   const ccsEntry = registry.plugins.find((p) => p.id === "ccs");
   assert.ok(ccsEntry, "Missing ccs entry in registry.json");
@@ -7077,6 +7367,7 @@ rl.on("line", async (line) => {
     ccsDiagClient.close();
   }
   console.log("PASS: ccs ACP plugin isolated fake-CLI tests");
+  await (await import("./validate-cc-switch.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }

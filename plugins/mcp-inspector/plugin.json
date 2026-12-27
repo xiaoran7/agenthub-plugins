@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "mcp_inspector",
+  "name": "MCP Inspector",
+  "display_name": "MCP Inspector",
+  "version": "1.0.0",
+  "category": "tool",
+  "description": "Read-only Model Context Protocol (MCP) Inspector utility plugin backed by @modelcontextprotocol/inspector v2.21.0 CLI for local stdio server discovery, tool catalog inspection, and --strict schema diagnostics.",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/mcp-inspector",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "mcpinsp_",
+  "icon": "icon.svg",
+  "aliases": [
+    "mcp-inspector",
+    "inspector"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "mcp-inspector",
+      "inspector"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": false,
+    "resume": false,
+    "models": false,
+    "history": true,
+    "approvals": false
+  }
+}

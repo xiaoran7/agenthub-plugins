@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "factory_droid",
+  "name": "Factory Droid",
+  "display_name": "Factory Droid",
+  "version": "1.0.0",
+  "category": "agent",
+  "description": "Factory Droid ACP 适配插件，通过官方 stream-jsonrpc (1.509.0) 协议驱动 droid exec，支持只读默认策略、多轮流式对话、取消中断、模型列表与双向审批",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/factory-droid",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "droid_",
+  "icon": "icon.svg",
+  "aliases": [
+    "droid",
+    "factory"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "transport": "acp_stdio",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "droid"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": false,
+    "launch": true,
+    "resume": true,
+    "models": true,
+    "history": false,
+    "approvals": true
+  }
+}

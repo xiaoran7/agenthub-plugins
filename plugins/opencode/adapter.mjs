@@ -1,0 +1,913 @@
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { pathToFileURL } from "node:url";
+
+const PLUGIN_NAME = "agenthub-opencode-acp";
+const PLUGIN_VERSION = "1.0.0";
+const SESSION_PREFIX = "opencode_";
+const DEFAULT_METADATA_TIMEOUT_MS = 4500;
+const PROBE_TIMEOUT_MS = 2500;
+
+function getMetadataTimeoutMs() {
+  const raw = Number(process.env.OPENCODE_METADATA_TIMEOUT_MS || DEFAULT_METADATA_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_METADATA_TIMEOUT_MS;
+  return Math.max(500, Math.min(5000, Math.floor(raw)));
+}
+
+function toPrefixedId(id) {
+  if (!id) return "";
+  return id.startsWith(SESSION_PREFIX) ? id : `${SESSION_PREFIX}${id}`;
+}
+
+function toNativeId(id) {
+  if (!id) return "";
+  return id.startsWith(SESSION_PREFIX) ? id.slice(SESSION_PREFIX.length) : id;
+}
+
+function parseNpmCmdTarget(cmdPath) {
+  try {
+    const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
+    const patterns = [
+      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+    ];
+    for (const re of patterns) {
+      const match = re.exec(content);
+      if (!match) continue;
+      const rel = match[1].replace(/^[\\/]+/, "").replace(/\\/g, path.sep);
+      const candidate = path.resolve(path.dirname(cmdPath), rel);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    }
+  } catch {
+    // fall through to cmd shell wrapper
+  }
+  return null;
+}
+
+export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    const jsTarget = parseNpmCmdTarget(bin);
+    if (jsTarget) {
+      return {
+        command: process.execPath,
+        args: [jsTarget, ...args],
+        options: { windowsHide: true },
+      };
+    }
+    const unsafe = /[\r\n&|<>^%!"']/;
+    for (const arg of [bin, ...args]) {
+      if (unsafe.test(String(arg))) {
+        throw new Error("Unsafe shell metacharacter in Windows command argument");
+      }
+    }
+    return {
+      command: bin,
+      args,
+      options: { shell: true, windowsHide: true },
+    };
+  }
+  return {
+    command: bin,
+    args,
+    options: {},
+  };
+}
+
+function isRegularFile(filePath) {
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function discoverOpencodeBinary() {
+  const override = (process.env.OPENCODE_BINARY || "").trim();
+  if (override) {
+    return isRegularFile(override) ? override : null;
+  }
+  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  const candidates = [
+    path.join(home, ".opencode", "bin", "opencode"),
+    path.join(home, ".opencode", "bin", "opencode.exe"),
+    path.join(home, ".local", "bin", "opencode"),
+    path.join(home, ".local", "bin", "opencode.exe"),
+    path.join(home, ".cargo", "bin", "opencode"),
+    path.join(home, ".cargo", "bin", "opencode.exe"),
+    path.join(home, ".bun", "bin", "opencode"),
+    path.join(home, ".bun", "bin", "opencode.exe"),
+    path.join(home, "AppData", "Roaming", "npm", "opencode.cmd"),
+  ];
+  for (const c of candidates) {
+    if (isRegularFile(c)) return c;
+  }
+  const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of pathEnv) {
+    for (const ext of exts) {
+      const full = path.join(dir, `opencode${ext}`);
+      if (isRegularFile(full)) return full;
+    }
+  }
+  return null;
+}
+
+function resolveAbsoluteCwd(cwd) {
+  const raw = typeof cwd === "string" && cwd.trim() ? cwd.trim() : process.cwd();
+  return path.resolve(raw);
+}
+
+function parseTimestampMs(val) {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return val > 0 && val < 1e12 ? Math.floor(val * 1000) : Math.floor(val);
+  }
+  if (typeof val === "string" && val.trim()) {
+    const num = Number(val);
+    if (Number.isFinite(num)) {
+      return num > 0 && num < 1e12 ? Math.floor(num * 1000) : Math.floor(num);
+    }
+    const parsed = Date.parse(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function extractText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((c) => {
+        if (typeof c === "string") return c;
+        if (c && typeof c === "object") {
+          if (typeof c.text === "string") return c.text;
+          if (c.content && typeof c.content.text === "string") return c.content.text;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (content && typeof content === "object") {
+    if (typeof content.text === "string") return content.text;
+    if (content.content) return extractText(content.content);
+  }
+  return "";
+}
+
+function extractModelsFromConfigOptions(configOptions) {
+  if (!Array.isArray(configOptions)) return [];
+  const seen = new Set();
+  const models = [];
+
+  const addModel = (rawId, rawName) => {
+    const id = String(rawId || "").trim();
+    if (!id || seen.has(id.toLowerCase())) return;
+    seen.add(id.toLowerCase());
+    const display = String(rawName || id).trim() || id;
+    models.push({
+      id,
+      name: display,
+      display_name: display,
+      upstream_provider: "opencode",
+    });
+  };
+
+  const visitOptions = (opts) => {
+    if (!Array.isArray(opts)) return;
+    for (const item of opts) {
+      if (typeof item === "string") {
+        addModel(item, item);
+      } else if (item && typeof item === "object") {
+        if (Array.isArray(item.options)) {
+          visitOptions(item.options);
+        } else {
+          const val = item.value ?? item.id ?? item.modelId;
+          const label = item.name ?? item.label ?? val;
+          if (val) addModel(val, label);
+        }
+      }
+    }
+  };
+
+  for (const opt of configOptions) {
+    if (!opt || typeof opt !== "object") continue;
+    const cfgId = String(opt.configId ?? opt.id ?? "").trim();
+    if (cfgId !== "model") continue;
+    visitOptions(opt.options);
+    if (models.length === 0 && typeof opt.currentValue === "string" && opt.currentValue.trim()) {
+      addModel(opt.currentValue, opt.currentValue);
+    }
+  }
+  return models;
+}
+
+function buildHistoryItemsFromUpdates(updates) {
+  const items = [];
+  const toolItems = new Map();
+  let idx = 0;
+
+  const appendTextItem = (type, text) => {
+    if (!text) return;
+    const prev = items[items.length - 1];
+    if (prev && prev.type === type) {
+      prev.text += text;
+      return;
+    }
+    idx += 1;
+    items.push({ id: `oc_hist_${idx}`, type, text });
+  };
+
+  for (const entry of updates) {
+    const update = entry?.update && typeof entry.update === "object" ? entry.update : entry;
+    if (!update || typeof update !== "object") continue;
+    const kind = String(update.sessionUpdate || update.type || "");
+    if (kind === "user_message_chunk") {
+      appendTextItem("userMessage", extractText(update.content ?? update.text));
+    } else if (kind === "agent_message_chunk") {
+      appendTextItem("agentMessage", extractText(update.content ?? update.text));
+    } else if (kind === "agent_thought_chunk") {
+      appendTextItem("thinking", extractText(update.content ?? update.text));
+    } else if (kind === "tool_call" || kind === "tool_call_update") {
+      const toolId = String(update.toolCallId || update.id || "");
+      const title = String(update.title || update.name || update.kind || "tool");
+      const status = String(update.status || (kind === "tool_call" ? "running" : "completed"));
+      const output = extractText(update.content ?? update.rawOutput ?? update.output);
+      let existing = toolId ? toolItems.get(toolId) : null;
+      if (!existing) {
+        idx += 1;
+        existing = {
+          id: `oc_hist_${idx}`,
+          type: "commandExecution",
+          command: title,
+          output: output || "",
+          status,
+        };
+        items.push(existing);
+        if (toolId) toolItems.set(toolId, existing);
+      } else {
+        if (update.title || update.name) existing.command = title;
+        if (output) existing.output = existing.output ? `${existing.output}\n${output}` : output;
+        if (update.status) existing.status = status;
+      }
+    }
+  }
+
+  return items.map((item) =>
+    typeof item.text === "string" ? { ...item, text: item.text.trim() } : item,
+  ).filter((item) => (typeof item.text === "string" ? item.text.length > 0 : true));
+}
+
+function normalizePermissionResult(result, options) {
+  if (!result || typeof result !== "object") {
+    return { outcome: { outcome: "cancelled" } };
+  }
+  const available = Array.isArray(options) ? options : [];
+  const resolveOptionId = (rawId) => {
+    const candidate = String(rawId || "").trim();
+    if (!candidate) return null;
+    if (available.some((o) => o && o.optionId === candidate)) return candidate;
+    const lower = candidate.toLowerCase();
+    const kindAliases = {
+      once: "allow_once",
+      allow_once: "once",
+      always: "allow_always",
+      allow_always: "always",
+      reject: "reject_once",
+      reject_once: "reject",
+    };
+    const matchByKind = available.find(
+      (o) =>
+        o &&
+        (String(o.kind || "").toLowerCase() === lower ||
+          String(o.kind || "").toLowerCase() === kindAliases[lower] ||
+          String(o.optionId || "").toLowerCase() === kindAliases[lower]),
+    );
+    return matchByKind ? matchByKind.optionId : candidate;
+  };
+
+  if (result.outcome && typeof result.outcome === "object") {
+    if (result.outcome.outcome === "selected" && result.outcome.optionId) {
+      return {
+        ...result,
+        outcome: {
+          ...result.outcome,
+          optionId: resolveOptionId(result.outcome.optionId),
+        },
+      };
+    }
+    return result;
+  }
+
+  const rawDecision = result.optionId ?? result.decision;
+  if (typeof rawDecision === "string" && rawDecision.trim()) {
+    if (rawDecision.trim().toLowerCase() === "cancel" || rawDecision.trim().toLowerCase() === "cancelled") {
+      return { outcome: { outcome: "cancelled" } };
+    }
+    return {
+      outcome: {
+        outcome: "selected",
+        optionId: resolveOptionId(rawDecision),
+      },
+    };
+  }
+
+  return result;
+}
+
+function writeOut(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\n");
+}
+
+function sendResult(id, result) {
+  writeOut({ jsonrpc: "2.0", id, result });
+}
+
+function sendError(id, code, message) {
+  writeOut({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+let cachedConfigOptions = null;
+const hostPermissions = new Map();
+const historyBuffers = new Map();
+const inFlightHistoryLoads = new Map();
+const pendingPrompts = new Map();
+
+function registerPromptTurn(nativeId) {
+  const turn = { cancelled: false, dispatched: false };
+  if (nativeId) {
+    let turns = pendingPrompts.get(nativeId);
+    if (!turns) {
+      turns = new Set();
+      pendingPrompts.set(nativeId, turns);
+    }
+    turns.add(turn);
+  }
+  return turn;
+}
+
+function unregisterPromptTurn(nativeId, turn) {
+  if (!nativeId) return;
+  const turns = pendingPrompts.get(nativeId);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    pendingPrompts.delete(nativeId);
+  }
+}
+
+function cacheConfigOptions(res) {
+  if (res && Array.isArray(res.configOptions) && res.configOptions.length > 0) {
+    cachedConfigOptions = res.configOptions;
+  }
+}
+
+function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {}) {
+  let proc = null;
+  let initialized = false;
+  let initPromise = null;
+  let nextId = 1;
+  const pending = new Map();
+
+  function isAlive() {
+    return Boolean(proc && !proc.killed && proc.exitCode === null);
+  }
+
+  function reset(errMessage) {
+    for (const [, p] of pending.entries()) {
+      if (p.timer) clearTimeout(p.timer);
+      p.reject(new Error(errMessage));
+    }
+    pending.clear();
+    if (onReset) onReset();
+    proc = null;
+    initialized = false;
+    initPromise = null;
+  }
+
+  function ensureProcess() {
+    if (isAlive()) {
+      return proc;
+    }
+    const bin = discoverOpencodeBinary();
+    if (!bin) {
+      throw new Error("opencode CLI 未在 OPENCODE_BINARY、PATH 或常见安装目录中找到");
+    }
+    const spec = resolveSpawnSpec(bin, ["acp"]);
+    proc = spawn(spec.command, spec.args, {
+      stdio: ["pipe", "pipe", "ignore"],
+      ...spec.options,
+    });
+    initialized = false;
+    initPromise = null;
+
+    const currentProc = proc;
+    const rl = readline.createInterface({ input: currentProc.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+
+      if (msg.id !== undefined && msg.method === undefined) {
+        const p = pending.get(String(msg.id));
+        if (p) {
+          pending.delete(String(msg.id));
+          if (p.timer) clearTimeout(p.timer);
+          if (msg.error) {
+            const err = new Error(msg.error.message || "opencode_acp_error");
+            err.code = msg.error.code;
+            p.reject(err);
+          } else {
+            p.resolve(msg.result ?? null);
+          }
+        }
+        return;
+      }
+
+      if (msg.method === "session/update" && msg.params?.sessionId) {
+        if (onSessionUpdate) onSessionUpdate(msg);
+        return;
+      }
+
+      if (msg.method === "session/request_permission") {
+        if (onPermissionRequest) {
+          onPermissionRequest(msg);
+        } else if (msg.id !== undefined && !currentProc.killed && currentProc.exitCode === null) {
+          currentProc.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { outcome: { outcome: "cancelled" } },
+            }) + "\n",
+          );
+        }
+      }
+    });
+
+    currentProc.on("error", (err) => {
+      if (proc === currentProc) {
+        reset(err instanceof Error ? err.message : "opencode_acp_spawn_error");
+      }
+    });
+
+    currentProc.on("exit", () => {
+      if (proc === currentProc) {
+        reset("opencode_acp_exited");
+      }
+    });
+
+    return proc;
+  }
+
+  function request(method, params, timeoutMs = 0) {
+    const p = ensureProcess();
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (pending.delete(String(id))) {
+            reject(new Error(`opencode ACP request timed out (${method})`));
+          }
+        }, timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+      }
+      pending.set(String(id), { resolve, reject, timer });
+      try {
+        p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        pending.delete(String(id));
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async function ensureInit(timeoutMs = 0) {
+    ensureProcess();
+    if (initialized) return;
+    if (!initPromise) {
+      initPromise = request(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientInfo: { name: "AgentHub", version: "2.8.0" },
+          clientCapabilities: {},
+        },
+        timeoutMs,
+      )
+        .then((res) => {
+          cacheConfigOptions(res);
+          initialized = true;
+          return res;
+        })
+        .catch((err) => {
+          initPromise = null;
+          throw err;
+        });
+    }
+    await initPromise;
+  }
+
+  function writeMessage(msg) {
+    if (isAlive()) {
+      proc.stdin.write(JSON.stringify(msg) + "\n");
+      return true;
+    }
+    return false;
+  }
+
+  function kill() {
+    if (proc && !proc.killed) {
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return { isAlive, ensureInit, request, writeMessage, kill };
+}
+
+const mainClient = createAcpClient({
+  onReset() {
+    hostPermissions.clear();
+  },
+  onSessionUpdate(msg) {
+    const nativeId = toNativeId(String(msg.params.sessionId));
+    msg.params.sessionId = toPrefixedId(nativeId);
+    writeOut(msg);
+  },
+  onPermissionRequest(msg) {
+    const hostReqId = `opencodeperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    hostPermissions.set(hostReqId, {
+      childReqId: msg.id,
+      options: Array.isArray(msg.params?.options) ? msg.params.options : [],
+    });
+    if (msg.params?.sessionId) {
+      msg.params.sessionId = toPrefixedId(String(msg.params.sessionId));
+    }
+    writeOut({ ...msg, id: hostReqId });
+  },
+});
+
+const historyClient = createAcpClient({
+  onSessionUpdate(msg) {
+    const nativeId = toNativeId(String(msg.params.sessionId));
+    const buffer = historyBuffers.get(nativeId);
+    if (buffer) {
+      buffer.push(msg.params);
+    }
+  },
+});
+
+function childRequest(method, params, timeoutMs = 0) {
+  return mainClient.request(method, params, timeoutMs);
+}
+
+async function ensureChildInit(timeoutMs = 0) {
+  await mainClient.ensureInit(timeoutMs);
+}
+
+async function discoverSessions(params = {}) {
+  if (!discoverOpencodeBinary()) return [];
+  const deadline = Date.now() + getMetadataTimeoutMs();
+  try {
+    const initBudget = Math.max(250, deadline - Date.now());
+    await ensureChildInit(initBudget);
+    const listBudget = Math.max(250, deadline - Date.now());
+    const reqParams = params.cwd ? { cwd: resolveAbsoluteCwd(params.cwd) } : {};
+    const res = await childRequest("session/list", reqParams, listBudget);
+    const rawSessions = Array.isArray(res?.sessions)
+      ? res.sessions
+      : Array.isArray(res)
+        ? res
+        : [];
+    const sessions = [];
+    for (const s of rawSessions) {
+      if (!s || typeof s !== "object") continue;
+      const rawId = String(s.sessionId || s.id || "").trim();
+      if (!rawId) continue;
+      sessions.push({
+        id: toPrefixedId(rawId),
+        cwd: String(s.cwd || s.directory || process.cwd()),
+        title: typeof s.title === "string" && s.title.trim() ? s.title.trim() : null,
+        model:
+          typeof s.model === "string"
+            ? s.model
+            : typeof s.modelId === "string"
+              ? s.modelId
+              : null,
+        last_activity_at_ms: parseTimestampMs(
+          s.updatedAt ?? s.updated_at ?? s.last_activity_at_ms ?? s.createdAt ?? s.created_at,
+        ),
+        resumable: true,
+        status: { type: "idle" },
+      });
+    }
+    return sessions.sort((a, b) => (b.last_activity_at_ms || 0) - (a.last_activity_at_ms || 0));
+  } catch {
+    return [];
+  }
+}
+
+async function loadHistory(sessionId, cwd) {
+  const nativeId = toNativeId(String(sessionId || "").trim());
+  if (!nativeId || !discoverOpencodeBinary()) return [];
+  const existing = inFlightHistoryLoads.get(nativeId);
+  if (existing) {
+    return existing;
+  }
+
+  const deadline = Date.now() + getMetadataTimeoutMs();
+  const updates = [];
+  historyBuffers.set(nativeId, updates);
+
+  const loadPromise = (async () => {
+    try {
+      const initBudget = Math.max(250, deadline - Date.now());
+      await historyClient.ensureInit(initBudget);
+      const loadBudget = Math.max(250, deadline - Date.now());
+      const res = await historyClient.request(
+        "session/load",
+        {
+          sessionId: nativeId,
+          cwd: resolveAbsoluteCwd(cwd),
+          mcpServers: [],
+        },
+        loadBudget,
+      );
+      cacheConfigOptions(res);
+      return buildHistoryItemsFromUpdates(updates);
+    } catch {
+      return [];
+    } finally {
+      if (historyBuffers.get(nativeId) === updates) {
+        historyBuffers.delete(nativeId);
+      }
+      if (inFlightHistoryLoads.get(nativeId) === loadPromise) {
+        inFlightHistoryLoads.delete(nativeId);
+      }
+    }
+  })();
+
+  inFlightHistoryLoads.set(nativeId, loadPromise);
+  return loadPromise;
+}
+
+async function listModels(params = {}) {
+  if (cachedConfigOptions) {
+    const cached = extractModelsFromConfigOptions(cachedConfigOptions);
+    if (cached.length > 0) return cached;
+  }
+  if (!discoverOpencodeBinary()) return [];
+  const deadline = Date.now() + getMetadataTimeoutMs();
+  try {
+    const initBudget = Math.max(250, deadline - Date.now());
+    await ensureChildInit(initBudget);
+    if (cachedConfigOptions) {
+      const fromInit = extractModelsFromConfigOptions(cachedConfigOptions);
+      if (fromInit.length > 0) return fromInit;
+    }
+    const newBudget = Math.max(250, deadline - Date.now());
+    const res = await childRequest(
+      "session/new",
+      {
+        cwd: resolveAbsoluteCwd(params.cwd),
+        mcpServers: [],
+      },
+      newBudget,
+    );
+    cacheConfigOptions(res);
+    return extractModelsFromConfigOptions(res?.configOptions);
+  } catch {
+    return [];
+  }
+}
+
+function forwardCancel(params = {}) {
+  const nativeId = toNativeId(String(params.sessionId || ""));
+  let hasDispatched = false;
+  let cancelledUndispatched = false;
+  if (nativeId) {
+    const turns = pendingPrompts.get(nativeId);
+    if (turns) {
+      for (const turn of turns) {
+        if (!turn.dispatched) {
+          turn.cancelled = true;
+          cancelledUndispatched = true;
+        } else {
+          hasDispatched = true;
+        }
+      }
+    }
+  }
+  if (mainClient.isAlive() && (hasDispatched || !cancelledUndispatched)) {
+    const nextParams = {
+      ...params,
+      sessionId: nativeId,
+    };
+    mainClient.writeMessage({ jsonrpc: "2.0", method: "session/cancel", params: nextParams });
+  }
+}
+
+async function handleRequest(msg) {
+  const { id, method, params = {} } = msg;
+  try {
+    switch (method) {
+      case "initialize": {
+        sendResult(id, {
+          protocolVersion: "1.0",
+          agentInfo: { name: PLUGIN_NAME, version: PLUGIN_VERSION },
+          agentCapabilities: { loadSession: true },
+          capabilities: {
+            discover: true,
+            launch: true,
+            resume: true,
+            models: true,
+            history: true,
+            approvals: true,
+          },
+        });
+        break;
+      }
+      case "agenthub/probe": {
+        const bin = discoverOpencodeBinary();
+        let version = null;
+        if (bin) {
+          const probeSpec = resolveSpawnSpec(bin, ["--version"]);
+          const out = spawnSync(probeSpec.command, probeSpec.args, {
+            encoding: "utf8",
+            timeout: PROBE_TIMEOUT_MS,
+            ...probeSpec.options,
+          });
+          if (out.status === 0) {
+            const firstLine = (out.stdout || "").trim().split(/\r?\n/)[0] || "";
+            version = firstLine.slice(0, 80) || null;
+          }
+        }
+        sendResult(id, {
+          available: Boolean(bin),
+          binary_path: bin,
+          version,
+          error: bin ? null : "opencode CLI 未在 OPENCODE_BINARY、PATH 或常见安装目录中找到",
+        });
+        break;
+      }
+      case "agenthub/discover": {
+        const sessions = await discoverSessions(params);
+        sendResult(id, { sessions });
+        break;
+      }
+      case "agenthub/models": {
+        const models = await listModels(params);
+        sendResult(id, { models });
+        break;
+      }
+      case "agenthub/history": {
+        const items = await loadHistory(params.sessionId, params.cwd);
+        sendResult(id, { items });
+        break;
+      }
+      case "session/new": {
+        await ensureChildInit();
+        const nextParams = {
+          ...params,
+          cwd: resolveAbsoluteCwd(params.cwd),
+          mcpServers: Array.isArray(params.mcpServers) ? params.mcpServers : [],
+        };
+        const res = await childRequest("session/new", nextParams);
+        cacheConfigOptions(res);
+        const sid = res?.sessionId ? toPrefixedId(String(res.sessionId)) : "";
+        sendResult(id, { ...res, sessionId: sid });
+        break;
+      }
+      case "session/load": {
+        await ensureChildInit();
+        const nativeId = toNativeId(String(params.sessionId || ""));
+        const nextParams = {
+          ...params,
+          sessionId: nativeId,
+          cwd: resolveAbsoluteCwd(params.cwd),
+          mcpServers: Array.isArray(params.mcpServers) ? params.mcpServers : [],
+        };
+        const res = await childRequest("session/load", nextParams);
+        cacheConfigOptions(res);
+        sendResult(id, { ...res, sessionId: toPrefixedId(nativeId) });
+        break;
+      }
+      case "session/resume": {
+        await ensureChildInit();
+        const nativeId = toNativeId(String(params.sessionId || ""));
+        const nextParams = {
+          ...params,
+          sessionId: nativeId,
+          cwd: resolveAbsoluteCwd(params.cwd),
+          mcpServers: Array.isArray(params.mcpServers) ? params.mcpServers : [],
+        };
+        let res;
+        try {
+          res = await childRequest("session/resume", nextParams);
+        } catch (err) {
+          if (err?.code === -32601 || /method not found/i.test(String(err?.message || ""))) {
+            res = await childRequest("session/load", nextParams);
+          } else {
+            throw err;
+          }
+        }
+        cacheConfigOptions(res);
+        sendResult(id, { ...res, sessionId: toPrefixedId(nativeId) });
+        break;
+      }
+      case "session/prompt": {
+        const nativeId = toNativeId(String(params.sessionId || ""));
+        const promptTurn = registerPromptTurn(nativeId);
+        try {
+          await ensureChildInit();
+          if (promptTurn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          const nextParams = {
+            ...params,
+            sessionId: nativeId,
+          };
+          promptTurn.dispatched = true;
+          const res = await childRequest("session/prompt", nextParams);
+          sendResult(id, res);
+        } finally {
+          unregisterPromptTurn(nativeId, promptTurn);
+        }
+        break;
+      }
+      case "session/cancel": {
+        forwardCancel(params);
+        sendResult(id, { cancelled: true });
+        break;
+      }
+      default: {
+        sendError(id, -32601, `Method not found: ${method}`);
+      }
+    }
+  } catch (err) {
+    sendError(id, -32000, err instanceof Error ? err.message : String(err));
+  }
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+
+if (isMain) {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+
+    if (msg.id !== undefined && msg.method === undefined) {
+      const entry = hostPermissions.get(String(msg.id));
+      if (entry && mainClient.isAlive()) {
+        hostPermissions.delete(String(msg.id));
+        if (msg.error) {
+          mainClient.writeMessage({ jsonrpc: "2.0", id: entry.childReqId, error: msg.error });
+        } else {
+          const normalized = normalizePermissionResult(msg.result, entry.options);
+          mainClient.writeMessage({ jsonrpc: "2.0", id: entry.childReqId, result: normalized });
+        }
+      }
+      return;
+    }
+
+    if (msg.method === "session/cancel" && msg.id === undefined) {
+      forwardCancel(msg.params || {});
+      return;
+    }
+
+    if (msg.id !== undefined && msg.method) {
+      void handleRequest(msg);
+    }
+  });
+
+  rl.on("close", () => {
+    mainClient.kill();
+    historyClient.kill();
+    process.exit(0);
+  });
+}

@@ -26,8 +26,7 @@
         "resume": true,
         "models": true,
         "history": true,
-        "approvals": true,
-        "slash_commands": false
+        "approvals": true
       },
       "runtime": {
         "protocol": "acp",
@@ -56,8 +55,66 @@
         {
           "path": "plugin.json",
           "url": "plugins/augment-code/plugin.json",
-          "sha256": "a2aba23fa8929054a6a518bf6e133e6bdae56b4c39d7605852079074c1be473c",
-          "size": 925
+          "sha256": "d1f9db0ce115c16f96a39ae537a24c941da338d2590a50b047cb7d4c50db6a1b",
+          "size": 896
+        }
+      ]
+    },
+    {
+      "id": "cc_switch",
+      "name": "CC Switch",
+      "display_name": "CC Switch Desktop",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only diagnostic tool plugin for desktop CC Switch (farion1231/cc-switch): inspects non-secret SQLite metadata, allowlisted settings, and local loopback proxy health without exposing credentials or mutating state",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/cc-switch",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "ccswitch_",
+      "icon": "icon.svg",
+      "aliases": [
+        "cc-switch",
+        "ccswitch"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "cc-switch",
+          "cc-switch.exe"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/cc-switch/adapter.mjs",
+          "sha256": "91941fb824bbf0723376ecc372172458bde40f8b2645c293af8b09850ca4303d",
+          "size": 27356
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/cc-switch/icon.svg",
+          "sha256": "c326d6baf034774c9d1da307b40d4a2328411328eb92734f2408092b31d4b07c",
+          "size": 524
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/cc-switch/plugin.json",
+          "sha256": "6611eb3872503656b71c423161f07ae16baed298e181d484ac44219da8499ed8",
+          "size": 1007
         }
       ]
     },
@@ -124,6 +181,125 @@
       ]
     },
     {
+      "id": "ccusage",
+      "name": "ccusage",
+      "display_name": "ccusage",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "本地 AI CLI 用量与费用只读报告工具插件（基于 ccusage --json --offline），支持按日、按周、按月与会话维度查看统计",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/ccusage",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "ccusage_",
+      "icon": "icon.svg",
+      "aliases": [
+        "cc-usage",
+        "usage"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "ccusage"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/ccusage/adapter.mjs",
+          "sha256": "31e0403ea95a7c05bbdaf12045734525843d4ae86bb4b58754d8f552906e4cdc",
+          "size": 26940
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/ccusage/icon.svg",
+          "sha256": "8d4d45e13ebedf6d2bbf39e224a05008ab0ce71c9950566383d9dc288fd05160",
+          "size": 430
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/ccusage/plugin.json",
+          "sha256": "5a4cf84050027e6756257e30b4ec9e642afc8500709cabd708b004bdb64e8792",
+          "size": 895
+        }
+      ]
+    },
+    {
+      "id": "cline_cli",
+      "name": "Cline CLI",
+      "display_name": "Cline CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Cline CLI native ACP adapter plugin with standalone ~/.cline/data/ session discovery, Plan/Act mode forwarding, and bidirectional approval bridging",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/cline-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "cline_",
+      "icon": "icon.svg",
+      "aliases": [
+        "cline"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "cline"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/cline-cli/adapter.mjs",
+          "sha256": "4d963d38c898113ef3a301f2938a826b9afca64fd3e98fb8965fc5458600d279",
+          "size": 15578
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/cline-cli/icon.svg",
+          "sha256": "37a7c81b7c71738f2b7169795443b6dde06f8fb947886f430e8a1d4968b5a325",
+          "size": 553
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/cline-cli/plugin.json",
+          "sha256": "0bd8918da9b6cb5dda2aecc7e570ede712d257715c34c342df32a5d4e0bb7f08",
+          "size": 877
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/cline-cli/support.mjs",
+          "sha256": "35d97b4fb16f24d7c92db235ee24abb46c7a2933dddf2291c5202513540789be",
+          "size": 23567
+        }
+      ]
+    },
+    {
       "id": "copilot_cli",
       "name": "Copilot CLI",
       "display_name": "GitHub Copilot CLI",
@@ -178,6 +354,64 @@
           "url": "plugins/copilot-cli/plugin.json",
           "sha256": "373b724245fa7b01011b82201279c473b80944caa764a2c97a91b237ab3a0233",
           "size": 956
+        }
+      ]
+    },
+    {
+      "id": "cursor_cli",
+      "name": "Cursor CLI",
+      "display_name": "Cursor CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Cursor CLI 原生 ACP 适配插件，通过官方 cursor-agent acp stdio 服务支持工作区会话创建、恢复、流式工具状态与双向审批",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/cursor-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "cursor_",
+      "icon": "icon.svg",
+      "aliases": [
+        "cursor",
+        "cursor-agent",
+        "cursor_agent"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "cursor-agent"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/cursor-cli/adapter.mjs",
+          "sha256": "a5542f33978b179611c757cd5030769af833cc345151e8664834748e2f130c6d",
+          "size": 20100
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/cursor-cli/icon.svg",
+          "sha256": "fbe81b451ed07a192cd4330c194f9f222bd769729fd9ca798fca1f95592b106b",
+          "size": 432
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/cursor-cli/plugin.json",
+          "sha256": "1dc298f5bad84610e9e395d55e7406562e830069004e9f8608e97a95c2f86a3e",
+          "size": 937
         }
       ]
     },
@@ -239,6 +473,70 @@
       ]
     },
     {
+      "id": "factory_droid",
+      "name": "Factory Droid",
+      "display_name": "Factory Droid",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Factory Droid ACP 适配插件，通过官方 stream-jsonrpc (1.509.0) 协议驱动 droid exec，支持只读默认策略、多轮流式对话、取消中断、模型列表与双向审批",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/factory-droid",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "droid_",
+      "icon": "icon.svg",
+      "aliases": [
+        "droid",
+        "factory"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "transport": "acp_stdio",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "droid"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/factory-droid/adapter.mjs",
+          "sha256": "cd8c933cd7b3d6a6038b140104b9a3dd646f84a641690f9c8d147590077e1b96",
+          "size": 19111
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/factory-droid/icon.svg",
+          "sha256": "374698569898d48c6319dca64202f8fcf3634c82282ea5d578606491263f4bbd",
+          "size": 371
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/factory-droid/plugin.json",
+          "sha256": "eb9da7e262930d412558ceade68c7f9bbd9c54ec43ad2992f6c4ed973b38f177",
+          "size": 980
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/factory-droid/support.mjs",
+          "sha256": "307a9b76c0987f2baa296caaba3bcfdcb9071217d1b5536438779667ab9a5c7e",
+          "size": 15975
+        }
+      ]
+    },
+    {
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
@@ -291,6 +589,73 @@
           "url": "plugins/gemini-cli/plugin.json",
           "sha256": "dc8f0622a787fa643bc869aa29c13f1d2b7ed9b2f63df6c1c7aab1dbd13ff6ef",
           "size": 861
+        }
+      ]
+    },
+    {
+      "id": "goose",
+      "name": "Goose",
+      "display_name": "Goose Agent",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Goose 原生 ACP 适配插件，默认禁用外部扩展，支持会话发现、历史回放、模型列表、双向审批与中断收敛",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/goose",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "goose_",
+      "session_prefixes": [
+        "goose_"
+      ],
+      "icon": "icon.svg",
+      "aliases": [
+        "goose-acp",
+        "goose_acp"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "goose",
+          "goose-acp"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/goose/adapter.mjs",
+          "sha256": "c499f6c2bbee04a1479f5bc8b6d6cbcfefd54ab2e4ffddf98c72c84830b1f169",
+          "size": 24222
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/goose/icon.svg",
+          "sha256": "a8e4943894efe53efaf6366dbe5cf1a4de2bb60a8557e7ede868e54bcc9b0b07",
+          "size": 487
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/goose/plugin.json",
+          "sha256": "d3b28e4ca532af0d5dc17e8e1d1ed114207ff161ee967f858e5876d12fa0cfac",
+          "size": 939
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/goose/support.mjs",
+          "sha256": "36dae11a7733d1ff9425b3cc91ed03ad5936e0bdd0fb8716441fb2c26b8441ad",
+          "size": 9601
         }
       ]
     },
@@ -348,6 +713,247 @@
           "url": "plugins/grok-build/plugin.json",
           "sha256": "e3eb81d88292851c2241faa0e1eb0808db29a2732e879dcce676d9d08ea8532a",
           "size": 841
+        }
+      ]
+    },
+    {
+      "id": "hermes_agent",
+      "name": "Hermes Agent",
+      "display_name": "Nous Hermes Agent",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Nous Research Hermes Agent ACP 适配插件，支持 profile 隔离、多会话并发流式对话、会话恢复与只读状态发现",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/hermes-agent",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "hermes_",
+      "icon": "icon.svg",
+      "aliases": [
+        "hermes",
+        "hermes-agent"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "hermes",
+          "hermes-acp"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/hermes-agent/adapter.mjs",
+          "sha256": "2adc3c3f53d86170f31a9b21006c114afc9d4fffa66bf4f8bb66934a5484392b",
+          "size": 18140
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/hermes-agent/icon.svg",
+          "sha256": "45c57b59087a3165494ab27f6cb0c44e00520b486ec617c9b28530972cca832f",
+          "size": 744
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/hermes-agent/plugin.json",
+          "sha256": "36cf68e2b722e408d6fdab8a574faf1cabd368e6c3fd5675b5f433e80712b337",
+          "size": 923
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/hermes-agent/support.mjs",
+          "sha256": "84bc1216bac0668646cf6919024fcace09aae951335349f8b649788d1e46abc7",
+          "size": 24411
+        }
+      ]
+    },
+    {
+      "id": "jetbrains_junie",
+      "name": "Junie",
+      "display_name": "JetBrains Junie",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Standalone JetBrains Junie CLI ACP adapter supporting stdio ACP sessions, model listing, and bidirectional permission approvals without requiring a running JetBrains IDE",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/jetbrains-junie",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "junie_",
+      "icon": "icon.svg",
+      "aliases": [
+        "junie"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": true,
+        "resume": false,
+        "models": true,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "junie"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/jetbrains-junie/adapter.mjs",
+          "sha256": "8709e1189b752ee25f6f98ae1c4bf1b3dd58d874561e1967e118f8541614d854",
+          "size": 17796
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/jetbrains-junie/icon.svg",
+          "sha256": "6713e9ac0a6154e076506dabe4975e32f839bbc4c17440c14bb4692e900fedfd",
+          "size": 746
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/jetbrains-junie/plugin.json",
+          "sha256": "55a2a795e66b89a5bcd043bf4d77da4073375df81e622e170503d0892a19422a",
+          "size": 916
+        }
+      ]
+    },
+    {
+      "id": "kimi_cli",
+      "name": "Kimi CLI",
+      "display_name": "Moonshot Kimi CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Zero-dependency ACP proxy plugin for Moonshot Kimi CLI (kimi acp) with replay-free restart recovery, separated thought/answer streaming, cancellation, and interactive tool approvals.",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/kimi-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "kimi_",
+      "icon": "icon.svg",
+      "aliases": [
+        "kimi",
+        "kimi_code"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "kimi"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/kimi-cli/adapter.mjs",
+          "sha256": "9611a7ecba0a67b51efd4324afd4c46ce609f8116efb7ab99e2c3ffe1efe3ae3",
+          "size": 14772
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/kimi-cli/icon.svg",
+          "sha256": "50402840f43c16b15d02491cc5e689eb98adb621e1339d127cb549ae61422498",
+          "size": 373
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/kimi-cli/plugin.json",
+          "sha256": "aeaf1eefdf6339b641d5d9a7efa4e91d159a40801bbef3d41ae97a0c0369a1a8",
+          "size": 934
+        }
+      ]
+    },
+    {
+      "id": "kiro_cli",
+      "name": "Kiro CLI",
+      "display_name": "Kiro CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Kiro CLI V3 ACP adapter supporting workspace trust controls, streaming sessions, bidirectional permissions, session discovery, models, and history replay.",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/kiro-cli",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "kiro_",
+      "icon": "icon.svg",
+      "aliases": [
+        "kiro",
+        "kiro-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "transport": "stdio",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "kiro-cli"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/kiro-cli/adapter.mjs",
+          "sha256": "e35232609e87ded360b447589dde8a013dd74934ad5be485263ea15eec3947e6",
+          "size": 26290
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/kiro-cli/icon.svg",
+          "sha256": "7d4b51a0a0558d73bf10fe308289a556567e66d85215b394b314b13627e4a1d6",
+          "size": 675
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/kiro-cli/plugin.json",
+          "sha256": "cc3342c82b91ad56a7a5bc0ea814243727306416b5970e2a440831779362b3a6",
+          "size": 923
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/kiro-cli/support.mjs",
+          "sha256": "426ae266a6eb65802fe058e2bc2963d03146d41b1aa5cc89f5cccf7474c68f9b",
+          "size": 14318
         }
       ]
     },
@@ -427,6 +1033,133 @@
       ]
     },
     {
+      "id": "mcp_inspector",
+      "name": "MCP Inspector",
+      "display_name": "MCP Inspector",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only Model Context Protocol (MCP) Inspector utility plugin backed by @modelcontextprotocol/inspector v2.21.0 CLI for local stdio server discovery, tool catalog inspection, and --strict schema diagnostics.",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/mcp-inspector",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "mcpinsp_",
+      "icon": "icon.svg",
+      "aliases": [
+        "mcp-inspector",
+        "inspector"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "mcp-inspector",
+          "inspector"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/mcp-inspector/adapter.mjs",
+          "sha256": "53b60d2396b3edd28de9f683a5b4339e997415e6139bdf2268e18bbc3dc1e126",
+          "size": 15787
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/mcp-inspector/icon.svg",
+          "sha256": "7104a33a8070af796be2b08d6b40f30f6522d22efa63b156b9e32cd4fcd9c634",
+          "size": 523
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/mcp-inspector/plugin.json",
+          "sha256": "529e437ccca74e3ce91514fb0bb1a8fc21bfe64e45b34cede3ab37dba30fa692",
+          "size": 1012
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/mcp-inspector/support.mjs",
+          "sha256": "a5cda4c6e21b002cdbf558301fb6ab92674c75e707635726a947de68e8fc4850",
+          "size": 18803
+        }
+      ]
+    },
+    {
+      "id": "mistral_vibe",
+      "name": "Mistral Vibe",
+      "display_name": "Mistral Vibe",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Mistral Vibe ACP 适配插件，支持本地会话发现、历史读取与 vibe-acp 原生协议代理",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/mistral-vibe",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "vibe_",
+      "icon": "icon.svg",
+      "aliases": [
+        "vibe",
+        "mistral-vibe"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "vibe-acp"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/mistral-vibe/adapter.mjs",
+          "sha256": "df34042e19078ebaf78590c95148652bb1c29d1dfb02483b8ec6ee084965a6bd",
+          "size": 15934
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/mistral-vibe/icon.svg",
+          "sha256": "79ceb05116091f3c8c493b35c410474090d0ab9a2448f35c066b80e946d14419",
+          "size": 845
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/mistral-vibe/plugin.json",
+          "sha256": "6cf2dba0c8b50f844b22fd58f833ef5f068a419c66fad389284490c879b86170",
+          "size": 865
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/mistral-vibe/support.mjs",
+          "sha256": "3cde0447df488595e84e22a0dd267354b5f6dd97d8ee47e511004528f6be22db",
+          "size": 18374
+        }
+      ]
+    },
+    {
       "id": "openclaw",
       "name": "OpenClaw",
       "display_name": "OpenClaw",
@@ -479,6 +1212,189 @@
           "url": "plugins/openclaw/plugin.json",
           "sha256": "9da28477ad3fe2352f645cf7952d62022c4728dadceabc621f69ab657471f070",
           "size": 868
+        }
+      ]
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "display_name": "OpenCode",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "OpenCode 原生 ACP 适配插件，支持 opencode acp 会话发现、历史回放、模型列表与双向权限审批",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/opencode",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "opencode_",
+      "icon": "icon.svg",
+      "aliases": [
+        "opencode_cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "opencode"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/opencode/adapter.mjs",
+          "sha256": "5f012daa43f27b17ba8e6c3c9cbed3086289dc72effd817f8fe6cfeb45660041",
+          "size": 27676
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/opencode/icon.svg",
+          "sha256": "d802365227194bf0c4cd5401c6031b5dfbf1de58c17279b6236f975a824369bb",
+          "size": 369
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/opencode/plugin.json",
+          "sha256": "a7e57045baa12c0afa94f3bf69b5ec11f059e37c41dbc2bc41f2df7b1fdbc49b",
+          "size": 857
+        }
+      ]
+    },
+    {
+      "id": "openhands",
+      "name": "OpenHands",
+      "display_name": "OpenHands CLI",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "OpenHands CLI ACP 适配插件，支持本地会话发现、历史读取、双向路径映射、确定性进程清理与原生 openhands acp 协议代理",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/openhands",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "openhands_",
+      "icon": "icon.svg",
+      "aliases": [
+        "openhands-cli",
+        "openhands_cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "openhands"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/openhands/adapter.mjs",
+          "sha256": "036ca49909f3a010d3df74a292013a8c3c61b5cb65daa0bf38d1134ee11012d0",
+          "size": 17017
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/openhands/icon.svg",
+          "sha256": "464cbc51dcf30e9880573a3931df0e87477fc49009e98e7982e78e83ff972f2e",
+          "size": 758
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/openhands/plugin.json",
+          "sha256": "9fff924c5d360227dea2576d73b0a08f1455057bfc80f98bf60f6c24e1ba217d",
+          "size": 924
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/openhands/support.mjs",
+          "sha256": "5e7e0f80e8675e96d8c0119930d8025b581bb2ca256faa5100cbb00c291b578e",
+          "size": 24232
+        }
+      ]
+    },
+    {
+      "id": "pi_coding_agent",
+      "name": "Pi",
+      "display_name": "Pi Coding Agent",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Pi Coding Agent (earendil-works/pi) ACP 适配插件，支持本地 JSONL v3 会话扫描、树形历史读取、模型发现与持久 RPC 流式执行",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/pi-coding-agent",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "pi_agent_",
+      "icon": "icon.svg",
+      "aliases": [
+        "pi-coding-agent",
+        "pi_agent",
+        "pi_cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "pi"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/pi-coding-agent/adapter.mjs",
+          "sha256": "9cdb6b466bbdaba29255ca484c71847b5deb1a6e75213aa66f7aadea63885dea",
+          "size": 28875
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/pi-coding-agent/icon.svg",
+          "sha256": "4f6cc46386ed3c46e0998563d854160a97a497da351b1f7f35827c14b896c81a",
+          "size": 397
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/pi-coding-agent/plugin.json",
+          "sha256": "1f602b66547e3cf02a63d14a47bdda40c10f8225f9a2725fb1501003ee2129fd",
+          "size": 933
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/pi-coding-agent/support.mjs",
+          "sha256": "8cad94b23a10732e56a5e2f1f8ca00f8a5c57abe87576628caf06709675fdbf4",
+          "size": 23764
         }
       ]
     },
@@ -541,12 +1457,138 @@
       ]
     },
     {
+      "id": "qwen_code",
+      "name": "Qwen Code",
+      "display_name": "Qwen Code",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "Qwen Code ACP 适配插件，支持 ~/.qwen 隔离会话发现与历史回放、模型切换、中文 UTF-8 流式输出、工具结果透传与官方 qwen --acp 协议代理",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/qwen-code",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "qwen_",
+      "icon": "icon.svg",
+      "aliases": [
+        "qwen",
+        "qwencode"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "transport": "acp_stdio",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "qwen"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/qwen-code/adapter.mjs",
+          "sha256": "4569f0b5ae05cf532c8090ff2e22755d1a43d82e6b13b5f303cc7c1f22af4985",
+          "size": 13437
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/qwen-code/icon.svg",
+          "sha256": "8157333c1c9903da9553699afda187300062cb545f9fcb7d3c0dccef8d73997d",
+          "size": 806
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/qwen-code/plugin.json",
+          "sha256": "5d54bcfb8b4dcbc8d76890cbca4788e1e196f3ebef53997d8ba4443de3fd7eea",
+          "size": 947
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/qwen-code/support.mjs",
+          "sha256": "a0bdb3c70ceab84db2c056413054a6dbb634dd70baf3d6ad2b6e95a941cfc54a",
+          "size": 21576
+        }
+      ]
+    },
+    {
+      "id": "repomix",
+      "name": "Repomix",
+      "display_name": "Repomix Context Preview",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only Repomix tool plugin for previewing explicitly allowlisted local directories with token budgets and sensitive-file exclusions",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/repomix",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "repomix_",
+      "icon": "icon.svg",
+      "aliases": [
+        "repomix-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "repomix"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/repomix/adapter.mjs",
+          "sha256": "d328720873d3c1238fc7780ffd6a8d0ba24d817bc28e5061268d64e30c7fb19d",
+          "size": 11256
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/repomix/icon.svg",
+          "sha256": "5d0163412f988b428b1f912f2f82ce29d1d64237d09e4892a501c33129bda48b",
+          "size": 554
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/repomix/plugin.json",
+          "sha256": "f13eaaeb7440fe6faae7e3c226c2cfaf6348cf63619e476ced9099bfc36b517d",
+          "size": 885
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/repomix/support.mjs",
+          "sha256": "4e96b0cafa0225db76460fd431716e994a1c6aa9bb9fc49d7b6e549fcb37dd92",
+          "size": 21301
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",
       "version": "1.0.1",
       "category": "agent",
-      "description": "ZCode / OpenCode ACP 适配插件，支持本地 SQLite 会话发现、历史回放、模型列表与双向审批",
+      "description": "ZCode ACP 适配插件，支持本地 SQLite 会话发现、历史回放、模型列表与双向审批",
       "author": "Tanner",
       "license": "MIT",
       "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/zcode",
@@ -558,7 +1600,6 @@
       ],
       "icon": "icon.png",
       "aliases": [
-        "opencode",
         "z_code"
       ],
       "capabilities": {
@@ -598,8 +1639,8 @@
         {
           "path": "plugin.json",
           "url": "plugins/zcode/plugin.json",
-          "sha256": "4423e20aab9b3693bd9b2117d2c48671a61a05743a0a11c12c0774a744f8c9d0",
-          "size": 938
+          "sha256": "c4ac9d2f546a94604b4443f54f2bd69eeb8580d783295900e1293242aab0b1ed",
+          "size": 911
         }
       ]
     }
