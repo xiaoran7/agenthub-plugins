@@ -1,5 +1,13 @@
+const COMPILED_OVERRIDE_PRICES = Symbol("magpie.compiledOverridePrices");
+
 function isPlainObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isCompiledOverridePrices(value) {
+  return value instanceof Map && value[COMPILED_OVERRIDE_PRICES] === true;
 }
 
 function hasModelSegment(model, seg) {
@@ -79,10 +87,9 @@ function bareModelKey(raw) {
   return (idx >= 0 ? norm.slice(idx + 1) : norm).trim();
 }
 
-function lookupOverridePrice(modelName, modelPrices) {
+export function compileOverridePrices(modelPrices) {
+  if (isCompiledOverridePrices(modelPrices)) return modelPrices;
   if (!isPlainObject(modelPrices)) return null;
-  const full = normalizeUsageModelName(modelName).toLowerCase();
-  const bare = bareModelKey(modelName);
 
   const normalizedMap = new Map();
   for (const [k, v] of Object.entries(modelPrices)) {
@@ -134,6 +141,18 @@ function lookupOverridePrice(modelName, modelPrices) {
     }
   }
 
+  if (normalizedMap.size === 0) return null;
+  normalizedMap[COMPILED_OVERRIDE_PRICES] = true;
+  return normalizedMap;
+}
+
+function lookupOverridePrice(modelName, modelPrices) {
+  const normalizedMap = isCompiledOverridePrices(modelPrices)
+    ? modelPrices
+    : compileOverridePrices(modelPrices);
+  if (!normalizedMap) return null;
+  const full = normalizeUsageModelName(modelName).toLowerCase();
+  const bare = bareModelKey(modelName);
   return normalizedMap.get(full) ?? normalizedMap.get(bare) ?? null;
 }
 

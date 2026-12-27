@@ -1021,14 +1021,14 @@
         {
           "path": "pricing.mjs",
           "url": "plugins/magpie/pricing.mjs",
-          "sha256": "263e290b81ccc26b0b2ad42f85e361edbc585a6b21cb515bee445b458fff6619",
-          "size": 11686
+          "sha256": "aa7f49fb26947b14b79655da18a054bb9aa7a8a329bc94145d19958bfba31127",
+          "size": 12390
         },
         {
           "path": "usage.mjs",
           "url": "plugins/magpie/usage.mjs",
-          "sha256": "d2abfed4ddf028d56a031a24f0eda4653a2218c9898321c7f2c5b7552137b35d",
-          "size": 25008
+          "sha256": "2ffd712b7a40977e6b1314dae8f71156732013e8416b50a0e1c6c0f5a9a67d34",
+          "size": 25383
         }
       ]
     },

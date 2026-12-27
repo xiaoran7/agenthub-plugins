@@ -4,6 +4,7 @@
 
 ### Added & Changed
 
+- `magpie`: compile override prices once per JSONL or row batch. Exact model keys precede wildcards, and edits to a plain price table take effect on the next batch.
 - Validate all published manifest capabilities against the six Runner v1 keys. Keep adapter-specific features in RPC negotiation. Run each new adapter's isolated fixtures from the existing validation entry point.
 
 - **Minimal ACP starter, reusable contract test harness, and authoring guide**:
