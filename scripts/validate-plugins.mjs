@@ -21,36 +21,49 @@ import {
   validateRegistryEntry,
 } from "./registry-contract.mjs";
 
-const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const registryPath = path.join(rootDir, "registry.json");
-const registryRaw = fs.readFileSync(registryPath, "utf8");
-const registry = JSON.parse(registryRaw);
-
-assert.equal(registry.schema_version, 1);
-assert.ok(Array.isArray(registry.plugins) && registry.plugins.length >= 3);
-
-for (const plugin of registry.plugins) {
-  assert.match(plugin.id, /^[a-z][a-z0-9_-]{1,63}$/);
-  assert.ok(Array.isArray(plugin.files) && plugin.files.length >= 2);
-  const firstUrlDir = plugin.files[0]?.url ? path.dirname(plugin.files[0].url) : null;
-  const pluginDir = firstUrlDir ? path.join(rootDir, firstUrlDir) : null;
-  validateRegistryEntry(plugin, { pluginDir });
-  for (const file of plugin.files) {
-    const abs = path.join(rootDir, file.url);
-    assert.ok(fs.existsSync(abs), `Missing file ${abs}`);
-    const bytes = fs.readFileSync(abs);
-    const sha = crypto.createHash("sha256").update(bytes).digest("hex");
-    assert.equal(sha, file.sha256, `SHA mismatch for ${file.url}`);
-    assert.equal(bytes.length, file.size, `Size mismatch for ${file.url}`);
-  }
+function resolvePluginDir(repoRoot, plugin) {
+  const manifestFile = plugin.files.find((file) => file?.path === "plugin.json");
+  assert.ok(
+    manifestFile && typeof manifestFile.url === "string" && manifestFile.url.trim().length > 0,
+    `Plugin "${plugin.id}" is missing top-level "plugin.json" entry in files`,
+  );
+  return path.join(repoRoot, path.posix.dirname(manifestFile.url));
 }
 
-const rebuiltRegistry = buildRegistry({ rootDir, write: false });
-assert.equal(
-  registryRaw,
-  rebuiltRegistry.serialized,
-  "On-disk registry.json does not match deterministic buildRegistry output byte-for-byte",
-);
+function validateRegistryOnDisk(repoRoot, { minPlugins = 1 } = {}) {
+  const regPath = path.join(repoRoot, "registry.json");
+  const regRaw = fs.readFileSync(regPath, "utf8");
+  const reg = JSON.parse(regRaw);
+
+  assert.equal(reg.schema_version, 1);
+  assert.ok(Array.isArray(reg.plugins) && reg.plugins.length >= minPlugins);
+
+  for (const plugin of reg.plugins) {
+    assert.match(plugin.id, /^[a-z][a-z0-9_-]{1,63}$/);
+    assert.ok(Array.isArray(plugin.files) && plugin.files.length >= 2);
+    const pluginDir = resolvePluginDir(repoRoot, plugin);
+    validateRegistryEntry(plugin, { pluginDir });
+    for (const file of plugin.files) {
+      const abs = path.join(repoRoot, file.url);
+      assert.ok(fs.existsSync(abs), `Missing file ${abs}`);
+      const bytes = fs.readFileSync(abs);
+      const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+      assert.equal(sha, file.sha256, `SHA mismatch for ${file.url}`);
+      assert.equal(bytes.length, file.size, `Size mismatch for ${file.url}`);
+    }
+  }
+
+  const rebuilt = buildRegistry({ rootDir: repoRoot, write: false });
+  assert.equal(
+    regRaw,
+    rebuilt.serialized,
+    "On-disk registry.json does not match deterministic buildRegistry output byte-for-byte",
+  );
+  return reg;
+}
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const registry = validateRegistryOnDisk(rootDir, { minPlugins: 3 });
 console.log("PASS: registry.json SHA-256, contract & deterministic rebuild validation");
 
 async function callAdapterRaw(pluginDir, envOverrides, requests) {
@@ -1087,6 +1100,30 @@ try {
     encoding: "utf8",
   });
   assert.notEqual(cliCheckFail.status, 0);
+
+  // Subdirectory sorting before entrypoint (e.g. "000/example.txt" before "adapter.mjs" & "plugin.json")
+  const subdirFirstRepo = createFixtureRepo([
+    {
+      folder: "subdir-first",
+      manifest: makeValidManifest({ id: "subdir_first", session_prefix: "subdir_" }),
+      files: {
+        "000/example.txt": "nested file sorting before adapter.mjs\n",
+        "adapter.mjs": "export {};\n",
+      },
+    },
+  ]);
+  const subdirWrite = spawnSync(process.execPath, [buildScript, "--root", subdirFirstRepo], {
+    encoding: "utf8",
+  });
+  assert.equal(subdirWrite.status, 0, subdirWrite.stderr);
+  const subdirRegistry = validateRegistryOnDisk(subdirFirstRepo, { minPlugins: 1 });
+  assert.equal(subdirRegistry.plugins[0].files[0].path, "000/example.txt");
+  const subdirCheck = spawnSync(
+    process.execPath,
+    [buildScript, "--root", subdirFirstRepo, "--check"],
+    { encoding: "utf8" },
+  );
+  assert.equal(subdirCheck.status, 0, subdirCheck.stderr);
 
   console.log("PASS: negative contract & integrity fixtures (G01-G12, code-point ordering, --check CLI)");
 } finally {
