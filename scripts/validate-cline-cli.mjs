@@ -650,7 +650,8 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       prompt: [{ type: "text", text: "EXIT_CHILD" }],
     });
     assert.equal(exitResp.error?.code, -32000);
-    assert.match(String(exitResp.error?.message || ""), /cline_acp_exited/);
+    assert.match(String(exitResp.error?.message || ""), /exited with code 1.*process exit error/i);
+    assert.ok(!String(exitResp.error?.message || "").includes("cline_acp_exited"));
 
     // Respawned child still has FAKE_CLINE_FAIL_FIRST_INIT=1, so first init on new child fails, then retry succeeds
     const respawnFail = await retryHarness.rpc("session/new", { cwd: "/tmp/cline-respawn-1" });
@@ -864,6 +865,313 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
     assert.equal(promptEvents[0].text, "next turn after prep cancel");
   } finally {
     prepCancelProc.kill();
+  }
+
+  // 5g. Hardened probe, exit diagnostics, and configurable timeout regressions
+  {
+    const missingBinPath = path.join(fakeClineDir, "does-not-exist-cline");
+    const [probeMissingOverride] = await callAdapter(
+      clinePluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CLINE_BINARY: missingBinPath,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(probeMissingOverride.available, false);
+    assert.equal(probeMissingOverride.binary_path, null);
+    assert.match(String(probeMissingOverride.error || ""), /CLINE_BINARY/);
+    assert.match(String(probeMissingOverride.error || ""), /does not exist/i);
+    assert.ok(String(probeMissingOverride.error || "").includes(missingBinPath));
+
+    const [probeDirOverride] = await callAdapter(
+      clinePluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CLINE_BINARY: fakeClineDir,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(probeDirOverride.available, false);
+    assert.equal(probeDirOverride.binary_path, null);
+    assert.match(String(probeDirOverride.error || ""), /CLINE_BINARY/);
+    assert.match(String(probeDirOverride.error || ""), /directory/i);
+    assert.ok(String(probeDirOverride.error || "").includes(fakeClineDir));
+
+    // Non-numeric / non-positive CLINE_PROBE_TIMEOUT_MS falls back to default
+    const [probeInvalidTimeout] = await callAdapter(
+      clinePluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CLINE_BINARY: fakeClineBin,
+        CLINE_PROBE_TIMEOUT_MS: "invalid",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(probeInvalidTimeout.available, true);
+    assert.equal(probeInvalidTimeout.version, "3.0.77");
+
+    // 0644 non-executable CLINE_BINARY: probe fails cleanly and session/new returns EACCES without crashing adapter
+    if (process.platform !== "win32") {
+      const nonExecBin = path.join(fakeClineDir, "cline-nonexec");
+      fs.writeFileSync(nonExecBin, "#!/bin/sh\necho 3.0.77\n");
+      fs.chmodSync(nonExecBin, 0o644);
+
+      const [probeNonExec] = await callAdapter(
+        clinePluginDir,
+        {
+          HOME: tmpHome,
+          USERPROFILE: tmpHome,
+          CLINE_BINARY: nonExecBin,
+        },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(probeNonExec.available, false);
+      assert.equal(probeNonExec.version, null);
+      assert.match(String(probeNonExec.error || ""), /permission error.*EACCES/i);
+
+      const nonExecHarness = spawnInitAdapter({ CLINE_BINARY: nonExecBin });
+      let adapterExited = false;
+      nonExecHarness.proc.on("exit", () => {
+        adapterExited = true;
+      });
+      try {
+        const spawnErrResp = await nonExecHarness.rpc("session/new", { cwd: "/tmp/cline-nonexec" });
+        assert.equal(spawnErrResp.error?.code, -32000);
+        assert.match(String(spawnErrResp.error?.message || ""), /permission denied.*EACCES/i);
+        assert.equal(adapterExited, false, "adapter must stay alive after child EACCES spawn error");
+        const followUpInit = await nonExecHarness.rpc("initialize", { protocolVersion: "1.0" });
+        assert.equal(followUpInit.error, undefined);
+        assert.equal(followUpInit.result?.protocolVersion, "1.0");
+      } finally {
+        nonExecHarness.proc.kill();
+      }
+    }
+
+    // Exit-2 probe and sanitized child exit diagnostics (no raw stderr leakage)
+    const exit2Js = path.join(fakeClineDir, "fake-cline-exit2.mjs");
+    fs.writeFileSync(
+      exit2Js,
+      [
+        'const argv = process.argv.slice(2);',
+        'if (argv.includes("--version")) {',
+        '  process.stderr.write("SECRET_PROBE_STDERR_CANARY_991: invalid api key\\n");',
+        '  process.exit(2);',
+        '}',
+        'process.stderr.write("SECRET_CHILD_STDERR_CANARY_772: authentication required\\n");',
+        'process.exit(2);',
+        '',
+      ].join("\n"),
+    );
+    const exit2Bin =
+      process.platform === "win32"
+        ? path.join(fakeClineDir, "cline-exit2.cmd")
+        : path.join(fakeClineDir, "cline-exit2");
+    if (process.platform === "win32") {
+      fs.writeFileSync(exit2Bin, `@ECHO off\r\n"${process.execPath}" "${exit2Js}" %*\r\n`);
+    } else {
+      fs.writeFileSync(exit2Bin, `#!/bin/sh\nexec "${process.execPath}" "${exit2Js}" "$@"\n`);
+      fs.chmodSync(exit2Bin, 0o755);
+    }
+
+    const [probeExit2] = await callAdapter(
+      clinePluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CLINE_BINARY: exit2Bin,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(probeExit2.available, false);
+    assert.equal(probeExit2.version, null);
+    assert.match(String(probeExit2.error || ""), /exited with code 2.*authentication error/i);
+    assert.ok(
+      !String(probeExit2.error || "").includes("SECRET_PROBE_STDERR_CANARY_991"),
+      "probe error must not leak raw stderr",
+    );
+
+    const exit2Resps = await callAdapterRaw(
+      clinePluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CLINE_DATA_DIR: clineDataDir,
+        CLINE_BINARY: exit2Bin,
+      },
+      [["session/new", { cwd: "/tmp/cline-exit2" }]],
+    );
+    assert.equal(exit2Resps[0].error?.code, -32000);
+    assert.match(String(exit2Resps[0].error?.message || ""), /exited with code 2.*authentication error/i);
+    assert.ok(
+      !String(exit2Resps[0].error?.message || "").includes("SECRET_CHILD_STDERR_CANARY_772"),
+      "child exit error must not leak raw stderr",
+    );
+    assert.ok(
+      !String(exit2Resps[0].error?.message || "").includes("cline_acp_exited"),
+      "child exit error must not return bare cline_acp_exited",
+    );
+
+    // CLINE_PROBE_TIMEOUT_MS
+    const slowProbeJs = path.join(fakeClineDir, "fake-cline-slow-probe.mjs");
+    fs.writeFileSync(slowProbeJs, 'setTimeout(() => { process.stdout.write("3.0.77\\n"); }, 5000);\n');
+    const slowProbeBin =
+      process.platform === "win32"
+        ? path.join(fakeClineDir, "cline-slow-probe.cmd")
+        : path.join(fakeClineDir, "cline-slow-probe");
+    if (process.platform === "win32") {
+      fs.writeFileSync(slowProbeBin, `@ECHO off\r\n"${process.execPath}" "${slowProbeJs}" %*\r\n`);
+    } else {
+      fs.writeFileSync(slowProbeBin, `#!/bin/sh\nexec "${process.execPath}" "${slowProbeJs}" "$@"\n`);
+      fs.chmodSync(slowProbeBin, 0o755);
+    }
+
+    const [probeTimeout] = await callAdapter(
+      clinePluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CLINE_BINARY: slowProbeBin,
+        CLINE_PROBE_TIMEOUT_MS: "200",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(probeTimeout.available, false);
+    assert.equal(probeTimeout.version, null);
+    assert.match(String(probeTimeout.error || ""), /timed out.*probe timeout/i);
+
+    // CLINE_REQUEST_TIMEOUT_MS with stalled-child termination and fresh-child recovery
+    const reqTimeoutStatePath = path.join(fakeClineDir, "req-timeout-count.txt");
+    const reqTimeoutJs = path.join(fakeClineDir, "fake-cline-req-timeout.mjs");
+    fs.writeFileSync(
+      reqTimeoutJs,
+      [
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        'const statePath = process.env.FAKE_CLINE_STATE;',
+        'const count = fs.existsSync(statePath) ? Number(fs.readFileSync(statePath, "utf8").trim() || "0") : 0;',
+        'fs.writeFileSync(statePath, String(count + 1));',
+        'const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+        'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+        'rl.on("line", (line) => {',
+        '  const trimmed = line.trim();',
+        '  if (!trimmed.startsWith("{")) return;',
+        '  const msg = JSON.parse(trimmed);',
+        '  if (count === 0) return;',
+        '  if (msg.method === "initialize") {',
+        '    write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0" } });',
+        '  } else if (msg.method === "session/new") {',
+        '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "recovered_1" } });',
+        '  }',
+        '});',
+        '',
+      ].join("\n"),
+    );
+    const reqTimeoutBin =
+      process.platform === "win32"
+        ? path.join(fakeClineDir, "cline-req-timeout.cmd")
+        : path.join(fakeClineDir, "cline-req-timeout");
+    if (process.platform === "win32") {
+      fs.writeFileSync(reqTimeoutBin, `@ECHO off\r\n"${process.execPath}" "${reqTimeoutJs}" %*\r\n`);
+    } else {
+      fs.writeFileSync(reqTimeoutBin, `#!/bin/sh\nexec "${process.execPath}" "${reqTimeoutJs}" "$@"\n`);
+      fs.chmodSync(reqTimeoutBin, 0o755);
+    }
+
+    const reqTimeoutHarness = spawnInitAdapter({
+      CLINE_BINARY: reqTimeoutBin,
+      CLINE_REQUEST_TIMEOUT_MS: "250",
+      FAKE_CLINE_STATE: reqTimeoutStatePath,
+    });
+    try {
+      const firstResp = await reqTimeoutHarness.rpc("session/new", { cwd: "/tmp/cline-req-to-1" });
+      assert.equal(firstResp.error?.code, -32000);
+      assert.match(String(firstResp.error?.message || ""), /timed out/i);
+
+      const recoveredResp = await reqTimeoutHarness.rpc("session/new", { cwd: "/tmp/cline-req-to-2" });
+      assert.equal(recoveredResp.error, undefined, `recovery session/new failed: ${recoveredResp.error?.message}`);
+      assert.equal(recoveredResp.result?.sessionId, "cline_recovered_1");
+    } finally {
+      reqTimeoutHarness.proc.kill();
+    }
+    assert.equal(fs.readFileSync(reqTimeoutStatePath, "utf8").trim(), "2", "stalled child must be replaced on next request");
+
+    // CLINE_PROMPT_TIMEOUT_MS sends best-effort session/cancel for native sessionId
+    const promptTimeoutLogPath = path.join(fakeClineDir, "prompt-timeout-events.jsonl");
+    const promptTimeoutJs = path.join(fakeClineDir, "fake-cline-prompt-timeout.mjs");
+    fs.writeFileSync(
+      promptTimeoutJs,
+      [
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        'const logPath = process.env.FAKE_CLINE_LOG;',
+        'const log = (obj) => { if (logPath) fs.appendFileSync(logPath, JSON.stringify(obj) + "\\n"); };',
+        'const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+        'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+        'rl.on("line", (line) => {',
+        '  const trimmed = line.trim();',
+        '  if (!trimmed.startsWith("{")) return;',
+        '  const msg = JSON.parse(trimmed);',
+        '  log({ event: "rpc", method: msg.method, sessionId: msg.params?.sessionId ?? null });',
+        '  if (msg.method === "initialize") {',
+        '    write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0" } });',
+        '  } else if (msg.method === "session/new") {',
+        '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "prompt_to_1" } });',
+        '  }',
+        '});',
+        '',
+      ].join("\n"),
+    );
+    const promptTimeoutBin =
+      process.platform === "win32"
+        ? path.join(fakeClineDir, "cline-prompt-timeout.cmd")
+        : path.join(fakeClineDir, "cline-prompt-timeout");
+    if (process.platform === "win32") {
+      fs.writeFileSync(promptTimeoutBin, `@ECHO off\r\n"${process.execPath}" "${promptTimeoutJs}" %*\r\n`);
+    } else {
+      fs.writeFileSync(promptTimeoutBin, `#!/bin/sh\nexec "${process.execPath}" "${promptTimeoutJs}" "$@"\n`);
+      fs.chmodSync(promptTimeoutBin, 0o755);
+    }
+
+    const promptTimeoutHarness = spawnInitAdapter({
+      CLINE_BINARY: promptTimeoutBin,
+      CLINE_PROMPT_TIMEOUT_MS: "250",
+      FAKE_CLINE_LOG: promptTimeoutLogPath,
+    });
+    try {
+      const newRes = await promptTimeoutHarness.rpc("session/new", { cwd: "/tmp/cline-prompt-to" });
+      assert.equal(newRes.result?.sessionId, "cline_prompt_to_1");
+
+      const promptRes = await promptTimeoutHarness.rpc("session/prompt", {
+        sessionId: "cline_prompt_to_1",
+        prompt: [{ type: "text", text: "hang forever" }],
+      });
+      assert.equal(promptRes.error?.code, -32000);
+      assert.match(String(promptRes.error?.message || ""), /session\/prompt.*timed out/i);
+
+      let cancelLogged = false;
+      for (let i = 0; i < 20; i++) {
+        if (fs.existsSync(promptTimeoutLogPath)) {
+          const logged = fs
+            .readFileSync(promptTimeoutLogPath, "utf8")
+            .trim()
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .map((l) => JSON.parse(l));
+          if (logged.some((e) => e.method === "session/cancel" && e.sessionId === "prompt_to_1")) {
+            cancelLogged = true;
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(cancelLogged, "session/prompt timeout must send session/cancel with native sessionId");
+    } finally {
+      promptTimeoutHarness.proc.kill();
+    }
   }
   console.log("PASS: cline_cli ACP plugin fixture, security, and fake-CLI tests");
   }
