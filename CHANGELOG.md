@@ -6,6 +6,10 @@
 
 - **`factory_droid` (`plugins/factory-droid`)**：新增零依赖 Factory Droid ACP stdio 适配插件（面向 `droid@1.42.0`、`stream-jsonrpc` `1.509.0`），支持 `droid_` 会话前缀、纯 LF `StringDecoder` 帧解析、默认只读权限策略与 `droid.request_permission` 审批拦截、两轮流式对话与 `droid.load_session` 恢复、`session/cancel`（`droid.interrupt_session` + `SIGTERM` 升级）、JSON-RPC/退出码映射、模型列表查询及隔离 fake-CLI 验证套件。
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
