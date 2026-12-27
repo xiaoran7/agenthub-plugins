@@ -5,77 +5,20 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  CAPABILITY_KEYS,
+  isForbiddenNodeArg,
+  isForbiddenRuntimeEnvKey,
+  validateCapabilities,
+  validateCategory,
+  validateIdentifierToken,
+  validatePluginId,
+  validateRelativePath,
+  validateSemver,
+} from "./registry-contract.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SHARED_FAKE_CLI = path.join(REPO_ROOT, "examples", "minimal-acp", "fixtures", "fake-cli.mjs");
-
-const RESERVED_NATIVE_AGENTS = new Set([
-  "antigravity",
-  "codex",
-  "claude_desktop",
-  "claude_code",
-  "claude",
-  "deepseek_harness",
-  "acp",
-]);
-
-const RESERVED_PREFIXES = [
-  "codex",
-  "claude_",
-  "antigravity_",
-  "acp_",
-  "deepseek_harness",
-];
-
-const FORBIDDEN_ENV_KEYS = new Set([
-  "NODE_OPTIONS",
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-  "DYLD_INSERT_LIBRARIES",
-  "DYLD_LIBRARY_PATH",
-  "PATH",
-  "PATHEXT",
-  "COMSPEC",
-  "SHELL",
-  "IFS",
-  "BASH_ENV",
-  "ENV",
-  "PYTHONSTARTUP",
-  "PYTHONPATH",
-  "RUBYOPT",
-  "PERL5OPT",
-]);
-
-const FORBIDDEN_NODE_FLAGS = new Set([
-  "-e",
-  "--eval",
-  "-p",
-  "--print",
-  "-r",
-  "--require",
-  "--import",
-  "--loader",
-  "--experimental-loader",
-  "--experimental-vm-modules",
-]);
-
-const FORBIDDEN_NODE_FLAG_PREFIXES = [
-  "--eval=",
-  "--print=",
-  "--require=",
-  "--import=",
-  "--loader=",
-  "--experimental-loader=",
-];
-
-const KNOWN_CAPABILITIES = [
-  "discover",
-  "launch",
-  "resume",
-  "models",
-  "history",
-  "approvals",
-];
 
 const SHELL_METACHAR_CASES = [
   ["&", "--version&calc"],
@@ -138,49 +81,8 @@ function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function validateRelativePath(rel, fieldName) {
-  assert.equal(typeof rel, "string", `${fieldName} must be a string`);
-  const trimmed = rel.trim();
-  assert.ok(trimmed.length > 0, `${fieldName} must not be empty`);
-  assert.ok(
-    !trimmed.startsWith("/") &&
-      !trimmed.startsWith("\\") &&
-      !trimmed.includes("\\") &&
-      !trimmed.includes(":") &&
-      !trimmed.includes("\0"),
-    `${fieldName} contains unsafe path characters: ${rel}`,
-  );
-  const parts = trimmed.split("/");
-  for (const part of parts) {
-    assert.ok(
-      part.length > 0 && part !== "." && part !== "..",
-      `${fieldName} contains unsafe path segment: ${rel}`,
-    );
-  }
-  return parts.join(path.sep);
-}
-
-function isForbiddenNodeArg(arg) {
-  const trimmed = String(arg).trim();
-  if (FORBIDDEN_NODE_FLAGS.has(trimmed)) return true;
-  return FORBIDDEN_NODE_FLAG_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
-}
-
-function validateIdentifierToken(value, fieldName) {
-  assert.equal(typeof value, "string", `${fieldName} entry must be a string`);
-  const trimmed = value.trim();
-  assert.ok(
-    trimmed.length >= 4 && trimmed.length <= 64,
-    `${fieldName} "${value}" must be 4..64 characters (got ${trimmed.length})`,
-  );
-  const lower = trimmed.toLowerCase();
-  const bare = lower.replace(/_+$/, "");
-  assert.ok(
-    !RESERVED_NATIVE_AGENTS.has(lower) &&
-      !RESERVED_NATIVE_AGENTS.has(bare) &&
-      !RESERVED_PREFIXES.some((prefix) => lower.startsWith(prefix)),
-    `${fieldName} "${trimmed}" conflicts with a reserved native agent identifier`,
-  );
+function toPlatformRelativePath(rel, fieldName) {
+  return validateRelativePath(rel, fieldName, "manifest").split("/").join(path.sep);
 }
 
 function validateManifest(pluginDir) {
@@ -205,39 +107,29 @@ function validateManifest(pluginDir) {
 
   // Schema version & core metadata
   assert.equal(manifest.schema_version, 1, "manifest.schema_version must be 1");
-  assert.equal(typeof manifest.id, "string", "manifest.id must be a string");
-  const id = manifest.id.trim();
-  assert.match(
-    id,
-    /^[a-z][a-z0-9_-]{1,63}$/,
-    `manifest.id "${manifest.id}" must be 2..64 chars matching ^[a-z][a-z0-9_-]{1,63}$`,
-  );
-  assert.ok(
-    !RESERVED_NATIVE_AGENTS.has(id.toLowerCase()),
-    `manifest.id "${id}" is a reserved native agent ID`,
-  );
+  const id = validatePluginId(manifest.id, "manifest");
   assert.ok(
     typeof manifest.name === "string" && manifest.name.trim().length > 0,
     "manifest.name must be a non-empty string",
   );
-  assert.ok(
-    typeof manifest.version === "string" && manifest.version.trim().length > 0,
-    "manifest.version must be a non-empty string",
-  );
+  validateSemver(manifest.version, "version", "manifest");
+  const category = validateCategory(manifest.category, "manifest");
+  if (manifest.min_runner_version !== undefined) {
+    validateSemver(manifest.min_runner_version, "min_runner_version", "manifest");
+  }
 
   // Identifiers: session_prefix, session_prefixes, aliases
   const effectiveSessionPrefix =
     typeof manifest.session_prefix === "string" && manifest.session_prefix.trim().length > 0
       ? manifest.session_prefix.trim()
       : `${id}_`;
-  validateIdentifierToken(effectiveSessionPrefix, "session_prefix");
+  validateIdentifierToken(effectiveSessionPrefix, "session_prefix", "manifest");
 
   const effectiveSessionPrefixes = [effectiveSessionPrefix];
   if (manifest.session_prefixes !== undefined) {
     assert.ok(Array.isArray(manifest.session_prefixes), "manifest.session_prefixes must be an array");
     for (const prefix of manifest.session_prefixes) {
-      validateIdentifierToken(prefix, "session_prefixes");
-      const trimmed = prefix.trim();
+      const trimmed = validateIdentifierToken(prefix, "session_prefixes", "manifest");
       if (!effectiveSessionPrefixes.includes(trimmed)) {
         effectiveSessionPrefixes.push(trimmed);
       }
@@ -247,12 +139,12 @@ function validateManifest(pluginDir) {
   if (manifest.aliases !== undefined) {
     assert.ok(Array.isArray(manifest.aliases), "manifest.aliases must be an array");
     for (const alias of manifest.aliases) {
-      validateIdentifierToken(alias, "aliases");
+      validateIdentifierToken(alias, "aliases", "manifest");
     }
   }
 
   // Icon file
-  const iconRel = validateRelativePath(manifest.icon, "icon");
+  const iconRel = toPlatformRelativePath(manifest.icon, "icon");
   const iconAbs = path.join(pluginDir, iconRel);
   assert.ok(
     fs.existsSync(iconAbs) && fs.statSync(iconAbs).isFile(),
@@ -280,11 +172,15 @@ function validateManifest(pluginDir) {
 
   if (manifest.runtime.env !== undefined) {
     assert.ok(isPlainObject(manifest.runtime.env), "manifest.runtime.env must be an object");
-    for (const key of Object.keys(manifest.runtime.env)) {
-      const upper = key.trim().toUpperCase();
+    for (const [key, value] of Object.entries(manifest.runtime.env)) {
       assert.ok(
-        !FORBIDDEN_ENV_KEYS.has(upper),
+        !isForbiddenRuntimeEnvKey(key),
         `manifest.runtime.env contains forbidden key "${key}"`,
+      );
+      assert.equal(
+        typeof value,
+        "string",
+        `manifest.runtime.env.${key} must be a string`,
       );
     }
   }
@@ -304,7 +200,7 @@ function validateManifest(pluginDir) {
     lowerFirst.endsWith(".mjs") || lowerFirst.endsWith(".js"),
     `manifest.runtime.args[0] must be a .mjs or .js entrypoint (got "${firstArg}")`,
   );
-  const entryRel = validateRelativePath(firstArg, "runtime.args[0]");
+  const entryRel = toPlatformRelativePath(firstArg, "runtime.args[0]");
   const entryAbs = path.join(pluginDir, entryRel);
   assert.ok(
     fs.existsSync(entryAbs) && fs.statSync(entryAbs).isFile(),
@@ -313,14 +209,10 @@ function validateManifest(pluginDir) {
 
   // Capabilities
   assert.ok(isPlainObject(manifest.capabilities), "manifest.capabilities must be an object");
+  validateCapabilities(manifest.capabilities, category, "manifest");
   const capabilities = {};
-  for (const cap of KNOWN_CAPABILITIES) {
+  for (const cap of CAPABILITY_KEYS) {
     if (manifest.capabilities[cap] !== undefined) {
-      assert.equal(
-        typeof manifest.capabilities[cap],
-        "boolean",
-        `manifest.capabilities.${cap} must be a boolean`,
-      );
       capabilities[cap] = manifest.capabilities[cap];
     } else {
       capabilities[cap] = cap !== "approvals";
@@ -338,7 +230,7 @@ function validateManifest(pluginDir) {
 
 function createAdapterSession(pluginDir, manifest, envOverrides) {
   const args = [...manifest.runtime.args];
-  args[0] = path.join(pluginDir, validateRelativePath(args[0], "runtime.args[0]"));
+  args[0] = path.join(pluginDir, toPlatformRelativePath(args[0], "runtime.args[0]"));
 
   const child = spawn(process.execPath, args, {
     cwd: pluginDir,
@@ -559,7 +451,7 @@ async function runScenarioA(ctx, fakeCliPath, cliEnvName, tmpDir) {
     );
 
     if (isPlainObject(init.capabilities)) {
-      for (const cap of KNOWN_CAPABILITIES) {
+      for (const cap of CAPABILITY_KEYS) {
         if (init.capabilities[cap] !== undefined) {
           assert.equal(
             init.capabilities[cap],

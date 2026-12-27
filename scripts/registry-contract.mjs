@@ -35,6 +35,8 @@ export const RESERVED_IDENTIFIER_PREFIXES = Object.freeze([
   "deepseek_harness",
 ]);
 
+export const FORBIDDEN_RUNTIME_ENV_PREFIXES = Object.freeze(["AGENTHUB_"]);
+
 export const FORBIDDEN_RUNTIME_ENV_KEYS = Object.freeze([
   "NODE_OPTIONS",
   "LD_PRELOAD",
@@ -52,6 +54,14 @@ export const FORBIDDEN_RUNTIME_ENV_KEYS = Object.freeze([
   "PYTHONPATH",
   "RUBYOPT",
   "PERL5OPT",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
 ]);
 
 export const FORBIDDEN_NODE_FLAGS = Object.freeze([
@@ -105,7 +115,11 @@ export function isReservedNativeAgent(id) {
 
 export function isForbiddenRuntimeEnvKey(key) {
   if (typeof key !== "string") return false;
-  return FORBIDDEN_RUNTIME_ENV_KEY_SET.has(key.trim().toUpperCase());
+  const upper = key.trim().toUpperCase();
+  return (
+    FORBIDDEN_RUNTIME_ENV_KEY_SET.has(upper) ||
+    FORBIDDEN_RUNTIME_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
+  );
 }
 
 export function isForbiddenNodeArg(arg) {

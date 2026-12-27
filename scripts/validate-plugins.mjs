@@ -16,6 +16,7 @@ import {
   FORBIDDEN_NODE_FLAG_PREFIXES,
   FORBIDDEN_NODE_FLAGS,
   FORBIDDEN_RUNTIME_ENV_KEYS,
+  FORBIDDEN_RUNTIME_ENV_PREFIXES,
   MAX_PLUGIN_FILE_BYTES,
   MAX_PLUGIN_FILES,
   MAX_PLUGIN_TOTAL_BYTES,
@@ -7068,9 +7069,15 @@ rl.on("line", async (line) => {
     assert.throws(() => buildRegistry({ rootDir: repo, write: false }));
   }
 
-  // G07: Forbidden runtime.env keys (all 16 keys, case-insensitive)
-  assert.equal(FORBIDDEN_RUNTIME_ENV_KEYS.length, 16);
-  for (const envKey of FORBIDDEN_RUNTIME_ENV_KEYS) {
+  // G07: Forbidden runtime.env keys (all 24 keys + AGENTHUB_* prefix, case-insensitive)
+  assert.equal(FORBIDDEN_RUNTIME_ENV_KEYS.length, 24);
+  assert.deepEqual(FORBIDDEN_RUNTIME_ENV_PREFIXES, ["AGENTHUB_"]);
+  for (const envKey of [
+    ...FORBIDDEN_RUNTIME_ENV_KEYS,
+    "AGENTHUB_ALLOW_NATIVE_PLUGINS",
+    "agenthub_token",
+    "  AgentHub_Custom_Flag  ",
+  ]) {
     assert.throws(
       () =>
         validatePluginManifest(
@@ -7101,6 +7108,21 @@ rl.on("line", async (line) => {
     },
   ]);
   assert.throws(() => buildRegistry({ rootDir: badEnvRepo, write: false }), /Forbidden runtime\.env key/);
+  const badPrefixEnvRepo = createFixtureRepo([
+    {
+      folder: "bad-prefix-env",
+      manifest: makeValidManifest({
+        runtime: {
+          protocol: "acp",
+          command: "node",
+          args: ["adapter.mjs"],
+          env: { agenthub_override: "1" },
+        },
+      }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+  ]);
+  assert.throws(() => buildRegistry({ rootDir: badPrefixEnvRepo, write: false }), /Forbidden runtime\.env key/);
 
   // G08: Forbidden Node runtime flags (all 10 flags + all 6 '=' prefix variants)
   assert.equal(FORBIDDEN_NODE_FLAGS.length, 10);
