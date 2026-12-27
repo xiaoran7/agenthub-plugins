@@ -6,6 +6,10 @@
 
 - **`cursor_cli` (`plugins/cursor-cli`)**：新增零依赖原生 Cursor CLI ACP stdio 代理插件（验证基于上游 `2026.12.23-045d656`），支持跨平台安全二进制发现（含 `CURSOR_AGENT_BINARY` / `CURSOR_CLI_BINARY`、官方安装路径、避免 `PATH` 冲突的 `agent` 身份校验回退与 Windows `.cmd`/`.bat` 垫片 `cmd.exe /d /s /c` 解析）、`initialize` (`protocolVersion: 1`)、非阻塞 `agenthub/probe`、工作区 `cwd` 透传、`cursor_` 会话前缀双向映射、流式 `tool_call`/`tool_call_update` 与 `session/request_permission` 桥接、无头未登录 `-32000` 可操作报错（不自动触发浏览器登录）；同步更新 `registry.json` 并在 `scripts/validate-plugins.mjs` 补齐隔离 fake-CLI 与 Windows `.cmd` 垫片回归测试。
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
