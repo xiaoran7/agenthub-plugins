@@ -265,7 +265,16 @@ function cleanupChildState(reasonMessage) {
   }
   childPending.clear();
   hostPermissions.clear();
-  activeTurns.clear();
+  for (const [sid, turns] of activeTurns.entries()) {
+    for (const turn of turns) {
+      if (turn.dispatched) {
+        turns.delete(turn);
+      }
+    }
+    if (turns.size === 0) {
+      activeTurns.delete(sid);
+    }
+  }
   historyCollectors.clear();
   inflightHistoryLoads.clear();
   childProc = null;
@@ -1065,23 +1074,53 @@ async function handleRequest(msg) {
         if (!nativeSid) {
           throw makeRpcError(-32602, "session/prompt requires a non-empty sessionId");
         }
-        const res = await enqueueSessionOperation(nativeSid, async () => {
-          await ensureChildInit();
-          activeTurns.set(nativeSid, { startedAt: Date.now() });
+        const turn = {
+          sessionId: nativeSid,
+          startedAt: Date.now(),
+          dispatched: false,
+          cancelled: false,
+          resolveEarly: null,
+        };
+        registerActiveTurn(nativeSid, turn);
+
+        const earlyCancelPromise = new Promise((resolve) => {
+          turn.resolveEarly = resolve;
+        });
+
+        const queuedPrompt = enqueueSessionOperation(nativeSid, async () => {
           try {
+            if (turn.cancelled) {
+              return { stopReason: "cancelled" };
+            }
+            try {
+              await ensureChildInit();
+            } catch (err) {
+              if (turn.cancelled) {
+                return { stopReason: "cancelled" };
+              }
+              throw err;
+            }
+            if (turn.cancelled) {
+              return { stopReason: "cancelled" };
+            }
+            turn.dispatched = true;
             return await childRequest("session/prompt", {
               ...params,
               sessionId: nativeSid,
             });
           } finally {
-            activeTurns.delete(nativeSid);
-            for (const [permKey, entry] of hostPermissions.entries()) {
-              if (entry.sessionId === nativeSid) {
-                hostPermissions.delete(permKey);
+            unregisterActiveTurn(nativeSid, turn);
+            if (turn.dispatched) {
+              for (const [permKey, entry] of hostPermissions.entries()) {
+                if (entry.sessionId === nativeSid) {
+                  hostPermissions.delete(permKey);
+                }
               }
             }
           }
         });
+
+        const res = await Promise.race([queuedPrompt, earlyCancelPromise]);
         sendResult(id, res);
         break;
       }
@@ -1103,7 +1142,57 @@ async function handleRequest(msg) {
   }
 }
 
+function registerActiveTurn(nativeSid, turn) {
+  let turns = activeTurns.get(nativeSid);
+  if (!turns) {
+    turns = new Set();
+    activeTurns.set(nativeSid, turns);
+  }
+  turns.add(turn);
+}
+
+function unregisterActiveTurn(nativeSid, turn) {
+  const turns = activeTurns.get(nativeSid);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    activeTurns.delete(nativeSid);
+  }
+}
+
+function cancelQueuedTurns(nativeSid) {
+  let cancelledUndispatched = false;
+  let hasDispatched = false;
+  const targetSessions = nativeSid ? [nativeSid] : [...activeTurns.keys()];
+  for (const sid of targetSessions) {
+    const turns = activeTurns.get(sid);
+    if (!turns) continue;
+    for (const turn of [...turns]) {
+      if (!turn.dispatched) {
+        turn.cancelled = true;
+        turns.delete(turn);
+        cancelledUndispatched = true;
+        if (turn.resolveEarly) {
+          const resolve = turn.resolveEarly;
+          turn.resolveEarly = null;
+          resolve({ stopReason: "cancelled" });
+        }
+      } else {
+        hasDispatched = true;
+      }
+    }
+    if (turns.size === 0) {
+      activeTurns.delete(sid);
+    }
+  }
+  return { cancelledUndispatched, hasDispatched };
+}
+
 function forwardCancel(nativeSid, params = {}) {
+  const { cancelledUndispatched, hasDispatched } = cancelQueuedTurns(nativeSid);
+  if (cancelledUndispatched && !hasDispatched) {
+    return;
+  }
   if (!childProc || childProc.killed || childProc.exitCode !== null) return;
   try {
     writeChild({

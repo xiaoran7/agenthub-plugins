@@ -432,6 +432,11 @@ const logPath = process.env.FAKE_KIRO_LOG || "";
 if (logPath) {
   fs.writeFileSync(logPath, JSON.stringify({ argv: cliArgs }), "utf8");
 }
+const eventsLogPath = process.env.FAKE_KIRO_EVENTS_LOG || "";
+function logEvent(method, sessionId = null) {
+  if (!eventsLogPath) return;
+  fs.appendFileSync(eventsLogPath, JSON.stringify({ method, sessionId }) + "\\n", "utf8");
+}
 
 const mode = process.env.FAKE_KIRO_MODE || "v3";
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -473,6 +478,10 @@ rl.on("line", (line) => {
       p(msg);
     }
     return;
+  }
+
+  if (msg.method) {
+    logEvent(msg.method, msg.params?.sessionId || null);
   }
 
   if (msg.method === "session/cancel") {
@@ -1365,6 +1374,119 @@ rl.on("line", (line) => {
   }
   await runConcurrentPromptAndHistoryTests();
   console.log("PASS: kiro_cli concurrent prompt & history mutual exclusion, cross-session & non-blocking cancel/approval tests");
+
+  // 4i. Cancelling a session/prompt queued behind agenthub/history must settle as cancelled with 0 child prompt calls, and subsequent prompts must succeed
+  async function runQueuedPromptCancelBehindHistoryTests() {
+    const pluginDir = path.join(rootDir, "plugins/kiro-cli");
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const eventsLogPath = path.join(tmpHome, "fake-kiro-queued-cancel-events.ndjson");
+    if (fs.existsSync(eventsLogPath)) fs.unlinkSync(eventsLogPath);
+
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        KIRO_BINARY: fakeKiroBin,
+        KIRO_WORKSPACE_TRUST: "trusted",
+        FAKE_KIRO_MODE: "v3",
+        FAKE_KIRO_LOAD_DELAY_MS: "180",
+        FAKE_KIRO_PROMPT_DELAY_MS: "40",
+        FAKE_KIRO_HISTORY_TEXT: "PAST",
+        FAKE_KIRO_EVENTS_LOG: eventsLogPath,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const liveUpdates = [];
+    let nextId = 1;
+
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+        return;
+      }
+      if (msg.method === "session/update") {
+        liveUpdates.push(msg.params);
+      }
+    });
+
+    const rpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const readEvents = () => {
+      if (!fs.existsSync(eventsLogPath)) return [];
+      return fs
+        .readFileSync(eventsLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+    };
+
+    try {
+      await rpc("initialize", { protocolVersion: 1 });
+      const newRes = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+      const sid = newRes.result.sessionId;
+
+      // Enqueue agenthub/history (180ms), immediately enqueue session/prompt, then cancel at 35ms
+      liveUpdates.length = 0;
+      const histP = rpc("agenthub/history", { sessionId: sid, cwd: tmpHome });
+      const promptP = rpc("session/prompt", { sessionId: sid, prompt: [{ text: "TRIGGER_DELAYED_LIVE" }] });
+      await new Promise((r) => setTimeout(r, 35));
+      const cancelRes = await rpc("session/cancel", { sessionId: sid });
+      assert.equal(cancelRes.result?.cancelled, true);
+
+      const [histRes, promptRes] = await Promise.all([histP, promptP]);
+      assert.equal(promptRes.result?.stopReason, "cancelled");
+      assert.equal(histRes.result?.items?.length, 1);
+      assert.equal(histRes.result.items[0].text, "PAST");
+      assert.equal(liveUpdates.length, 0, "Cancelled queued prompt must not emit live session/update");
+
+      const eventsAfterCancel = readEvents();
+      const promptCallsAfterCancel = eventsAfterCancel.filter((e) => e.method === "session/prompt");
+      assert.equal(
+        promptCallsAfterCancel.length,
+        0,
+        "Child process must receive 0 session/prompt calls for a cancelled queued prompt",
+      );
+
+      // Subsequent new session/prompt on the same session must execute normally
+      liveUpdates.length = 0;
+      const nextPromptRes = await rpc("session/prompt", {
+        sessionId: sid,
+        prompt: [{ text: "TRIGGER_DELAYED_LIVE" }],
+      });
+      assert.equal(nextPromptRes.result?.stopReason, "end_turn");
+      assert.equal(liveUpdates.length, 1);
+      assert.equal(liveUpdates[0].sessionId, sid);
+      assert.equal(liveUpdates[0].update?.content?.text, "LIVE");
+
+      const eventsAfterFollowUp = readEvents();
+      const promptCallsAfterFollowUp = eventsAfterFollowUp.filter((e) => e.method === "session/prompt");
+      assert.equal(
+        promptCallsAfterFollowUp.length,
+        1,
+        "Child process should receive exactly 1 session/prompt call after follow-up prompt",
+      );
+    } finally {
+      child.kill();
+    }
+  }
+  await runQueuedPromptCancelBehindHistoryTests();
+  console.log("PASS: kiro_cli queued prompt cancel behind history (0 child prompt calls & follow-up recovery) tests");
 
   // 5. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
