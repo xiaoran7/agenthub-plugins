@@ -64,7 +64,7 @@
       "id": "cc_switch",
       "name": "CC Switch",
       "display_name": "CC Switch Desktop",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "tool",
       "description": "Read-only diagnostic tool plugin for desktop CC Switch (farion1231/cc-switch): inspects non-secret SQLite metadata, allowlisted settings, and local loopback proxy health without exposing credentials or mutating state",
       "author": "Tanner",
@@ -101,8 +101,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/cc-switch/adapter.mjs",
-          "sha256": "91941fb824bbf0723376ecc372172458bde40f8b2645c293af8b09850ca4303d",
-          "size": 27356
+          "sha256": "d99b07ba3c160bc17dd69828f557010a7b39e5daef093347d903c18e5d1d03b1",
+          "size": 30946
         },
         {
           "path": "icon.svg",
@@ -113,7 +113,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/cc-switch/plugin.json",
-          "sha256": "6611eb3872503656b71c423161f07ae16baed298e181d484ac44219da8499ed8",
+          "sha256": "f89be94d573508c4179153dc95f7c3d6488fa7c595d1697018e2af1b24e63690",
           "size": 1007
         }
       ]
@@ -876,8 +876,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/kimi-cli/adapter.mjs",
-          "sha256": "9611a7ecba0a67b51efd4324afd4c46ce609f8116efb7ab99e2c3ffe1efe3ae3",
-          "size": 14772
+          "sha256": "05048df7aea1d29e822d66ec0fb8bd648cf3b565f2661c67832d88a887779979",
+          "size": 24216
         },
         {
           "path": "icon.svg",
@@ -1021,14 +1021,14 @@
         {
           "path": "pricing.mjs",
           "url": "plugins/magpie/pricing.mjs",
-          "sha256": "263e290b81ccc26b0b2ad42f85e361edbc585a6b21cb515bee445b458fff6619",
-          "size": 11686
+          "sha256": "aa7f49fb26947b14b79655da18a054bb9aa7a8a329bc94145d19958bfba31127",
+          "size": 12390
         },
         {
           "path": "usage.mjs",
           "url": "plugins/magpie/usage.mjs",
-          "sha256": "d2abfed4ddf028d56a031a24f0eda4653a2218c9898321c7f2c5b7552137b35d",
-          "size": 25008
+          "sha256": "2ffd712b7a40977e6b1314dae8f71156732013e8416b50a0e1c6c0f5a9a67d34",
+          "size": 25383
         }
       ]
     },
@@ -1254,8 +1254,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/opencode/adapter.mjs",
-          "sha256": "5f012daa43f27b17ba8e6c3c9cbed3086289dc72effd817f8fe6cfeb45660041",
-          "size": 27676
+          "sha256": "33f90192e8572744fec483fce43aa61678acdce871c657018c439e40f3259626",
+          "size": 36783
         },
         {
           "path": "icon.svg",
@@ -1439,8 +1439,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/qoder-cli/adapter.mjs",
-          "sha256": "82cb5f561f18a55c44452161eba5755de86ca1fe2622208f9dabac27df71904e",
-          "size": 28839
+          "sha256": "e76a97086e032ba5b13aa2cd0885d762cf2c7a15a8dbe843685e758110b9bdc1",
+          "size": 33283
         },
         {
           "path": "icon.svg",
@@ -1497,8 +1497,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/qwen-code/adapter.mjs",
-          "sha256": "4569f0b5ae05cf532c8090ff2e22755d1a43d82e6b13b5f303cc7c1f22af4985",
-          "size": 13437
+          "sha256": "cf70baa1d742381895cf8ff9798e79f8859c468f81a4a870333325e39e26c720",
+          "size": 22280
         },
         {
           "path": "icon.svg",
@@ -1515,8 +1515,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/qwen-code/support.mjs",
-          "sha256": "a0bdb3c70ceab84db2c056413054a6dbb634dd70baf3d6ad2b6e95a941cfc54a",
-          "size": 21576
+          "sha256": "5c2274cc25b8cad443fbf2c9ddb61501f035b7d5633201aa876fb1edcb5ec24f",
+          "size": 22675
         }
       ]
     },

@@ -3,7 +3,7 @@
   "id": "cc_switch",
   "name": "CC Switch",
   "display_name": "CC Switch Desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "tool",
   "description": "Read-only diagnostic tool plugin for desktop CC Switch (farion1231/cc-switch): inspects non-secret SQLite metadata, allowlisted settings, and local loopback proxy health without exposing credentials or mutating state",
   "author": "Tanner",

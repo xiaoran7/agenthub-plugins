@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import {
   calcCacheHitRatio,
   calcCostSplit,
+  compileOverridePrices,
   normalizeUsageModelName,
   priceForModel,
   resolveEffectiveModel,
@@ -11,6 +12,7 @@ import {
 export {
   calcCacheHitRatio,
   calcCostSplit,
+  compileOverridePrices,
   normalizeUsageModelName,
   priceForModel,
   resolveEffectiveModel,
@@ -289,6 +291,11 @@ export function parseUsageRow(raw, options = {}) {
 
 export function parseUsageJsonl(text, options = {}) {
   if (typeof text !== "string" || text.length === 0) return [];
+  const baseOptions = options && typeof options === "object" ? options : {};
+  const rowOptions = {
+    ...baseOptions,
+    modelPrices: compileOverridePrices(baseOptions.modelPrices ?? null),
+  };
   const records = [];
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -299,7 +306,7 @@ export function parseUsageJsonl(text, options = {}) {
     } catch {
       continue;
     }
-    const record = parseUsageRow(parsed, options);
+    const record = parseUsageRow(parsed, rowOptions);
     if (record !== null) records.push(record);
   }
   return records;
@@ -567,8 +574,13 @@ export async function readMagpieUsageSource(source, options = {}) {
         usageText = loaded;
       } else if (isPlainObject(loaded)) {
         if (Array.isArray(loaded.rows)) {
+          const rowOptions = {
+            account,
+            sanitizationMode,
+            modelPrices: compileOverridePrices(modelPrices),
+          };
           const parsedRows = loaded.rows
-            .map((row) => parseUsageRow(row, { account, sanitizationMode, modelPrices }))
+            .map((row) => parseUsageRow(row, rowOptions))
             .filter((row) => row !== null);
           return {
             status: "ok",

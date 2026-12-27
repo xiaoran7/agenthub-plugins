@@ -17,13 +17,18 @@ Official AgentHub ACP plugin for [Qwen Code](https://github.com/QwenLM/qwen-code
 - `QWEN_RUNTIME_DIR`: Optional override for the Qwen Code runtime directory containing `projects/` and `settings.json`.
 - `QWEN_HOME`: Optional fallback override for Qwen Code home directory.
 - `QWEN_MODEL`: Optional default model ID surfaced in `agenthub/models`.
+- `QWEN_PROBE_TIMEOUT_MS`: Optional timeout in milliseconds for `qwen --version` during `agenthub/probe` (default: `2500`; invalid, zero, or negative values fall back to default).
+- `QWEN_ACP_REQUEST_TIMEOUT_MS`: Optional timeout in milliseconds for ACP control RPCs (`initialize`, `session/new`, `session/load`, `session/set_model`, `session/set_mode`, `session/set_config_option`; default: `30000`).
+- `QWEN_ACP_PROMPT_TIMEOUT_MS`: Optional timeout in milliseconds for `session/prompt` turns before sending `session/cancel` and returning a timeout error (default: `600000`).
 
 ## Verification Status
 
 ### Verified (automated local fake-CLI & fixture checks in `scripts/validate-plugins.mjs`)
 - Manifest schema v1, unique `qwen_` prefix, and deterministic SHA-256 `registry.json` packaging
-- Missing CLI structured error (`agenthub/probe` and `session/new`)
-- Fake `qwen` CLI probe (`--version`)
+- Missing, directory, non-executable (`0644`), non-zero exit, and timed-out `QWEN_BINARY` / `agenthub/probe` validation (`QWEN_PROBE_TIMEOUT_MS`) and structured `-32000` / `QWEN_CLI_NOT_FOUND` errors
+- Fake `qwen` CLI probe (`--version`) and invalid timeout env fallback
+- Sanitized child `stderr` exit classification (`authentication error`, `permission error`, `missing binary or dependency`, `network or rate-limit error`, `process exit error`) without leaking raw `stderr` or bare `qwen_acp_exited`
+- Configurable RPC timeouts (`QWEN_ACP_REQUEST_TIMEOUT_MS`, `QWEN_ACP_PROMPT_TIMEOUT_MS`), uninitialized handshake `SIGTERM` recovery, and `session/prompt` timeout cancellation (`session/cancel`)
 - Multi-turn session (`session/new` + two `session/prompt` turns)
 - Model switching (`_meta.model`, `qwen-route:v1:` preservation, `session/set_model` fallback to `session/set_config_option`, `session/set_mode`)
 - Multi-byte Chinese UTF-8 chunk splitting across raw buffer boundaries and `U+2028`/`U+2029` preservation

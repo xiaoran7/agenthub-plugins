@@ -6,15 +6,19 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-cc-switch-tool";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 const PROXY_TIMEOUT_MS = 1500;
 const MAX_PROXY_BODY_BYTES = 64 * 1024;
 const MAX_PROXY_ENDPOINTS = 4;
+const MAX_SETTINGS_ARRAY_ITEMS = 64;
+const SETTINGS_IDENTIFIER_RE = /^[a-z0-9_-]{1,32}$/;
 const DEFAULT_PROXY_HOST = "127.0.0.1";
 const DEFAULT_PROXY_PORT = 15721;
 
 export const ALLOWED_SETTINGS_KEYS = Object.freeze([
   "visibleApps",
+  "managedApps",
+  "disabledFeatures",
   "enableLocalProxy",
   "enableStackMode",
   "minimizeToTrayOnClose",
@@ -88,6 +92,40 @@ function isDirectory(dirPath) {
   }
 }
 
+function sanitizeIdentifierArray(val) {
+  if (!Array.isArray(val)) return null;
+  const seen = new Set();
+  const result = [];
+  for (const item of val) {
+    if (typeof item !== "string" || !SETTINGS_IDENTIFIER_RE.test(item)) continue;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    result.push(item);
+    if (result.length >= MAX_SETTINGS_ARRAY_ITEMS) break;
+  }
+  return result;
+}
+
+function getDisabledFeatures(settingsInfo) {
+  const list = settingsInfo?.settings?.disabledFeatures;
+  return Array.isArray(list) ? list : [];
+}
+
+function isFeatureDisabled(settingsInfo, featureId) {
+  return getDisabledFeatures(settingsInfo).includes(featureId);
+}
+
+function getManagedApps(settingsInfo) {
+  const list = settingsInfo?.settings?.managedApps;
+  return Array.isArray(list) ? list : null;
+}
+
+function isAppManaged(settingsInfo, appType) {
+  const managed = getManagedApps(settingsInfo);
+  if (managed === null) return true;
+  return managed.includes(String(appType || "").toLowerCase());
+}
+
 export function readAllowlistedSettings(configDir) {
   const settingsPath = path.join(configDir, "settings.json");
   if (!isRegularFile(settingsPath)) {
@@ -120,6 +158,14 @@ export function readAllowlistedSettings(configDir) {
         filtered.visibleApps = val
           .filter((item) => typeof item === "string" && /^[a-z0-9_-]{1,32}$/i.test(item))
           .slice(0, 32);
+      }
+    } else if (key === "managedApps" || key === "disabledFeatures") {
+      const sanitized = sanitizeIdentifierArray(val);
+      if (sanitized !== null) {
+        if (key === "disabledFeatures" && val.includes("routing") && !sanitized.includes("routing")) {
+          sanitized[MAX_SETTINGS_ARRAY_ITEMS - 1] = "routing";
+        }
+        filtered[key] = sanitized;
       }
     } else if (key === "language") {
       if (typeof val === "string") {
@@ -481,7 +527,26 @@ export async function probeLocalProxy(host, port, timeoutMs = PROXY_TIMEOUT_MS) 
   };
 }
 
+function buildSkippedProbe(host, port, reason) {
+  const normalizedHost = normalizeHost(host);
+  const numericPort = Number(port);
+  return {
+    host: normalizedHost || String(host || ""),
+    port:
+      Number.isInteger(numericPort) && numericPort >= 1 && numericPort <= 65535
+        ? numericPort
+        : null,
+    portReachable: false,
+    reachable: false,
+    skipped: true,
+    reason,
+    health: null,
+    status: null,
+  };
+}
+
 async function probeConfiguredProxies(dbInfo, settingsInfo) {
+  const routingDisabled = isFeatureDisabled(settingsInfo, "routing");
   const candidates = [];
   const seen = new Set();
 
@@ -511,8 +576,23 @@ async function probeConfiguredProxies(dbInfo, settingsInfo) {
     });
   }
 
+  if (routingDisabled && !candidates.some((c) => c.shouldProbe)) {
+    candidates.push({
+      host: DEFAULT_PROXY_HOST,
+      port: DEFAULT_PROXY_PORT,
+      shouldProbe: true,
+    });
+  }
+
   const limited = candidates.slice(0, MAX_PROXY_ENDPOINTS);
-  return Promise.all(limited.map((c) => probeLocalProxy(c.host, c.port)));
+  return Promise.all(
+    limited.map((c) => {
+      if (routingDisabled && c.shouldProbe) {
+        return buildSkippedProbe(c.host, c.port, "routing_disabled");
+      }
+      return probeLocalProxy(c.host, c.port);
+    }),
+  );
 }
 
 export async function collectDiagnostics(env = process.env) {
@@ -608,7 +688,12 @@ function buildDiscoverSessions(diag) {
 
   const lastActivityMs = getLastActivityMs(diag);
   const appTypes = collectAppTypes(diag);
-  const proxyState = diag.proxyReachable ? "proxy online" : "proxy offline";
+  const routingDisabled = isFeatureDisabled(diag.settings, "routing");
+  const proxyState = routingDisabled
+    ? "routing disabled"
+    : diag.proxyReachable
+      ? "proxy online"
+      : "proxy offline";
   const overviewTitle = diag.db.readable
     ? `CC Switch Diagnostics (${diag.db.providers.length} providers, ${proxyState})`
     : `CC Switch Diagnostics (${diag.db.error || "no readable db"}, ${proxyState})`;
@@ -636,9 +721,10 @@ function buildDiscoverSessions(diag) {
     if (!/^[a-z0-9_-]{1,32}$/i.test(appType)) continue;
     const appProviders = diag.db.providers.filter((p) => p.app_type === appType);
     const active = appProviders.find((p) => p.is_current);
+    const unmanagedSuffix = isAppManaged(diag.settings, appType) ? "" : " (unmanaged)";
     const title = active
-      ? `CC Switch [${appType}]: ${active.name}`
-      : `CC Switch [${appType}]: ${appProviders.length} provider(s)`;
+      ? `CC Switch [${appType}]: ${active.name}${unmanagedSuffix}`
+      : `CC Switch [${appType}]: ${appProviders.length} provider(s)${unmanagedSuffix}`;
     sessions.push({
       id: `ccswitch_app_${appType}`,
       cwd: diag.configDir,
@@ -662,6 +748,10 @@ function buildDiscoverSessions(diag) {
 
 function formatDiagnosticReport(diag, targetAppType = null) {
   const lines = [];
+  const managedApps = getManagedApps(diag.settings);
+  const disabledFeatures = getDisabledFeatures(diag.settings);
+  const routingDisabled = disabledFeatures.includes("routing");
+
   lines.push(
     targetAppType
       ? `CC Switch Read-Only Diagnostics [${targetAppType}]`
@@ -680,6 +770,23 @@ function formatDiagnosticReport(diag, targetAppType = null) {
     lines.push("Settings: not found");
   }
 
+  if (managedApps !== null) {
+    lines.push(
+      managedApps.length === 0
+        ? "Managed Apps: none (0 managed)"
+        : `Managed Apps: ${managedApps.join(", ")} (${managedApps.length} managed)`,
+    );
+  }
+  if (targetAppType && !isAppManaged(diag.settings, targetAppType)) {
+    lines.push(`App Scope: ${targetAppType} is outside managedApps (unmanaged)`);
+  }
+  if (disabledFeatures.length > 0) {
+    lines.push(`Disabled Features: ${disabledFeatures.join(", ")}`);
+  }
+  lines.push(
+    `Proxy Status: ${routingDisabled ? "routing disabled" : diag.proxyReachable ? "proxy online" : "proxy offline"}`,
+  );
+
   const providers = targetAppType
     ? diag.db.providers.filter((p) => p.app_type === targetAppType)
     : diag.db.providers;
@@ -689,6 +796,7 @@ function formatDiagnosticReport(diag, targetAppType = null) {
       p.is_current ? "current" : null,
       p.in_failover_queue ? "failover" : null,
       p.category ? `category=${p.category}` : null,
+      !isAppManaged(diag.settings, p.app_type) ? "unmanaged" : null,
     ]
       .filter(Boolean)
       .join(", ");
@@ -713,8 +821,9 @@ function formatDiagnosticReport(diag, targetAppType = null) {
   if (proxyConfigs.length > 0) {
     lines.push(`Proxy Config (${proxyConfigs.length}):`);
     for (const c of proxyConfigs) {
+      const scopeSuffix = !isAppManaged(diag.settings, c.app_type) ? ", unmanaged" : "";
       lines.push(
-        `- [${c.app_type}] enabled=${c.enabled}, proxy_enabled=${c.proxy_enabled}, listen=${c.listen_address || "default"}:${c.listen_port ?? "default"}, auto_failover=${c.auto_failover_enabled}`,
+        `- [${c.app_type}] enabled=${c.enabled}, proxy_enabled=${c.proxy_enabled}, listen=${c.listen_address || "default"}:${c.listen_port ?? "default"}, auto_failover=${c.auto_failover_enabled}${scopeSuffix}`,
       );
     }
   }
