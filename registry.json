@@ -42,8 +42,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/gemini-cli/adapter.mjs",
-          "sha256": "c8efab9872bf9a0bc4690c1c7a0a454d8e49cba0f9694289fc0e58f179b6f73d",
-          "size": 17996
+          "sha256": "dcb8ab3c46770206520195a42a1d5787fac6aea3b7ac11bacf0b680a4cbcb36e",
+          "size": 27654
         },
         {
           "path": "icon.svg",
@@ -99,8 +99,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/grok-build/adapter.mjs",
-          "sha256": "ddfb0215d674bc7e703b72360c7fca47d603bc5b8e34d0ae609c1b173323b77a",
-          "size": 18685
+          "sha256": "792143d0faa529178020bbd8446bf09bd203bc5c4b00496c75b939b897ca4ce2",
+          "size": 26763
         },
         {
           "path": "icon.svg",
@@ -127,12 +127,12 @@
       "license": "MIT",
       "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/pi-coding-agent",
       "min_runner_version": "2.8.0",
-      "session_prefix": "pi_",
+      "session_prefix": "pi_agent_",
       "icon": "icon.svg",
       "aliases": [
-        "pi",
         "pi-coding-agent",
-        "pi_agent"
+        "pi_agent",
+        "pi_cli"
       ],
       "capabilities": {
         "discover": true,
@@ -157,8 +157,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/pi-coding-agent/adapter.mjs",
-          "sha256": "55642e8d951d5b5b6dcaf616006bc17e6bc163564f290bab3fcd8cd342d3c4a2",
-          "size": 48642
+          "sha256": "db25f1bf759126d7a707da612299c60e984a5fd342196c595fc2c67b76660b0c",
+          "size": 48731
         },
         {
           "path": "icon.svg",
@@ -169,8 +169,8 @@
         {
           "path": "plugin.json",
           "url": "plugins/pi-coding-agent/plugin.json",
-          "sha256": "ac90447ab190a83f483ca623069ca5da6783fac3842d67b6a1d8b05036ceff41",
-          "size": 923
+          "sha256": "1f602b66547e3cf02a63d14a47bdda40c10f8225f9a2725fb1501003ee2129fd",
+          "size": 933
         }
       ]
     },
@@ -220,8 +220,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/zcode/adapter.mjs",
-          "sha256": "7939c37d630114beda2379d31c7fc9441a4c5815e1ac9b106b382b1c4539e991",
-          "size": 27184
+          "sha256": "b8334c5052dbd57342cdc4cf7f0bcad66685efa505707369318896f78e17430e",
+          "size": 34119
         },
         {
           "path": "icon.png",

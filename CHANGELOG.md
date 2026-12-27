@@ -4,7 +4,21 @@
 
 ### Added
 
-- **`pi_coding_agent` (`plugins/pi-coding-agent`)**：新增 [Pi Coding Agent (`earendil-works/pi`)](https://github.com/earendil-works/pi) 零依赖 ACP 适配插件（`session_prefix: "pi_"`，`approvals: false`），支持严格 LF-only `StringDecoder("utf8")` JSONL 帧解析、v1.12.0 `prompt`/`agent_settled` 自动重试与 `abort` 取消状态机、持久 `pi --mode rpc` 子进程优雅回收、`get_available_models` / `set_model` 模型选择与本地配置回退、离线 JSONL v3 树形会话扫描与历史重建、路径遍历/符号链接逃逸防护及完整伪 CLI 端到端校验。
+- **`pi_coding_agent` (`plugins/pi-coding-agent`)**：新增 [Pi Coding Agent (`earendil-works/pi`)](https://github.com/earendil-works/pi) 零依赖 ACP 适配插件（`session_prefix: "pi_agent_"`，`approvals: false`），支持严格 LF-only `StringDecoder("utf8")` JSONL 帧解析、v1.12.0 `prompt`/`agent_settled` 自动重试与 `abort` 取消状态机、持久 `pi --mode rpc` 子进程优雅回收、`get_available_models` / `set_model` 模型选择与本地配置回退、离线 JSONL v3 树形会话扫描与历史重建、路径遍历/符号链接逃逸防护及完整伪 CLI 端到端校验。
+
+### Fixed & Improved
+
+- **Adapter child-process and probe diagnostics (`gemini_cli`, `zcode`, `grok_build`)**:
+  - Captured child `stderr` in bounded 4 KiB buffers for safe local error classification, attached child `error` and `close` handlers to prevent uncaught `EACCES`/`EPIPE` crashes, and replaced raw internal snake_case error codes with plain-language diagnostics including exit codes/signals, error categories, and recovery steps without echoing raw `stderr` into JSON-RPC responses.
+  - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
+  - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
+  - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
+
+### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
+
+- **零依赖注册表契约模块 (`scripts/registry-contract.mjs`)**：提取与 AgentHub Runner 对齐的纯校验函数，校验 `category`（`agent` / `gateway` / `tool`，缺省兼容 `"agent"`）、分类与能力一致性（`tool` / `gateway` 强制显式声明 `capabilities.launch: false` 与 `capabilities.resume: false`）、`version` / `min_runner_version` SemVer、原生保留 ID 与前缀/别名、`runtime`（`acp` 协议、`node` 入口安全相对路径、16 项禁用环境变量与 10 项禁用 Node 参数及其 `=` 变体）。
+- **构建器确定性与完整性加固 (`scripts/build-registry.mjs`)**：使用码点顺序替代 `localeCompare`，拒绝插件目录与文件级符号链接、重复 `manifest.id`、大小写不敏感路径冲突，并按 Runner 限制校验文件数（256）、单文件（16 MiB）、单插件总大小（64 MiB）及 `registry.json` UTF-8 字节上限（2 MiB）；导出无副作用 `buildRegistry` 并支持 `--root <dir>` 与 `--check` 模式。
+- **隔离分类与负向回归测试 (`scripts/validate-plugins.mjs`)**：新增 `registry.json` 与 `buildRegistry` 逐字节一致性及契约校验，补充隔离的非会话 `tool`、非会话 `gateway`、最小传统 ACP `agent` 夹具，以及覆盖 G01–G12 契约/完整性负向用例与码点排序回归。
 
 ### Changed
 

@@ -27,14 +27,16 @@ function discoverPiSessionsRoot() {
   return override || path.join(discoverPiAgentDir(), "sessions");
 }
 
+const SESSION_PREFIX = "pi_agent_";
+
 function toPrefixedId(id) {
   if (!id) return "";
-  return id.startsWith("pi_") ? id : `pi_${id}`;
+  return id.startsWith(SESSION_PREFIX) ? id : `${SESSION_PREFIX}${id}`;
 }
 
 function toNativeId(id) {
   if (typeof id !== "string" || !id) return "";
-  return id.startsWith("pi_") ? id.slice(3) : id;
+  return id.startsWith(SESSION_PREFIX) ? id.slice(SESSION_PREFIX.length) : id;
 }
 
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;

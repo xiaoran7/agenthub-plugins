@@ -10,12 +10,12 @@
   "license": "MIT",
   "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/pi-coding-agent",
   "min_runner_version": "2.8.0",
-  "session_prefix": "pi_",
+  "session_prefix": "pi_agent_",
   "icon": "icon.svg",
   "aliases": [
-    "pi",
     "pi-coding-agent",
-    "pi_agent"
+    "pi_agent",
+    "pi_cli"
   ],
   "runtime": {
     "protocol": "acp",
