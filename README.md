@@ -19,6 +19,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `jetbrains_junie` | [JetBrains Junie](plugins/jetbrains-junie) | `junie_` | launch, models, approvals |
 | `openclaw` | [OpenClaw](plugins/openclaw) | `openclaw_` | discover, launch, resume, approvals |
 | `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `qoder_` | discover, launch, resume, history, approvals |
+| `ccs` | [CCS (Claude Code Switch)](plugins/ccs) | `ccs_` | discover, launch, resume |
 | `magpie` | [Magpie Gateway](plugins/magpie) | — *(read-only gateway)* | models (read-only) |
 
 > **JetBrains Junie**: Targets upstream JetBrains Junie CLI `4327.12` (`26.12.2`) via standalone stdio ACP (`junie --acp true`) without requiring a running JetBrains IDE. See [plugins/jetbrains-junie/README.md](plugins/jetbrains-junie/README.md) for binary discovery, Windows shim handling, trust boundaries, and model listing details.
