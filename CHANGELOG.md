@@ -5,6 +5,7 @@
 ### Added
 
 - **`ccusage` 只读用量工具插件 (`plugins/ccusage`)**：新增首个 `category: "tool"` 只读工具插件（适配上游 `ccusage@20.1.4`），`agenthub/discover` 静态返回 4 个有界只读视图（`ccusage_daily_7d`、`ccusage_weekly_4w`、`ccusage_monthly_3m`、`ccusage_sessions_10`，均为 `resumable: false`），`agenthub/history` 按需以 `--json --offline` 与禁遥测环境变量异步执行并支持 `session/cancel` 中断、256 KiB 输出截断、4.5s 超时保护与路径/会话 ID 脱敏，拒绝 `session/new`/`session/load`/`session/prompt`，并在 `scripts/validate-plugins.mjs` 补齐离线伪 CLI 与 Windows `.cmd` shim 回归测试。
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
 
 ### Fixed & Improved
 
