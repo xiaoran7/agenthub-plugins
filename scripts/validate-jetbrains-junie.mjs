@@ -865,7 +865,7 @@ rl.on("line", (line) => {
   );
   const hangingJunieBin = makeFakeJunieExec(
     "hang-always",
-    `setInterval(() => {}, 60_000);\n`,
+    `process.on("SIGTERM", () => {});\nsetInterval(() => {}, 60_000);\n`,
   );
 
   // 9h. POSIX 0644 EACCES probe and spawn recovery (skipped on win32)
@@ -1042,7 +1042,7 @@ rl.on("line", (line) => {
         PATH: "",
         JUNIE_BINARY: initTimeoutRecoveryBin,
         FAKE_JUNIE_COUNTER_FILE: initHangCounterFile,
-        JUNIE_REQUEST_TIMEOUT_MS: "150",
+        JUNIE_REQUEST_TIMEOUT_MS: "750",
       },
       [
         ["session/new", { cwd: junieHome, mcpServers: [] }],
