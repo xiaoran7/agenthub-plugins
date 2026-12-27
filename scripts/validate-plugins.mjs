@@ -825,7 +825,7 @@ try {
   assert.equal(mHist.items.length, 2);
   console.log("PASS: gemini_cli ACP plugin fixture test");
 
-  await (await import("./validate-opencode.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-opencode.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-ccusage.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-pi-coding-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-kimi-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
@@ -3825,6 +3825,9 @@ rl.on("line", (line) => {
     };
 
     // Cold discover reads both files once
+    const baselineTime = new Date("2026-12-26T10:00:00Z");
+    fs.utimesSync(qFile1, baselineTime, baselineTime);
+    fs.utimesSync(qFile2, baselineTime, baselineTime);
     const disc1 = await qoderDiscoverSessions();
     assert.equal(disc1.length, 2);
     assert.equal(disc1[0].id, "qoder_qcache_1");

@@ -6,7 +6,7 @@
 
 - `magpie`: compile override prices once per JSONL or row batch. Exact model keys precede wildcards, and edits to a plain price table take effect on the next batch.
 - Validate all published manifest capabilities against the six Runner v1 keys. Keep adapter-specific features in RPC negotiation. Run each new adapter's isolated fixtures from the existing validation entry point.
-- `qoder_cli`: scan transcripts asynchronously with bounded concurrency, cache unchanged summaries, and verify session identity when reading a replaced transcript.
+- `qoder_cli`: scan transcripts asynchronously with bounded concurrency, cache unchanged summaries, and verify session identity when reading a replaced transcript. Use fixed filesystem timestamps when testing the order of cached sessions.
 
 - **Minimal ACP starter, reusable contract test harness, and authoring guide**:
   - Added runnable zero-dependency starter under `examples/minimal-acp/` (`plugin.json`, `adapter.mjs`, `icon.svg`, `fixtures/fake-cli.mjs`) outside `plugins/` so `registry.json` stays unchanged.
@@ -56,6 +56,11 @@
   - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
   - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
   - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
+- **OpenCode probe, child diagnostics, and session timeout hardening (`opencode`)**:
+  - Replaced `discoverOpencodeBinary` with `inspectOpencodeBinary` in `plugins/opencode/adapter.mjs` so missing or directory `OPENCODE_BINARY` overrides report explicit errors naming `OPENCODE_BINARY` and the invalid path, and hardened `agenthub/probe` to honor `OPENCODE_PROBE_TIMEOUT_MS` (default `2500` ms) while classifying spawn errors (`EACCES`, timeouts), signals, and non-zero exits as `available: false` without leaking raw `stderr`.
+  - Switched `createAcpClient` child `stderr` to bounded 4 KiB capture (`STDERR_CAPTURE_LIMIT = 4096`) with a `stdin` `error` listener and single-fire guarded `error`/`close` handlers that map spawn failures, signals, and non-zero exits into sanitized categories without exposing raw `stderr` or `opencode_acp_exited`.
+  - Bounded `initialize`, `session/new`, `session/load`, and `session/resume` with `OPENCODE_REQUEST_TIMEOUT_MS` (default `30000` ms, terminating timed-out initial handshakes) and `session/prompt` with `OPENCODE_PROMPT_TIMEOUT_MS` (default `600000` ms, sending `session/cancel` on timeout), while keeping metadata RPCs bounded by `OPENCODE_METADATA_TIMEOUT_MS`.
+  - Expanded `scripts/validate-opencode.mjs` (passing `callAdapterRaw` from `scripts/validate-plugins.mjs`) with isolated fixtures for `0644` (`EACCES`), exit-2, `SIGTERM`, probe/request/prompt timeouts, invalid `OPENCODE_BINARY` overrides, sanitized auth/generic exit diagnostics, explicit two-turn `session/prompt`, and 4-axis `opencode` vs `zcode` non-conflict assertions, and refreshed `registry.json`.
 
 ### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
 
