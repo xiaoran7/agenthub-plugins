@@ -10,12 +10,15 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 
 | Plugin ID | Name | Session Prefix | Capabilities |
 | --- | --- | --- | --- |
+| `copilot_cli` | [GitHub Copilot CLI](plugins/copilot-cli) | `copilot_` | launch, approvals |
 | `dsh_acp` | [DeepSeek Harness (DSH ACP)](plugins/dsh-acp) | `dshacp_` | discover, launch, resume, models, approvals |
 | `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
+| `openclaw` | [OpenClaw](plugins/openclaw) | `openclaw_` | discover, launch, resume, approvals |
 | `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `qoder_` | discover, launch, resume, history, approvals |
 | `pi_coding_agent` | [Pi Coding Agent](plugins/pi-coding-agent) | `pi_agent_` | discover, launch, resume, models, history |
+| `magpie` | [Magpie Gateway](plugins/magpie) | — *(read-only gateway)* | models (read-only) |
 
 ### Pi Coding Agent (`pi_coding_agent`) Usage Notes
 
@@ -23,6 +26,13 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 - **Live execution**: Runs persistent `pi --mode rpc` child processes with strict LF-only JSONL framing, v1.12.0 `prompt`/`agent_settled` retry and abort handling, and clean stdin-EOF shutdown.
 - **Offline sessions & history**: Scans local JSONL v3 session trees under `~/.pi/agent/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl` (respecting `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`) and reconstructs the active branch via `id`/`parentId` without spawning `pi`.
 - **Models & approvals**: Lists models via RPC `get_available_models` (`--offline` / `PI_OFFLINE=1`) with local fallback to `~/.pi/agent/settings.json` and `models.json`. Declares `approvals: false` because built-in Pi tools execute without ACP permission prompts.
+
+### Magpie Gateway (`magpie`) Notes
+
+- **Read-only capabilities**: `category: "gateway"` with `models: true` and all session capabilities (`discover`, `launch`, `resume`, `history`, `approvals`) set to `false`. Supports `initialize`, `agenthub/probe`, and `agenthub/models`, and explicitly rejects `session/new`, `session/load`, and `session/prompt` with JSON-RPC `-32601`.
+- **Endpoints & transport**: configured via `MAGPIE_BASE_URL` / `MAGPIE_ENDPOINT` (defaulting health to `<base>/health` and models to `<base>/v1/models`) or explicit `MAGPIE_HEALTH_URL` / `MAGPIE_MODELS_URL`. Sends `GET`-only requests over `https://` (or `http://` only for loopback, RFC1918 private LAN, link-local, or Tailnet hosts), rejects HTTP `3xx` redirects, enforces request timeout (default `1800ms`) and response size cap (default `512 KiB`), and fails closed without caching on HTTP `401`/`403`.
+- **Credential scoping**: `MAGPIE_API_KEY` / `MAGPIE_AUTH_TOKEN` is sent (`Authorization: Bearer ...` and `x-api-key`) only when the request origin matches `MAGPIE_CREDENTIAL_ORIGIN`. When `MAGPIE_CREDENTIAL_ORIGIN` is omitted or empty, it inherits the `MAGPIE_BASE_URL` origin; requests to any other origin strip credentials automatically.
+- **Configuration error behavior**: when `MAGPIE_ENABLED=false` or no endpoint is configured, `agenthub/probe` and `agenthub/models` return `disabled` or `not_configured` with zero outbound HTTP requests. When `MAGPIE_CREDENTIAL_ORIGIN` is explicitly set to an invalid non-empty value, it never falls back to the base origin: credentials are suppressed (`credentialOrigin: ""`) and RPCs fail closed with `code: "invalid_config"` and zero outbound HTTP requests.
 
 ### DeepSeek Harness (`dsh_acp`) Setup & Capability Gaps
 
