@@ -6,6 +6,12 @@
 
 - **独立零依赖插件清单与 RPC 契约审计脚本**：新增 `scripts/check-plugin-manifests.mjs`，支持仓库全量审计、单插件目录审计（`--dir <pluginDir>`）与隔离临时目录自测（`--self-test`）；单遍收集全部错误并按 `<file>:<field> - <reason>. Fix: <hint>` 格式输出，覆盖重复插件 ID、跨插件别名/会话前缀碰撞、AgentHub Runner 标识符/路径/符号链接与 `registry.json` 哈希字节数一致性、运行时 `runtime.env`（键名/字符串值及禁用键）/Node 参数与入口/图标文件安全校验，以及最小隔离运行环境与临时目录下的实时 stdio `initialize` 与 `agenthub/*` 能力契约探测（不继承宿主无关环境变量、屏蔽子进程原始 `stderr`，并包含合成标记不下传自测断言）；并接入 `.github/workflows/ci.yml`、`.githooks/pre-commit` 与 `AGENTS.md`。
 
+### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
+
+- **零依赖注册表契约模块 (`scripts/registry-contract.mjs`)**：提取与 AgentHub Runner 对齐的纯校验函数，校验 `category`（`agent` / `gateway` / `tool`，缺省兼容 `"agent"`）、分类与能力一致性（`tool` / `gateway` 强制显式声明 `capabilities.launch: false` 与 `capabilities.resume: false`）、`version` / `min_runner_version` SemVer、原生保留 ID 与前缀/别名、`runtime`（`acp` 协议、`node` 入口安全相对路径、16 项禁用环境变量与 10 项禁用 Node 参数及其 `=` 变体）。
+- **构建器确定性与完整性加固 (`scripts/build-registry.mjs`)**：使用码点顺序替代 `localeCompare`，拒绝插件目录与文件级符号链接、重复 `manifest.id`、大小写不敏感路径冲突，并按 Runner 限制校验文件数（256）、单文件（16 MiB）、单插件总大小（64 MiB）及 `registry.json` UTF-8 字节上限（2 MiB）；导出无副作用 `buildRegistry` 并支持 `--root <dir>` 与 `--check` 模式。
+- **隔离分类与负向回归测试 (`scripts/validate-plugins.mjs`)**：新增 `registry.json` 与 `buildRegistry` 逐字节一致性及契约校验，补充隔离的非会话 `tool`、非会话 `gateway`、最小传统 ACP `agent` 夹具，以及覆盖 G01–G12 契约/完整性负向用例与码点排序回归。
+
 ### Changed
 
 - Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
