@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -67,7 +68,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const registry = validateRegistryOnDisk(rootDir, { minPlugins: 3 });
 console.log("PASS: registry.json SHA-256, contract & deterministic rebuild validation");
 
-async function callAdapterRaw(pluginDir, envOverrides, requests) {
+function startAdapterSession(pluginDir, envOverrides) {
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
   const child = spawn(process.execPath, manifest.runtime.args, {
     cwd: pluginDir,
@@ -101,21 +102,34 @@ async function callAdapterRaw(pluginDir, envOverrides, requests) {
     }
     pending.clear();
   });
-  const rpc = (method, params = {}) =>
+  const rpcRaw = (method, params = {}) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
       pending.set(id, { resolve, reject });
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
+  const rpc = async (method, params = {}) => {
+    const msg = await rpcRaw(method, params);
+    if (msg.error) throw new Error(msg.error.message);
+    return msg.result;
+  };
+  const close = () => {
+    rl.close();
+    child.kill();
+  };
+  return { rpc, rpcRaw, close };
+}
 
+async function callAdapterRaw(pluginDir, envOverrides, requests) {
+  const session = startAdapterSession(pluginDir, envOverrides);
   try {
     const results = [];
     for (const [method, params] of requests) {
-      results.push(await rpc(method, params));
+      results.push(await session.rpcRaw(method, params));
     }
     return results;
   } finally {
-    child.kill();
+    session.close();
   }
 }
 
@@ -1177,6 +1191,488 @@ process.stdout.write(lines.join("\\n") + "\\n");
   }
   console.log("PASS: repomix read-only tool plugin fixture tests");
 
+  // 4b. Gemini CLI async cache, invalidation, history fallback, and concurrent initialize tests
+  const gemProj2Dir = path.join(tmpHome, ".gemini", "tmp", "hash2");
+  const gemChats2Dir = path.join(gemProj2Dir, "chats");
+  fs.mkdirSync(gemChats2Dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpHome, ".gemini", "projects.json"),
+    JSON.stringify({ projects: { "/tmp/gemproj2": "hash2" } }),
+  );
+  const gemSess2Path = path.join(gemChats2Dir, "session-002.json");
+  fs.writeFileSync(
+    gemSess2Path,
+    JSON.stringify({
+      sessionId: "gem_def",
+      messages: [
+        { type: "user", timestamp: "2026-11-20T00:00:05Z", content: "second session" },
+        {
+          type: "gemini",
+          timestamp: "2026-11-20T00:00:06Z",
+          model: "gemini-2.5-pro",
+          content: "second reply",
+          tokens: { input: 80, cached: 10, output: 20, thoughts: 0 },
+        },
+      ],
+    }),
+  );
+  // Malformed transcript must be safely ignored without failing discovery or history
+  fs.writeFileSync(path.join(gemChatsDir, "session-corrupt.json"), "{not valid json");
+
+  const gemEnv = { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome };
+  const gemSession = startAdapterSession(path.join(rootDir, "plugins/gemini-cli"), gemEnv);
+  try {
+    const d1 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d1.sessions.map((s) => s.id),
+      ["gemini_gem_def", "gemini_gem_abc"],
+    );
+    assert.equal(d1.sessions[0].cwd, "/tmp/gemproj2");
+    assert.equal(d1.sessions[1].cwd, "/tmp/gemproj");
+
+    // Repeat discover cache hit must still compute fresh cwd from .project_root and projects.json
+    fs.writeFileSync(path.join(gemProjDir, ".project_root"), "/tmp/gemproj-updated");
+    fs.writeFileSync(
+      path.join(tmpHome, ".gemini", "projects.json"),
+      JSON.stringify({ projects: { "/tmp/gemproj2-updated": "hash2" } }),
+    );
+    const d2 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d2.sessions.map((s) => s.id),
+      ["gemini_gem_def", "gemini_gem_abc"],
+    );
+    assert.equal(d2.sessions[0].cwd, "/tmp/gemproj2-updated");
+    assert.equal(d2.sessions[1].cwd, "/tmp/gemproj-updated");
+    assert.equal(d2.sessions[1].prompt_tokens, 100);
+    assert.equal(d2.sessions[1].completion_tokens, 50);
+
+    // Transcript update must invalidate cached summary and update sort order + tokens
+    const gemSess1Path = path.join(gemChatsDir, "session-001.json");
+    fs.writeFileSync(
+      gemSess1Path,
+      JSON.stringify({
+        sessionId: "gem_abc",
+        messages: [
+          { type: "user", timestamp: "2026-11-20T00:00:00Z", content: "explain acp" },
+          {
+            type: "gemini",
+            timestamp: "2026-11-20T00:00:02Z",
+            model: "gemini-2.5-pro",
+            content: "ACP stands for Agent Client Protocol.",
+            tokens: { input: 120, cached: 20, output: 40, thoughts: 10 },
+          },
+          {
+            type: "gemini",
+            timestamp: "2026-11-20T00:01:00Z",
+            model: "gemini-2.5-flash",
+            content: "Follow-up turn.",
+            tokens: { input: 60, cached: 10, output: 30, thoughts: 5 },
+          },
+        ],
+      }),
+    );
+    const futureTime = new Date(Date.now() + 2000);
+    fs.utimesSync(gemSess1Path, futureTime, futureTime);
+
+    const d3 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d3.sessions.map((s) => s.id),
+      ["gemini_gem_abc", "gemini_gem_def"],
+    );
+    assert.equal(d3.sessions[0].model, "gemini-2.5-flash");
+    assert.equal(d3.sessions[0].prompt_tokens, 150);
+    assert.equal(d3.sessions[0].completion_tokens, 85);
+    assert.equal(d3.sessions[0].request_count, 2);
+
+    // Indexed history hit (prefixed and unprefixed) reflects latest transcript
+    const hIndexed = await gemSession.rpc("agenthub/history", { sessionId: "gemini_gem_abc" });
+    assert.equal(hIndexed.items.length, 3);
+    assert.equal(hIndexed.items[2].text, "Follow-up turn.");
+    const hUnprefixed = await gemSession.rpc("agenthub/history", { sessionId: "gem_abc" });
+    assert.equal(hUnprefixed.items.length, 3);
+
+    // Moved transcript after discovery: stale index falls back to async scan and finds moved file
+    const gemSess2MovedPath = path.join(gemChats2Dir, "session-002-moved.json");
+    fs.renameSync(gemSess2Path, gemSess2MovedPath);
+    const hMoved = await gemSession.rpc("agenthub/history", { sessionId: "gemini_gem_def" });
+    assert.equal(hMoved.items.length, 2);
+    assert.equal(hMoved.items[0].text, "second session");
+
+    // Deleted transcript: history returns empty and next discover prunes deleted session
+    fs.unlinkSync(gemSess2MovedPath);
+    const hDeleted = await gemSession.rpc("agenthub/history", { sessionId: "gemini_gem_def" });
+    assert.deepEqual(hDeleted.items, []);
+    const d4 = await gemSession.rpc("agenthub/discover", {});
+    assert.deepEqual(
+      d4.sessions.map((s) => s.id),
+      ["gemini_gem_abc"],
+    );
+    const hMissing = await gemSession.rpc("agenthub/history", { sessionId: "gemini_does_not_exist" });
+    assert.deepEqual(hMissing.items, []);
+  } finally {
+    gemSession.close();
+  }
+
+  // Cold history lookup before any discover on a fresh adapter process
+  const [coldHist] = await callAdapter(
+    path.join(rootDir, "plugins/gemini-cli"),
+    gemEnv,
+    [["agenthub/history", { sessionId: "gemini_gem_abc" }]],
+  );
+  assert.equal(coldHist.items.length, 3);
+
+  // Cold history lookup for a valid session must not fail when an unrelated transcript has non-object messages
+  const corruptHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-corrupt-"));
+  try {
+    const corruptChatsDir = path.join(corruptHome, ".gemini", "tmp", "proj_mix", "chats");
+    fs.mkdirSync(corruptChatsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(corruptChatsDir, "session-001-bad.json"),
+      JSON.stringify({ sessionId: "bad", messages: [null] }),
+    );
+    fs.writeFileSync(
+      path.join(corruptChatsDir, "session-002-good.json"),
+      JSON.stringify({ sessionId: "good", messages: [{ type: "user", content: "ok" }] }),
+    );
+    const corruptEnv = { HOME: corruptHome, USERPROFILE: corruptHome, GEMINI_CLI_HOME: corruptHome };
+    const [goodColdHist, corruptDisc] = await callAdapter(
+      path.join(rootDir, "plugins/gemini-cli"),
+      corruptEnv,
+      [
+        ["agenthub/history", { sessionId: "gemini_good" }],
+        ["agenthub/discover", {}],
+      ],
+    );
+    assert.deepEqual(goodColdHist.items, [{ id: "gem_hist_1", type: "userMessage", text: "ok" }]);
+    assert.ok(corruptDisc.sessions.some((s) => s.id === "gemini_good"));
+  } finally {
+    fs.rmSync(corruptHome, { recursive: true, force: true });
+  }
+
+  // Duplicate sessionId transcripts: missing-ID query after touching older duplicate must not revert history to older file
+  const dupHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-dup-"));
+  try {
+    const dupChatsDir = path.join(dupHome, ".gemini", "tmp", "proj_dup", "chats");
+    fs.mkdirSync(dupChatsDir, { recursive: true });
+    const dupOldPath = path.join(dupChatsDir, "session-001-old.json");
+    const dupNewPath = path.join(dupChatsDir, "session-002-new.json");
+    fs.writeFileSync(
+      dupOldPath,
+      JSON.stringify({
+        sessionId: "dup_sess",
+        messages: [{ type: "user", content: "old duplicate body" }],
+      }),
+    );
+    fs.writeFileSync(
+      dupNewPath,
+      JSON.stringify({
+        sessionId: "dup_sess",
+        messages: [{ type: "user", content: "new duplicate body" }],
+      }),
+    );
+    fs.utimesSync(dupNewPath, new Date(5000), new Date(5000));
+    fs.utimesSync(dupOldPath, new Date(3000), new Date(3000));
+
+    const dupEnv = { HOME: dupHome, USERPROFILE: dupHome, GEMINI_CLI_HOME: dupHome };
+
+    // Cold history lookup before discover must also pick the newer duplicate matching discover's selection rule
+    const [coldDupHist] = await callAdapter(
+      path.join(rootDir, "plugins/gemini-cli"),
+      dupEnv,
+      [["agenthub/history", { sessionId: "gemini_dup_sess" }]],
+    );
+    assert.deepEqual(coldDupHist.items, [{ id: "gem_hist_1", type: "userMessage", text: "new duplicate body" }]);
+
+    // Warm session: discover + history hit new file, touch old file (3000 -> 3001), query missing ID, history must stay consistent
+    const dupSession = startAdapterSession(path.join(rootDir, "plugins/gemini-cli"), dupEnv);
+    try {
+      const dupDiscBefore = await dupSession.rpc("agenthub/discover", {});
+      assert.equal(dupDiscBefore.sessions.length, 1);
+      assert.equal(dupDiscBefore.sessions[0].id, "gemini_dup_sess");
+      assert.equal(dupDiscBefore.sessions[0].title, "new duplicate body");
+
+      const dupHistBefore = await dupSession.rpc("agenthub/history", { sessionId: "gemini_dup_sess" });
+      assert.deepEqual(dupHistBefore.items, [{ id: "gem_hist_1", type: "userMessage", text: "new duplicate body" }]);
+
+      fs.utimesSync(dupOldPath, new Date(3001), new Date(3001));
+      if (fs.statSync(dupOldPath).mtimeMs === 3000) {
+        fs.utimesSync(dupOldPath, new Date(4000), new Date(4000));
+      }
+
+      const dupMissing = await dupSession.rpc("agenthub/history", { sessionId: "gemini_missing_unrelated" });
+      assert.deepEqual(dupMissing.items, []);
+
+      const dupHistAfter = await dupSession.rpc("agenthub/history", { sessionId: "gemini_dup_sess" });
+      assert.deepEqual(dupHistAfter.items, dupHistBefore.items);
+
+      const dupDiscAfter = await dupSession.rpc("agenthub/discover", {});
+      assert.equal(dupDiscAfter.sessions.length, 1);
+      assert.equal(dupDiscAfter.sessions[0].title, "new duplicate body");
+    } finally {
+      dupSession.close();
+    }
+  } finally {
+    fs.rmSync(dupHome, { recursive: true, force: true });
+  }
+
+  // Concurrent initialize must not stall behind a multi-transcript cold discover
+  const concHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-conc-"));
+  try {
+    const padding = "p".repeat(3000);
+    for (let p = 0; p < 4; p += 1) {
+      const chatsDir = path.join(concHome, ".gemini", "tmp", `proj_${p}`, "chats");
+      fs.mkdirSync(chatsDir, { recursive: true });
+      fs.writeFileSync(path.join(concHome, ".gemini", "tmp", `proj_${p}`, ".project_root"), `/tmp/conc_${p}`);
+      for (let i = 0; i < 20; i += 1) {
+        const idx = p * 20 + i;
+        const messages = Array.from({ length: 12 }, (_, t) => [
+          { type: "user", timestamp: "2026-11-20T00:00:00Z", content: `q${idx}-${t} ${padding}` },
+          {
+            type: "gemini",
+            timestamp: "2026-11-20T00:00:01Z",
+            model: "gemini-2.5-pro",
+            content: `a${idx}-${t} ${padding}`,
+            tokens: { input: 100, cached: 10, output: 50, thoughts: 5 },
+          },
+        ]).flat();
+        fs.writeFileSync(
+          path.join(chatsDir, `session-${String(idx).padStart(3, "0")}.json`),
+          JSON.stringify({ sessionId: `conc_${idx}`, messages }),
+        );
+      }
+    }
+    const concSession = startAdapterSession(path.join(rootDir, "plugins/gemini-cli"), {
+      HOME: concHome,
+      USERPROFILE: concHome,
+      GEMINI_CLI_HOME: concHome,
+    });
+    try {
+      await concSession.rpc("initialize", { protocolVersion: "1.0" });
+      const completionOrder = [];
+      const discP = concSession.rpc("agenthub/discover", {}).then((res) => {
+        completionOrder.push("discover");
+        return res;
+      });
+      const initP = concSession.rpc("initialize", { protocolVersion: "1.0" }).then((res) => {
+        completionOrder.push("initialize");
+        return res;
+      });
+      const [concDisc, concInit] = await Promise.all([discP, initP]);
+      assert.equal(concDisc.sessions.length, 80);
+      assert.equal(concInit.protocolVersion, "1.0");
+      assert.equal(
+        completionOrder[0],
+        "initialize",
+        `Expected concurrent initialize to complete before cold discover, got order: ${completionOrder.join(" -> ")}`,
+      );
+    } finally {
+      concSession.close();
+    }
+  } finally {
+    fs.rmSync(concHome, { recursive: true, force: true });
+  }
+  // Transient readFile EIO must not cache null summaries for unchanged mtime/size files
+  const retryHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-retry-"));
+  const prevGeminiHome = process.env.GEMINI_CLI_HOME;
+  const origReadFile = fs.promises.readFile;
+  const origStat = fs.promises.stat;
+  try {
+    const retryChatsDir = path.join(retryHome, ".gemini", "tmp", "proj_retry", "chats");
+    fs.mkdirSync(retryChatsDir, { recursive: true });
+    const retryDiscoverFile = path.join(retryChatsDir, "session-retry-discover.json");
+    const retryHistoryFile = path.join(retryChatsDir, "session-retry-history.json");
+    fs.writeFileSync(
+      retryDiscoverFile,
+      JSON.stringify({
+        sessionId: "retry_disc",
+        messages: [{ type: "user", timestamp: "2026-11-20T00:00:00Z", content: "recovered discover" }],
+      }),
+    );
+    fs.writeFileSync(
+      retryHistoryFile,
+      JSON.stringify({
+        sessionId: "retry_hist",
+        messages: [{ type: "user", timestamp: "2026-11-20T00:00:01Z", content: "recovered history" }],
+      }),
+    );
+
+    const { discoverSessions: gemDiscoverSessions, loadHistory: gemLoadHistory } = await import(
+      pathToFileURL(path.join(rootDir, "plugins/gemini-cli/adapter.mjs")).href
+    );
+    process.env.GEMINI_CLI_HOME = retryHome;
+
+    // Reset any cached entries from prior imports
+    await gemDiscoverSessions();
+
+    const readCounts = new Map();
+    const failOnce = new Set([retryDiscoverFile, retryHistoryFile]);
+    const failStatOnce = new Set();
+    fs.promises.readFile = async function patchedReadFile(filePath, ...rest) {
+      const key = String(filePath);
+      readCounts.set(key, (readCounts.get(key) || 0) + 1);
+      if (failOnce.has(key)) {
+        failOnce.delete(key);
+        const err = new Error("transient read failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origReadFile.call(this, filePath, ...rest);
+    };
+    fs.promises.stat = async function patchedStat(filePath, ...rest) {
+      const key = String(filePath);
+      if (failStatOnce.has(key)) {
+        failStatOnce.delete(key);
+        const err = new Error("transient stat failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origStat.call(this, filePath, ...rest);
+    };
+
+    // 1) Transient EIO during indexed loadHistory must not poison cache for subsequent discover/history
+    const histAfterIndexedEio = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(histAfterIndexedEio, []);
+    const histRecovered = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(histRecovered, [{ id: "gem_hist_1", type: "userMessage", text: "recovered history" }]);
+    assert.equal(readCounts.get(retryHistoryFile), 2);
+
+    // 2) Transient EIO during discoverSessions (after clearing cache via missing dir) must retry on next call
+    const emptyHome = path.join(retryHome, "nonexistent");
+    process.env.GEMINI_CLI_HOME = emptyHome;
+    assert.deepEqual(await gemDiscoverSessions(), []);
+    process.env.GEMINI_CLI_HOME = retryHome;
+    readCounts.clear();
+    failOnce.add(retryDiscoverFile);
+
+    const firstDisc = await gemDiscoverSessions();
+    assert.ok(!firstDisc.some((s) => s.id === "gemini_retry_disc"));
+    assert.equal(readCounts.get(retryDiscoverFile), 1);
+
+    const secondDisc = await gemDiscoverSessions();
+    assert.ok(secondDisc.some((s) => s.id === "gemini_retry_disc" && s.title === "recovered discover"));
+    assert.equal(readCounts.get(retryDiscoverFile), 2);
+
+    // 3) Once validly parsed, unchanged file hits summary cache without re-reading
+    const thirdDisc = await gemDiscoverSessions();
+    assert.ok(thirdDisc.some((s) => s.id === "gemini_retry_disc"));
+    assert.equal(readCounts.get(retryDiscoverFile), 2);
+
+    // 4) Cold loadHistory fallback scan transient EIO must not poison cache
+    process.env.GEMINI_CLI_HOME = emptyHome;
+    assert.deepEqual(await gemDiscoverSessions(), []);
+    process.env.GEMINI_CLI_HOME = retryHome;
+    readCounts.clear();
+    failOnce.add(retryHistoryFile);
+
+    const coldEioHist = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(coldEioHist, []);
+    assert.equal(readCounts.get(retryHistoryFile), 1);
+
+    const coldRetryHist = await gemLoadHistory("gemini_retry_hist");
+    assert.deepEqual(coldRetryHist, [{ id: "gem_hist_1", type: "userMessage", text: "recovered history" }]);
+    assert.equal(readCounts.get(retryHistoryFile), 2);
+
+    // 5) Duplicate sessionId hot-cache update without intervening discover, plus single transient EIO recovery
+    const dupRetryChatsDir = path.join(retryHome, ".gemini", "tmp", "proj_dup_retry", "chats");
+    fs.mkdirSync(dupRetryChatsDir, { recursive: true });
+    const dupA = path.join(dupRetryChatsDir, "session-001-a.json");
+    const dupB = path.join(dupRetryChatsDir, "session-002-b.json");
+    const uniqueFile = path.join(dupRetryChatsDir, "session-003-unique.json");
+    fs.writeFileSync(
+      dupA,
+      JSON.stringify({
+        sessionId: "dup_hot",
+        messages: [{ type: "user", content: "dup body A v1" }],
+      }),
+    );
+    fs.writeFileSync(
+      dupB,
+      JSON.stringify({
+        sessionId: "dup_hot",
+        messages: [{ type: "user", content: "dup body B" }],
+      }),
+    );
+    fs.writeFileSync(
+      uniqueFile,
+      JSON.stringify({
+        sessionId: "unique_fast",
+        messages: [{ type: "user", content: "unique fast body" }],
+      }),
+    );
+    fs.utimesSync(dupA, new Date(30_000), new Date(30_000));
+    fs.utimesSync(dupB, new Date(50_000), new Date(50_000));
+    fs.utimesSync(uniqueFile, new Date(40_000), new Date(40_000));
+
+    process.env.GEMINI_CLI_HOME = emptyHome;
+    assert.deepEqual(await gemDiscoverSessions(), []);
+    process.env.GEMINI_CLI_HOME = retryHome;
+    readCounts.clear();
+    failOnce.clear();
+
+    const dupHotDisc = await gemDiscoverSessions();
+    const dupHotEntry = dupHotDisc.find((s) => s.id === "gemini_dup_hot");
+    assert.equal(dupHotEntry?.title, "dup body B");
+    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+      { id: "gem_hist_1", type: "userMessage", text: "dup body B" },
+    ]);
+
+    // Update only A (mtime 30s -> 60s) without calling discover; history must immediately switch to A
+    fs.writeFileSync(
+      dupA,
+      JSON.stringify({
+        sessionId: "dup_hot",
+        messages: [{ type: "user", content: "dup body A v2" }],
+      }),
+    );
+    fs.utimesSync(dupA, new Date(60_000), new Date(60_000));
+    assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+      { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+    ]);
+
+    // Inject a single transient EIO on A (both readFile and stat paths):
+    // must follow new -> old -> new -> new -> (after discover) new
+    for (const faultTarget of ["readFile", "stat"]) {
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+      if (faultTarget === "readFile") {
+        failOnce.add(dupA);
+      } else {
+        failStatOnce.add(dupA);
+      }
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body B" },
+      ]);
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+      const redisp = await gemDiscoverSessions();
+      assert.equal(redisp.find((s) => s.id === "gemini_dup_hot")?.title, "dup body A v2");
+      assert.deepEqual(await gemLoadHistory("gemini_dup_hot"), [
+        { id: "gem_hist_1", type: "userMessage", text: "dup body A v2" },
+      ]);
+    }
+
+    // Unique sessionId retains O(1) fast path: reads only its own file without re-reading other transcripts
+    readCounts.clear();
+    assert.deepEqual(await gemLoadHistory("gemini_unique_fast"), [
+      { id: "gem_hist_1", type: "userMessage", text: "unique fast body" },
+    ]);
+    assert.equal(readCounts.get(uniqueFile), 1);
+    assert.equal(readCounts.size, 1);
+  } finally {
+    fs.promises.readFile = origReadFile;
+    fs.promises.stat = origStat;
+    if (prevGeminiHome === undefined) delete process.env.GEMINI_CLI_HOME;
+    else process.env.GEMINI_CLI_HOME = prevGeminiHome;
+    fs.rmSync(retryHome, { recursive: true, force: true });
+  }
+
+  console.log("PASS: gemini_cli async cache, history fallback & concurrent initialize tests");
+
   // 5. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
@@ -1401,7 +1897,544 @@ process.stdout.write(lines.join("\\n") + "\\n");
   assert.equal(copilotPosixResolved.options.shell, undefined);
   console.log("PASS: Windows .cmd npm shim resolver tests");
 
-  // 5. GitHub Copilot CLI isolated fake-CLI tests (no real tokens or paid backend calls)
+  // 5. Magpie gateway plugin & isolated local HTTP security harness
+  const magpieDir = path.join(rootDir, "plugins/magpie");
+  const magpieManifest = JSON.parse(fs.readFileSync(path.join(magpieDir, "plugin.json"), "utf8"));
+  assert.equal(magpieManifest.schema_version, 1);
+  assert.equal(magpieManifest.id, "magpie");
+  assert.equal(magpieManifest.category, "gateway");
+  assert.deepEqual(magpieManifest.capabilities, {
+    discover: false,
+    launch: false,
+    resume: false,
+    models: true,
+    history: false,
+    approvals: false,
+  });
+  assert.equal("permissions" in magpieManifest, false, "Speculative A3 permissions key must not exist");
+  const magpieEntry = registry.plugins.find((p) => p.id === "magpie");
+  assert.ok(magpieEntry, "magpie must be registered in registry.json");
+  assert.equal(magpieEntry.category, "gateway");
+
+  const startLocalServer = (handler, host = "127.0.0.1") =>
+    new Promise((resolve, reject) => {
+      const server = http.createServer(handler);
+      server.once("error", reject);
+      server.listen(0, host, () => {
+        const addr = server.address();
+        const originHost = host.includes(":") ? `[${host}]` : host;
+        resolve({
+          server,
+          origin: `http://${originHost}:${addr.port}`,
+          close: () =>
+            new Promise((done) => {
+              server.closeAllConnections?.();
+              server.close(() => done());
+            }),
+        });
+      });
+    });
+
+  let primaryHits = 0;
+  let redirectTrapHits = 0;
+  let flip403Count = 0;
+  const primaryAuthHeaders = [];
+  const crossOriginAuthHeaders = [];
+  const ipv6AuthHeaders = [];
+
+  const primaryServer = await startLocalServer((req, res) => {
+    primaryHits += 1;
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    primaryAuthHeaders.push({
+      path: reqUrl.pathname,
+      authorization: req.headers.authorization,
+      apiKey: req.headers["x-api-key"],
+    });
+
+    if (reqUrl.pathname === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", version: "2.1.0" }));
+      return;
+    }
+    if (reqUrl.pathname === "/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "claude-opus-4-6",
+              display_name: "Claude Opus 4.6",
+              context_length: 200000,
+              max_output_tokens: 32000,
+              owned_by: "anthropic",
+            },
+            {
+              id: "gpt-4o-mini",
+              display_name: "GPT-4o Mini",
+              context_length: 128000,
+              owned_by: "openai",
+            },
+            {
+              id: "text-embedding-3-large",
+              owned_by: "openai",
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (reqUrl.pathname === "/forbidden") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "forbidden" }));
+      return;
+    }
+    if (reqUrl.pathname === "/flaky-403-then-ok") {
+      flip403Count += 1;
+      if (flip403Count === 1) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "forbidden" }));
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", version: "2.1.0" }));
+      }
+      return;
+    }
+    if (reqUrl.pathname === "/stall") {
+      // Intentionally leave connection open to verify timeout abort.
+      return;
+    }
+    if (reqUrl.pathname === "/redirect") {
+      res.writeHead(302, { Location: `${primaryServer.origin}/redirect-trap` });
+      res.end();
+      return;
+    }
+    if (reqUrl.pathname === "/redirect-trap") {
+      redirectTrapHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "trapped" }));
+      return;
+    }
+    if (reqUrl.pathname === "/oversized") {
+      // Stream > 512 KiB without Content-Length to verify streaming byte cap.
+      res.writeHead(200, { "Content-Type": "application/json" });
+      const chunk = Buffer.alloc(64 * 1024, "a");
+      for (let i = 0; i < 10; i += 1) {
+        res.write(chunk);
+      }
+      res.end();
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not_found" }));
+  });
+
+  const crossOriginServer = await startLocalServer((req, res) => {
+    crossOriginAuthHeaders.push({
+      path: req.url,
+      authorization: req.headers.authorization,
+      apiKey: req.headers["x-api-key"],
+    });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        data: [
+          {
+            id: "claude-sonnet-4-6",
+            display_name: "Claude Sonnet 4.6",
+            context_length: 200000,
+          },
+        ],
+      }),
+    );
+  });
+
+  const ipv6LoopbackServer = await startLocalServer((req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://[::1]");
+    ipv6AuthHeaders.push({
+      path: reqUrl.pathname,
+      authorization: req.headers.authorization,
+      apiKey: req.headers["x-api-key"],
+    });
+    if (reqUrl.pathname === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", version: "2.1.0-ipv6" }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not_found" }));
+  }, "::1");
+
+  try {
+    const cleanMagpieEnv = {
+      MAGPIE_ENABLED: "",
+      MAGPIE_BASE_URL: "",
+      MAGPIE_ENDPOINT: "",
+      MAGPIE_HEALTH_URL: "",
+      MAGPIE_MODELS_URL: "",
+      MAGPIE_API_KEY: "",
+      MAGPIE_AUTH_TOKEN: "",
+      MAGPIE_CREDENTIAL_ORIGIN: "",
+      MAGPIE_TIMEOUT_MS: "",
+      MAGPIE_MAX_BODY_BYTES: "",
+    };
+
+    // 5a. Disabled & unconfigured states must issue ZERO outbound HTTP requests
+    primaryHits = 0;
+    const [disProbe, disModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_ENABLED: "false",
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_API_KEY: "magpie-test-token",
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(disProbe.available, false);
+    assert.equal(disProbe.code, "disabled");
+    assert.deepEqual(disModels.models, []);
+    assert.equal(disModels.code, "disabled");
+    assert.equal(primaryHits, 0, "Disabled plugin must issue zero outbound HTTP requests");
+
+    const [uncProbe, uncModels] = await callAdapter(magpieDir, cleanMagpieEnv, [
+      ["agenthub/probe", {}],
+      ["agenthub/models", {}],
+    ]);
+    assert.equal(uncProbe.available, false);
+    assert.equal(uncProbe.code, "not_configured");
+    assert.deepEqual(uncModels.models, []);
+    assert.equal(uncModels.code, "not_configured");
+    assert.equal(primaryHits, 0, "Unconfigured plugin must issue zero outbound HTTP requests");
+
+    // 5b. Happy-path initialize, probe, models (capability tiering + route metadata), and session rejection
+    const happyResps = await callAdapterRaw(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_ENABLED: "true",
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_API_KEY: "magpie-test-token",
+        MAGPIE_ROUTE_ID: "magpie-local-fixture",
+      },
+      [
+        ["initialize", { protocolVersion: "1.0" }],
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+        ["session/new", { cwd: "/tmp" }],
+        ["session/load", { sessionId: "magpie_1" }],
+        ["session/prompt", { sessionId: "magpie_1", prompt: [{ text: "hi" }] }],
+      ],
+    );
+    const [mInitResp, mProbeResp, mModelsResp, mSessNew, mSessLoad, mSessPrompt] = happyResps;
+    assert.equal(mInitResp.result?.protocolVersion, "1.0");
+    assert.deepEqual(mInitResp.result?.capabilities, magpieManifest.capabilities);
+    assert.equal(mProbeResp.result?.available, true);
+    assert.equal(mProbeResp.result?.version, "2.1.0");
+    assert.equal(mProbeResp.result?.route?.route_id, "magpie-local-fixture");
+    assert.equal(mProbeResp.result?.route?.read_only, true);
+    assert.equal(mProbeResp.result?.route?.origin, primaryServer.origin);
+
+    const models = mModelsResp.result?.models || [];
+    assert.equal(models.length, 2, "Non-chat embedding model must be filtered out");
+    const opus = models.find((m) => m.id === "claude-opus-4-6");
+    const mini = models.find((m) => m.id === "gpt-4o-mini");
+    assert.ok(opus && mini);
+    assert.equal(opus.tier, "flagship");
+    assert.equal(opus.context_length, 200000);
+    assert.equal(opus.context_window_str, "200K");
+    assert.equal(opus.max_output_tokens, 32000);
+    assert.equal(opus.supports_reasoning, true);
+    assert.equal(opus.supports_tools, true);
+    assert.equal(opus.supports_vision, true);
+    assert.deepEqual(opus.input_modalities, ["text", "image"]);
+    assert.deepEqual(opus.output_modalities, ["text"]);
+    assert.equal(opus.route?.route_id, "magpie-local-fixture");
+    assert.equal(mini.tier, "fast");
+
+    // Same-origin requests must carry configured credentials
+    const healthAuth = primaryAuthHeaders.find((h) => h.path === "/health");
+    assert.equal(healthAuth?.authorization, "Bearer magpie-test-token");
+    assert.equal(healthAuth?.apiKey, "magpie-test-token");
+
+    // Session lifecycle RPCs must be rejected with -32601
+    assert.equal(mSessNew.error?.code, -32601);
+    assert.equal(mSessLoad.error?.code, -32601);
+    assert.equal(mSessPrompt.error?.code, -32601);
+
+    // 5c. HTTP 403 fail-closed & non-cached verification
+    const [forbidProbe, forbidModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/forbidden`,
+        MAGPIE_MODELS_URL: `${primaryServer.origin}/forbidden`,
+        MAGPIE_API_KEY: "magpie-test-token",
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(forbidProbe.available, false);
+    assert.equal(forbidProbe.code, "forbidden");
+    assert.equal(forbidProbe.status, 403);
+    assert.deepEqual(forbidModels.models, []);
+    assert.equal(forbidModels.code, "forbidden");
+    assert.equal(forbidModels.status, 403);
+
+    const [flaky1, flaky2] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/flaky-403-then-ok`,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/probe", {}],
+      ],
+    );
+    assert.equal(flaky1.available, false);
+    assert.equal(flaky1.status, 403);
+    assert.equal(flaky2.available, true, "HTTP 403 must not be cached across requests");
+
+    // 5d. Timeout abort on stalled responses
+    const [timeoutProbe] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/stall`,
+        MAGPIE_TIMEOUT_MS: "150",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(timeoutProbe.available, false);
+    assert.equal(timeoutProbe.code, "timeout");
+
+    // 5e. HTTP 3xx redirect rejection (never followed)
+    redirectTrapHits = 0;
+    const [redirProbe] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/redirect`,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(redirProbe.available, false);
+    assert.equal(redirProbe.code, "redirect_rejected");
+    assert.equal(redirProbe.status, 302);
+    assert.equal(redirectTrapHits, 0, "HTTP 3xx redirect target must never be contacted");
+
+    // 5f. Cross-origin credential stripping
+    const [crossModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_MODELS_URL: `${crossOriginServer.origin}/v1/models`,
+        MAGPIE_API_KEY: "magpie-test-token",
+      },
+      [["agenthub/models", {}]],
+    );
+    assert.equal(crossModels.models.length, 1);
+    assert.equal(crossOriginAuthHeaders.length, 1);
+    assert.equal(crossOriginAuthHeaders[0].authorization, undefined);
+    assert.equal(crossOriginAuthHeaders[0].apiKey, undefined);
+
+    // 5g. Response size cap enforcement (> 512 KiB default cap)
+    const [oversizedModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_MODELS_URL: `${primaryServer.origin}/oversized`,
+      },
+      [["agenthub/models", {}]],
+    );
+    assert.deepEqual(oversizedModels.models, []);
+    assert.equal(oversizedModels.code, "response_too_large");
+
+    // 5h. Cleartext public WAN HTTP must be rejected fail-closed without network traffic
+    const [insecureProbe] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: "http://example.com",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(insecureProbe.available, false);
+    assert.equal(insecureProbe.code, "insecure_url");
+
+    // 5i. MAGPIE_CREDENTIAL_ORIGIN scoping: unset vs valid different origin vs invalid non-empty
+    const {
+      loadMagpieConfig,
+      createReadOnlyHttpClient,
+      isSecureOrPrivateGatewayUrl,
+    } = await import(pathToFileURL(path.join(magpieDir, "adapter.mjs")).href);
+    const synthKey = "magpie-synthetic-credential-key";
+
+    // Group 1: MAGPIE_CREDENTIAL_ORIGIN omitted -> inherits base origin and sends credentials
+    const unsetCredCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: primaryServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.equal(unsetCredCfg.configError, null);
+    assert.equal(unsetCredCfg.credentialOrigin, primaryServer.origin);
+    primaryAuthHeaders.length = 0;
+    const unsetCredRes = await createReadOnlyHttpClient(unsetCredCfg).getJson(
+      unsetCredCfg.healthUrl,
+    );
+    assert.equal(unsetCredRes.ok, true);
+    assert.equal(unsetCredRes.credentialsStripped, false);
+    assert.equal(primaryAuthHeaders.length, 1);
+    assert.equal(primaryAuthHeaders[0].authorization, `Bearer ${synthKey}`);
+    assert.equal(primaryAuthHeaders[0].apiKey, synthKey);
+
+    // Group 2: Explicit valid different origin -> strips Authorization and x-api-key
+    const otherOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: primaryServer.origin,
+      MAGPIE_CREDENTIAL_ORIGIN: crossOriginServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.equal(otherOriginCfg.configError, null);
+    assert.equal(otherOriginCfg.credentialOrigin, crossOriginServer.origin);
+    primaryAuthHeaders.length = 0;
+    const otherOriginRes = await createReadOnlyHttpClient(otherOriginCfg).getJson(
+      otherOriginCfg.healthUrl,
+    );
+    assert.equal(otherOriginRes.ok, true);
+    assert.equal(otherOriginRes.credentialsStripped, true);
+    assert.equal(primaryAuthHeaders.length, 1);
+    assert.equal(primaryAuthHeaders[0].authorization, undefined);
+    assert.equal(primaryAuthHeaders[0].apiKey, undefined);
+
+    // Group 3: Explicit non-empty invalid origin -> never falls back to base origin, strips credentials, and RPCs fail closed with invalid_config
+    const badOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: primaryServer.origin,
+      MAGPIE_CREDENTIAL_ORIGIN: "bad-origin",
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.ok(
+      badOriginCfg.configError,
+      "Invalid MAGPIE_CREDENTIAL_ORIGIN must report configError",
+    );
+    assert.equal(
+      badOriginCfg.credentialOrigin,
+      "",
+      "Invalid MAGPIE_CREDENTIAL_ORIGIN must never fall back to base origin",
+    );
+    primaryAuthHeaders.length = 0;
+    const badOriginRes = await createReadOnlyHttpClient(badOriginCfg).getJson(
+      badOriginCfg.healthUrl,
+    );
+    assert.equal(badOriginRes.ok, true);
+    assert.equal(badOriginRes.credentialsStripped, true);
+    assert.equal(primaryAuthHeaders.length, 1);
+    assert.equal(primaryAuthHeaders[0].authorization, undefined);
+    assert.equal(primaryAuthHeaders[0].apiKey, undefined);
+
+    const hitsBeforeBadOriginRpc = primaryHits;
+    const [badOriginProbe, badOriginModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_CREDENTIAL_ORIGIN: "bad-origin",
+        MAGPIE_API_KEY: synthKey,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(badOriginProbe.available, false);
+    assert.equal(badOriginProbe.code, "invalid_config");
+    assert.ok(badOriginProbe.error);
+    assert.deepEqual(badOriginModels.models, []);
+    assert.equal(badOriginModels.code, "invalid_config");
+    assert.ok(badOriginModels.error);
+    assert.equal(
+      primaryHits,
+      hitsBeforeBadOriginRpc,
+      "Invalid MAGPIE_CREDENTIAL_ORIGIN RPCs must issue zero outbound HTTP requests",
+    );
+
+    // 5j. IPv6 loopback (http://[::1]:<port>) request & credential origin semantics
+    const ipv6HealthUrl = `${ipv6LoopbackServer.origin}/health`;
+    assert.equal(
+      isSecureOrPrivateGatewayUrl(ipv6HealthUrl),
+      true,
+      "IPv6 loopback URL must pass gateway URL check",
+    );
+    const ipv6SameOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: ipv6LoopbackServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    assert.equal(ipv6SameOriginCfg.configError, null);
+    assert.equal(ipv6SameOriginCfg.credentialOrigin, ipv6LoopbackServer.origin);
+    ipv6AuthHeaders.length = 0;
+    const ipv6SameOriginRes = await createReadOnlyHttpClient(ipv6SameOriginCfg).getJson(
+      ipv6SameOriginCfg.healthUrl,
+    );
+    assert.equal(ipv6SameOriginRes.ok, true, `IPv6 loopback getJson failed: ${ipv6SameOriginRes.error}`);
+    assert.equal(ipv6SameOriginRes.status, 200);
+    assert.equal(ipv6SameOriginRes.credentialsStripped, false);
+    assert.equal(ipv6SameOriginRes.data?.status, "ok");
+    assert.equal(ipv6SameOriginRes.data?.version, "2.1.0-ipv6");
+    assert.equal(ipv6AuthHeaders.length, 1);
+    assert.equal(ipv6AuthHeaders[0].authorization, `Bearer ${synthKey}`);
+    assert.equal(ipv6AuthHeaders[0].apiKey, synthKey);
+
+    const ipv6CrossOriginCfg = loadMagpieConfig({
+      ...cleanMagpieEnv,
+      MAGPIE_BASE_URL: ipv6LoopbackServer.origin,
+      MAGPIE_CREDENTIAL_ORIGIN: primaryServer.origin,
+      MAGPIE_API_KEY: synthKey,
+    });
+    ipv6AuthHeaders.length = 0;
+    const ipv6CrossOriginRes = await createReadOnlyHttpClient(ipv6CrossOriginCfg).getJson(
+      ipv6CrossOriginCfg.healthUrl,
+    );
+    assert.equal(ipv6CrossOriginRes.ok, true);
+    assert.equal(ipv6CrossOriginRes.credentialsStripped, true);
+    assert.equal(ipv6AuthHeaders.length, 1);
+    assert.equal(ipv6AuthHeaders[0].authorization, undefined);
+    assert.equal(ipv6AuthHeaders[0].apiKey, undefined);
+
+    const [ipv6Probe] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: ipv6LoopbackServer.origin,
+        MAGPIE_API_KEY: synthKey,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ipv6Probe.available, true);
+    assert.equal(ipv6Probe.version, "2.1.0-ipv6");
+    assert.equal(ipv6Probe.route?.origin, ipv6LoopbackServer.origin);
+    assert.equal(ipv6Probe.route?.locality, "loopback");
+
+    console.log("PASS: magpie gateway plugin & local HTTP security harness tests");
+  } finally {
+    await primaryServer.close();
+    await crossOriginServer.close();
+    await ipv6LoopbackServer.close();
+  }
+
+  // 5b. GitHub Copilot CLI isolated fake-CLI tests (no real tokens or paid backend calls)
   const copilotEntry = registry.plugins.find((p) => p.id === "copilot_cli");
   assert.ok(copilotEntry, "copilot_cli must be registered in registry.json");
   assert.equal(copilotEntry.session_prefix, "copilot_");
@@ -3583,7 +4616,7 @@ rl.on("line", (line) => {
   const missingGrokPath = path.join(diagDir, "missing-grok-bin");
   const missingZcodePath = path.join(diagDir, "missing-zcode.cjs");
 
-  // 5a. Invalid override probes (missing path and directory path)
+  // 6a. Invalid override probes (missing path and directory path)
   const [gemProbeMissing] = await callAdapter(
     path.join(rootDir, "plugins/gemini-cli"),
     { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: missingGeminiPath },
@@ -3626,7 +4659,7 @@ rl.on("line", (line) => {
   assert.ok(zcodeProbeMissing.error.includes(missingZcodePath));
   console.log("PASS: invalid override probe diagnostics tests");
 
-  // 5b. grok-build resumable gating when grok is missing vs present
+  // 6b. grok-build resumable gating when grok is missing vs present
   const [grokDiscMissing] = await callAdapter(
     path.join(rootDir, "plugins/grok-build"),
     {
@@ -3658,7 +4691,7 @@ rl.on("line", (line) => {
   assert.equal(grokDiscPresent.sessions[0].resumable, true);
   console.log("PASS: grok_build resumable gating tests");
 
-  // 5c. Spawn EACCES handling (no uncaught crash; adapter stays responsive)
+  // 6c. Spawn EACCES handling (no uncaught crash; adapter stays responsive)
   if (process.platform !== "win32") {
     const nonExecFile = path.join(diagDir, "non-exec-bin");
     fs.writeFileSync(nonExecFile, "#!/bin/sh\necho should-not-run\n");
@@ -3714,7 +4747,7 @@ rl.on("line", (line) => {
     console.log("PASS: spawn EACCES handling tests");
   }
 
-  // 5d. Non-zero exit diagnostics: classify exit reason without leaking raw stderr
+  // 6d. Non-zero exit diagnostics: classify exit reason without leaking raw stderr
   const syntheticEmailMarker = "synthetic.user+diag@example.invalid";
   const syntheticPrivateNoteMarker = "PRIVATE_NOTE_CANARY_9f8e7d";
 
@@ -3801,7 +4834,7 @@ rl.on("line", (line) => {
   }
   console.log("PASS: non-zero exit sanitized diagnostics tests");
 
-  // 5e. Bounded request & prompt timeouts
+  // 6e. Bounded request & prompt timeouts
   const hangingScript = path.join(diagDir, "hang.mjs");
   fs.writeFileSync(hangingScript, `#!${process.execPath}\nsetInterval(() => {}, 60_000);\n`);
   if (process.platform !== "win32") fs.chmodSync(hangingScript, 0o755);
@@ -3854,7 +4887,7 @@ rl.on("line", (line) => {
   }
   console.log("PASS: bounded request and prompt timeout tests");
 
-  // 5f. Probe executability, non-zero exit, timeout, signal, and healthy control fixtures
+  // 6f. Probe executability, non-zero exit, timeout, signal, and healthy control fixtures
   if (process.platform !== "win32") {
     const probeNonExecFile = path.join(diagDir, "probe-non-exec");
     fs.writeFileSync(probeNonExecFile, "#!/bin/sh\necho 1.2.3\n");
@@ -3955,7 +4988,7 @@ rl.on("line", (line) => {
     console.log("PASS: probe executability, exit/signal/timeout, and healthy control tests");
   }
 
-  // 6. Helper to create isolated temporary plugin repositories under tmpHome
+  // 7. Helper to create isolated temporary plugin repositories under tmpHome
   const fixturesRoot = path.join(tmpHome, "registry-fixtures");
   fs.mkdirSync(fixturesRoot, { recursive: true });
   let fixtureSeq = 0;

@@ -157,8 +157,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/gemini-cli/adapter.mjs",
-          "sha256": "dcb8ab3c46770206520195a42a1d5787fac6aea3b7ac11bacf0b680a4cbcb36e",
-          "size": 27654
+          "sha256": "ec462f7a3a7a6b4ec445ff2f880db4999599d38572f7281c667544221a0015df",
+          "size": 41803
         },
         {
           "path": "icon.svg",
@@ -228,6 +228,69 @@
           "url": "plugins/grok-build/plugin.json",
           "sha256": "e3eb81d88292851c2241faa0e1eb0808db29a2732e879dcce676d9d08ea8532a",
           "size": 841
+        }
+      ]
+    },
+    {
+      "id": "magpie",
+      "name": "Magpie",
+      "display_name": "Magpie Gateway",
+      "version": "1.0.0",
+      "category": "gateway",
+      "description": "Official read-only Magpie gateway ACP plugin for health probing, model catalog discovery, capability tiering, and route metadata.",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/magpie",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "magpie_",
+      "icon": "icon.svg",
+      "aliases": [
+        "magpie_gateway",
+        "magpie-gateway"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": false,
+        "resume": false,
+        "models": true,
+        "history": false,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "node"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/magpie/adapter.mjs",
+          "sha256": "a286ac1d334bc0501ef4d1793af67ac308b8c72468a4f96e9625ccf9f99cc3f1",
+          "size": 16081
+        },
+        {
+          "path": "http-client.mjs",
+          "url": "plugins/magpie/http-client.mjs",
+          "sha256": "3caebda74608e0b68972c33fda614d3a0802a257cc319e32cf02effa97e72eb0",
+          "size": 10763
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/magpie/icon.svg",
+          "sha256": "6b620920abb76f2feb5d47b9a1bcae5f9efdd927b2f993de13edb76a5cc0e6b2",
+          "size": 457
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/magpie/plugin.json",
+          "sha256": "153668530a6e57b631060728a8d80fb674f19adf8244a1843a9764e462e468d0",
+          "size": 862
         }
       ]
     },
