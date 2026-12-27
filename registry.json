@@ -64,7 +64,7 @@
       "id": "cc_switch",
       "name": "CC Switch",
       "display_name": "CC Switch Desktop",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "tool",
       "description": "Read-only diagnostic tool plugin for desktop CC Switch (farion1231/cc-switch): inspects non-secret SQLite metadata, allowlisted settings, and local loopback proxy health without exposing credentials or mutating state",
       "author": "Tanner",
@@ -101,8 +101,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/cc-switch/adapter.mjs",
-          "sha256": "91941fb824bbf0723376ecc372172458bde40f8b2645c293af8b09850ca4303d",
-          "size": 27356
+          "sha256": "d99b07ba3c160bc17dd69828f557010a7b39e5daef093347d903c18e5d1d03b1",
+          "size": 30946
         },
         {
           "path": "icon.svg",
@@ -113,7 +113,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/cc-switch/plugin.json",
-          "sha256": "6611eb3872503656b71c423161f07ae16baed298e181d484ac44219da8499ed8",
+          "sha256": "f89be94d573508c4179153dc95f7c3d6488fa7c595d1697018e2af1b24e63690",
           "size": 1007
         }
       ]

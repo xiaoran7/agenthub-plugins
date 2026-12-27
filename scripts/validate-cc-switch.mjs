@@ -520,5 +520,306 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       assert.equal(probe.status, null);
     },
   );
+
+  // 5g. CC Switch v4.0.64 schema v32 + managedApps scope + disabledFeatures routing gate
+  const ccV32Dir = path.join(tmpHome, "cc-switch-v32");
+  fs.mkdirSync(ccV32Dir, { recursive: true });
+  const v32SecretCanaries = [
+    "CANARY_V32_PROVIDER_KEY_801",
+    "CANARY_V32_PROVIDER_META_802",
+    "CANARY_V32_PROVIDER_NOTES_803",
+    "CANARY_V32_MCP_CONFIG_804",
+    "CANARY_V32_BACKUP_CONFIG_805",
+    "CANARY_V32_WEBDAV_PASS_806",
+    "CANARY_V32_S3_SECRET_807",
+    "CANARY_V32_MANAGED_APP_SECRET_808",
+    "CANARY_V32_DISABLED_FEAT_SECRET_809",
+  ];
+  const v32Requests = [];
+  await withLoopbackServer(
+    (req, res) => {
+      v32Requests.push({ method: req.method, url: req.url });
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ status: "ok", timestamp: "2026-12-27T12:00:00Z" }));
+    },
+    async (v32Port) => {
+      const v32DbPath = path.join(ccV32Dir, "cc-switch.db");
+      const v32Db = new DatabaseSync(v32DbPath);
+      v32Db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA user_version = 32;
+        CREATE TABLE providers (
+          id TEXT NOT NULL,
+          app_type TEXT NOT NULL,
+          name TEXT NOT NULL,
+          settings_config TEXT NOT NULL,
+          category TEXT,
+          meta TEXT NOT NULL DEFAULT '{}',
+          notes TEXT,
+          is_current BOOLEAN NOT NULL DEFAULT 0,
+          in_failover_queue BOOLEAN NOT NULL DEFAULT 0,
+          PRIMARY KEY (id, app_type)
+        );
+        CREATE TABLE proxy_config (
+          app_type TEXT PRIMARY KEY,
+          proxy_enabled INTEGER NOT NULL DEFAULT 0,
+          listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
+          listen_port INTEGER NOT NULL DEFAULT 15721,
+          enabled INTEGER NOT NULL DEFAULT 0,
+          auto_failover_enabled INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE provider_health (
+          provider_id TEXT NOT NULL,
+          app_type TEXT NOT NULL,
+          is_healthy INTEGER NOT NULL DEFAULT 1,
+          consecutive_failures INTEGER NOT NULL DEFAULT 0,
+          last_success_at TEXT,
+          last_failure_at TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (provider_id, app_type)
+        );
+        CREATE TABLE mcp_servers (
+          id TEXT PRIMARY KEY,
+          server_config TEXT NOT NULL,
+          enabled_stepcode INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE prompts (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE skills (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          enabled_stepcode INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE proxy_live_backup (app_type TEXT PRIMARY KEY, original_config TEXT NOT NULL);
+
+        INSERT INTO providers VALUES (
+          'prov_claude', 'claude', 'Anthropic V32',
+          '{"env":{"ANTHROPIC_AUTH_TOKEN":"${v32SecretCanaries[0]}"}}',
+          'official', '{"token":"${v32SecretCanaries[1]}"}', '${v32SecretCanaries[2]}', 1, 1
+        );
+        INSERT INTO providers VALUES (
+          'prov_codex', 'codex', 'OpenAI Unmanaged',
+          '{"api_key":"${v32SecretCanaries[0]}"}',
+          'third_party', '{}', NULL, 1, 0
+        );
+        INSERT INTO providers VALUES (
+          'prov_step', 'stepcode', 'Step Code Direct',
+          '{"api_key":"${v32SecretCanaries[0]}"}',
+          'official', '{}', NULL, 1, 0
+        );
+        INSERT INTO proxy_config VALUES ('claude', 1, '127.0.0.1', ${v32Port}, 1, 1);
+        INSERT INTO proxy_config VALUES ('codex', 1, '192.168.1.99', 15721, 1, 0);
+        INSERT INTO provider_health VALUES ('prov_claude', 'claude', 1, 0, '2026-12-27T11:50:00Z', NULL, '2026-12-27T11:55:00Z');
+        INSERT INTO mcp_servers VALUES ('mcp_step', '{"env":{"TOKEN":"${v32SecretCanaries[3]}"}}', 1);
+        INSERT INTO prompts VALUES ('prompt_v32', 'Audit');
+        INSERT INTO skills VALUES ('skill_step', 'Step Code Skill', 1);
+        INSERT INTO proxy_live_backup VALUES ('claude', '{"apiKey":"${v32SecretCanaries[4]}"}');
+      `);
+      v32Db.close();
+
+      fs.writeFileSync(
+        path.join(ccV32Dir, "settings.json"),
+        JSON.stringify({
+          visibleApps: { claude: true, codex: true, stepcode: true },
+          managedApps: ["claude", "stepcode", "claude", v32SecretCanaries[7], "bad app!", 42, null],
+          disabledFeatures: ["routing", "stack", "routing", v32SecretCanaries[8], "INVALID_UPPER", {}],
+          enableLocalProxy: true,
+          enableStackMode: false,
+          minimizeToTrayOnClose: true,
+          silentStartup: false,
+          language: "en",
+          webdavSync: { password: v32SecretCanaries[5] },
+          s3Sync: { secretAccessKey: v32SecretCanaries[6] },
+        }),
+      );
+
+      const beforeStat = fs.statSync(v32DbPath);
+      const beforeSha = crypto.createHash("sha256").update(fs.readFileSync(v32DbPath)).digest("hex");
+
+      const [v32Init, v32Probe, v32Disc, v32HistOverview, v32HistClaude, v32HistCodex] =
+        await callAdapter(
+          path.join(rootDir, "plugins/cc-switch"),
+          { HOME: tmpHome, USERPROFILE: tmpHome, CC_SWITCH_CONFIG_DIR: ccV32Dir },
+          [
+            ["initialize", { protocolVersion: "1.0" }],
+            ["agenthub/probe", {}],
+            ["agenthub/discover", {}],
+            ["agenthub/history", { sessionId: "ccswitch_overview" }],
+            ["agenthub/history", { sessionId: "ccswitch_app_claude" }],
+            ["agenthub/history", { sessionId: "ccswitch_app_codex" }],
+          ],
+        );
+
+      const afterStat = fs.statSync(v32DbPath);
+      const afterSha = crypto.createHash("sha256").update(fs.readFileSync(v32DbPath)).digest("hex");
+      assert.equal(afterSha, beforeSha, "v32 cc-switch.db SHA-256 must not change");
+      assert.equal(afterStat.size, beforeStat.size, "v32 cc-switch.db size must not change");
+      assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs, "v32 cc-switch.db mtime must not change");
+
+      assert.equal(v32Init.agentInfo.version, "1.0.1");
+      assert.equal(v32Probe.available, true);
+      assert.equal(v32Probe.version, "schema-v32");
+      assert.equal(v32Probe.diagnostics.schema_version, 32);
+      assert.equal(v32Probe.diagnostics.proxy_reachable, false);
+      assert.deepEqual(v32Probe.diagnostics.settings.managedApps, ["claude", "stepcode"]);
+      assert.deepEqual(v32Probe.diagnostics.settings.disabledFeatures, ["routing", "stack"]);
+      assert.deepEqual(v32Probe.diagnostics.counts, {
+        mcp_servers: 1,
+        prompts: 1,
+        skills: 1,
+        proxy_live_backup: 1,
+      });
+
+      // Routing disabled must skip loopback HTTP probes without opening any connection
+      assert.equal(v32Requests.length, 0, "No loopback HTTP requests should be sent when routing is disabled");
+      const routingSkippedProbe = v32Probe.diagnostics.proxy_probes.find(
+        (p) => p.host === "127.0.0.1" && p.port === v32Port,
+      );
+      assert.equal(routingSkippedProbe?.skipped, true);
+      assert.equal(routingSkippedProbe?.reason, "routing_disabled");
+      const nonLoopbackV32Probe = v32Probe.diagnostics.proxy_probes.find(
+        (p) => p.host === "192.168.1.99",
+      );
+      assert.equal(nonLoopbackV32Probe?.skipped, true);
+      assert.equal(nonLoopbackV32Probe?.reason, "non_loopback_address_rejected");
+
+      // Discover sessions: routing disabled instead of proxy offline, and unmanaged note for codex
+      const overviewSession = v32Disc.sessions.find((s) => s.id === "ccswitch_overview");
+      const claudeSession = v32Disc.sessions.find((s) => s.id === "ccswitch_app_claude");
+      const codexSession = v32Disc.sessions.find((s) => s.id === "ccswitch_app_codex");
+      assert.match(overviewSession.title, /routing disabled/);
+      assert.equal(overviewSession.title.includes("proxy offline"), false);
+      assert.equal(claudeSession.title.includes("(unmanaged)"), false);
+      assert.match(codexSession.title, /\(unmanaged\)/);
+
+      // Diagnostic reports: schema v32, routing disabled, managedApps, unmanaged scope notes
+      const overviewText = v32HistOverview.items[0].text;
+      assert.match(overviewText, /schema v32/);
+      assert.match(overviewText, /Managed Apps: claude, stepcode \(2 managed\)/);
+      assert.match(overviewText, /Disabled Features: routing, stack/);
+      assert.match(overviewText, /Proxy Status: routing disabled/);
+      assert.equal(overviewText.includes("proxy offline"), false);
+      assert.match(overviewText, /skipped \(routing_disabled\)/);
+      assert.match(overviewText, /\[codex\] OpenAI Unmanaged .*unmanaged/);
+
+      const claudeText = v32HistClaude.items[0].text;
+      assert.equal(claudeText.includes("outside managedApps"), false);
+
+      const codexText = v32HistCodex.items[0].text;
+      assert.match(codexText, /App Scope: codex is outside managedApps \(unmanaged\)/);
+      assert.match(codexText, /Proxy Status: routing disabled/);
+
+      const serializedV32 = JSON.stringify([
+        v32Init,
+        v32Probe,
+        v32Disc,
+        v32HistOverview,
+        v32HistClaude,
+        v32HistCodex,
+      ]);
+      for (const canary of v32SecretCanaries) {
+        assert.equal(
+          serializedV32.includes(canary),
+          false,
+          `Secret canary leaked in v32 CC Switch RPC output: ${canary}`,
+        );
+      }
+
+      // Edge case: empty managedApps array reports zero managed apps cleanly without crashing
+      const emptyScopeDir = path.join(tmpHome, "cc-switch-empty-scope");
+      fs.mkdirSync(emptyScopeDir, { recursive: true });
+      fs.copyFileSync(v32DbPath, path.join(emptyScopeDir, "cc-switch.db"));
+      fs.writeFileSync(
+        path.join(emptyScopeDir, "settings.json"),
+        JSON.stringify({
+          managedApps: [],
+          disabledFeatures: ["routing"],
+          enableLocalProxy: false,
+        }),
+      );
+      const [emptyProbe, emptyDisc, emptyHist] = await callAdapter(
+        path.join(rootDir, "plugins/cc-switch"),
+        { HOME: tmpHome, USERPROFILE: tmpHome, CC_SWITCH_CONFIG_DIR: emptyScopeDir },
+        [
+          ["agenthub/probe", {}],
+          ["agenthub/discover", {}],
+          ["agenthub/history", { sessionId: "ccswitch_overview" }],
+        ],
+      );
+      assert.equal(emptyProbe.available, true);
+      assert.deepEqual(emptyProbe.diagnostics.settings.managedApps, []);
+      assert.equal(emptyDisc.sessions.length, 4);
+      assert.ok(
+        emptyDisc.sessions
+          .filter((s) => s.id.startsWith("ccswitch_app_"))
+          .every((s) => s.title.includes("(unmanaged)")),
+      );
+      assert.match(emptyHist.items[0].text, /Managed Apps: none \(0 managed\)/);
+      assert.equal(v32Requests.length, 0, "Empty scope with routing disabled must not probe proxy");
+
+      // Edge case: non-array managedApps/disabledFeatures fall back cleanly and 64-item cap is enforced
+      const capDir = path.join(tmpHome, "cc-switch-settings-cap");
+      fs.mkdirSync(capDir, { recursive: true });
+      const eightyApps = Array.from({ length: 80 }, (_, idx) => `app_${idx}`);
+      fs.writeFileSync(
+        path.join(capDir, "settings.json"),
+        JSON.stringify({
+          managedApps: eightyApps,
+          disabledFeatures: "routing",
+          enableLocalProxy: false,
+        }),
+      );
+      const [capProbe] = await callAdapter(
+        path.join(rootDir, "plugins/cc-switch"),
+        { HOME: tmpHome, USERPROFILE: tmpHome, CC_SWITCH_CONFIG_DIR: capDir },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(capProbe.diagnostics.settings.managedApps.length, 64);
+      assert.equal("disabledFeatures" in capProbe.diagnostics.settings, false);
+      fs.copyFileSync(v32DbPath, path.join(capDir, "cc-switch.db"));
+      fs.writeFileSync(
+        path.join(capDir, "settings.json"),
+        JSON.stringify({ disabledFeatures: [...eightyApps, "routing"], enableLocalProxy: true }),
+      );
+      const [lateRouting] = await callAdapter(
+        path.join(rootDir, "plugins/cc-switch"),
+        { HOME: tmpHome, USERPROFILE: tmpHome, CC_SWITCH_CONFIG_DIR: capDir },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(lateRouting.diagnostics.settings.disabledFeatures.length, 64);
+      assert.ok(lateRouting.diagnostics.settings.disabledFeatures.includes("routing"));
+      assert.equal(v32Requests.length, 0);
+
+      // Non-array managedApps falls back to treating all apps as managed and keeps proxy probing active
+      const fallbackDir = path.join(tmpHome, "cc-switch-non-array-fallback");
+      fs.mkdirSync(fallbackDir, { recursive: true });
+      fs.copyFileSync(v32DbPath, path.join(fallbackDir, "cc-switch.db"));
+      fs.writeFileSync(
+        path.join(fallbackDir, "settings.json"),
+        JSON.stringify({
+          managedApps: "claude",
+          disabledFeatures: { routing: true },
+          enableLocalProxy: true,
+        }),
+      );
+      const [fbProbe, fbDisc] = await callAdapter(
+        path.join(rootDir, "plugins/cc-switch"),
+        { HOME: tmpHome, USERPROFILE: tmpHome, CC_SWITCH_CONFIG_DIR: fallbackDir },
+        [
+          ["agenthub/probe", {}],
+          ["agenthub/discover", {}],
+        ],
+      );
+      assert.equal("managedApps" in fbProbe.diagnostics.settings, false);
+      assert.equal("disabledFeatures" in fbProbe.diagnostics.settings, false);
+      assert.equal(fbProbe.diagnostics.proxy_reachable, true);
+      assert.ok(v32Requests.length > 0, "Non-array disabledFeatures must not skip proxy probes");
+      assert.ok(
+        fbDisc.sessions
+          .filter((s) => s.id.startsWith("ccswitch_app_"))
+          .every((s) => !s.title.includes("(unmanaged)")),
+      );
+    },
+  );
   console.log("PASS: cc_switch read-only tool plugin fixture tests");
 }
