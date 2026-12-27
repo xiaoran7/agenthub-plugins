@@ -6940,6 +6940,12 @@ rl.on("line", async (line) => {
     'const prompt = pIdx >= 0 ? (args[pIdx + 1] || "") : "";',
     'const rIdx = args.indexOf("--resume");',
     'const resumeId = rIdx >= 0 ? (args[rIdx + 1] || "") : null;',
+    'if (prompt === "IGNORE_TERM") {',
+    '  process.on("SIGTERM", () => process.stdout.write(JSON.stringify({ type: "text", text: "late-timeout-output" }) + "\\n"));',
+    '  fs.writeFileSync(process.env.CCS_PID_FILE, String(process.pid));',
+    '  setTimeout(() => process.exit(1), 6000);',
+    '  return;',
+    '}',
     'if (prompt.includes("SLEEP_FOR_CANCEL")) {',
     '  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "cancel_sess_1" }) + "\\n");',
     '  const timer = setInterval(() => {}, 1000);',
@@ -7592,18 +7598,20 @@ rl.on("line", async (line) => {
   assert.deepEqual(fs.readdirSync(ccsDirectDir), ["config.yaml"]);
 
   // 5g. Bounded CCS_PROMPT_TIMEOUT_MS on hung prompt turns + invalid timeout fallback
+  const ccsPidFile = path.join(tmpHome, "ccs-timeout.pid");
   const ccsTimeoutClient = createAdapterClient(ccsPluginDir, {
     HOME: ccsHome,
     USERPROFILE: ccsHome,
     PATH: ccsPathEnv,
-    CCS_PROMPT_TIMEOUT_MS: "150",
+    CCS_PROMPT_TIMEOUT_MS: "750",
+    CCS_PID_FILE: ccsPidFile,
   });
   try {
     const toNew = await ccsTimeoutClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
     assert.ok(toNew.result?.sessionId?.startsWith("ccs_work__"));
     const toPrompt = await ccsTimeoutClient.rpc("session/prompt", {
       sessionId: toNew.result.sessionId,
-      prompt: [{ text: "SLEEP_FOR_CANCEL" }],
+      prompt: [{ text: process.platform === "win32" ? "SLEEP_FOR_CANCEL" : "IGNORE_TERM" }],
     });
     assert.equal(toPrompt.error?.code, -32000);
     assert.match(toPrompt.error?.message || "", /timed out/i);
@@ -7618,6 +7626,21 @@ rl.on("line", async (line) => {
       prompt: [{ text: "recovered after timeout" }],
     });
     assert.equal(afterTimeoutPrompt.result?.stopReason, "end_turn");
+    if (process.platform !== "win32") {
+      const timedOutPid = Number(fs.readFileSync(ccsPidFile, "utf8"));
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(timedOutPid, 0);
+        } catch (err) {
+          if (err.code === "ESRCH") break;
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.throws(() => process.kill(timedOutPid, 0), { code: "ESRCH" });
+      assert.doesNotMatch(JSON.stringify(ccsTimeoutClient.notifications), /late-timeout-output/);
+    }
   } finally {
     ccsTimeoutClient.close();
   }

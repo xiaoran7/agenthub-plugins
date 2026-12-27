@@ -157,14 +157,14 @@
         {
           "path": "CHANGELOG.md",
           "url": "plugins/ccs/CHANGELOG.md",
-          "sha256": "17d8fc4b2a79d51e21d85b2d7eceb4123573e4bb38a9f03e454ff23fab804b65",
-          "size": 1923
+          "sha256": "3b1cc4b682cfc382e1821afbaa985995a9714aa1041659b69719b5806f4b70b5",
+          "size": 1772
         },
         {
           "path": "adapter.mjs",
           "url": "plugins/ccs/adapter.mjs",
-          "sha256": "a5186bffe93eeb4701428c98984f0dc0e04fda681a69f74c94d2538b933cf5b3",
-          "size": 40289
+          "sha256": "db6c94f18203a4f4670c3db4abe80cb38bce2e34cd488d5ec7e1ac16ebf80105",
+          "size": 39522
         },
         {
           "path": "icon.svg",

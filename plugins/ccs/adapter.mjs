@@ -228,10 +228,6 @@ function inspectCcsBinary() {
   };
 }
 
-function discoverCcsBinary() {
-  return inspectCcsBinary().binary;
-}
-
 function stripYamlComment(line) {
   let inSingle = false;
   let inDouble = false;
@@ -583,6 +579,16 @@ function sendUpdate(sessionId, update) {
 
 const sessionState = new Map();
 
+function stopChild(child) {
+  if (child.killed || child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
+  const timer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }, KILL_GRACE_MS);
+  timer.unref();
+  child.once("close", () => clearTimeout(timer));
+}
+
 function cancelSession(sessionId) {
   const parsed = parseCompositeSessionId(sessionId);
   if (!parsed) return { valid: false, cancelled: false };
@@ -591,22 +597,7 @@ function cancelSession(sessionId) {
     return { valid: true, cancelled: false };
   }
   st.cancelled = true;
-  const child = st.child;
-  try {
-    child.kill("SIGTERM");
-  } catch {
-    // ignore
-  }
-  if (!st.killTimer) {
-    st.killTimer = setTimeout(() => {
-      try {
-        if (!child.killed) child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }, 2000);
-    st.killTimer.unref();
-  }
+  stopChild(st.child);
   return { valid: true, cancelled: true };
 }
 
@@ -758,6 +749,7 @@ function probeCcsBinary(binary) {
     out = spawnSync(probeSpec.command, probeSpec.args, {
       encoding: "utf8",
       timeout: probeTimeoutMs,
+      killSignal: "SIGKILL",
       maxBuffer: 1024 * 1024,
       env: probeEnv,
       ...probeSpec.options,
@@ -833,7 +825,7 @@ function runCcsPrompt(parsedSession, text) {
     err.rpcCode = -32602;
     return Promise.reject(err);
   }
-  if (st?.child && !st.child.killed) {
+  if (st?.child) {
     const err = new Error(`Session "${sessionId}" already has an active prompt in flight.`);
     err.rpcCode = -32000;
     return Promise.reject(err);
@@ -848,7 +840,6 @@ function runCcsPrompt(parsedSession, text) {
       isNew: false,
       child: null,
       cancelled: false,
-      killTimer: null,
     };
     sessionState.set(sessionId, st);
   }
@@ -884,7 +875,7 @@ function runCcsPrompt(parsedSession, text) {
 
     st.child = child;
     st.cancelled = false;
-    st.killTimer = null;
+    let settled = false;
 
     const stderrCollector = createStderrCollector();
     let lastResultError = "";
@@ -896,6 +887,7 @@ function runCcsPrompt(parsedSession, text) {
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
+      if (settled || st.cancelled) return;
       const trimmed = line.trim();
       if (!trimmed.startsWith("{")) return;
       let val;
@@ -971,49 +963,20 @@ function runCcsPrompt(parsedSession, text) {
       }
     });
 
-    let settled = false;
-    let promptTimer = null;
-    let timeoutKillTimer = null;
-
     const cleanup = () => {
-      if (promptTimer) {
-        clearTimeout(promptTimer);
-        promptTimer = null;
-      }
-      if (timeoutKillTimer) {
-        clearTimeout(timeoutKillTimer);
-        timeoutKillTimer = null;
-      }
-      if (st.killTimer) {
-        clearTimeout(st.killTimer);
-        st.killTimer = null;
-      }
+      clearTimeout(promptTimer);
       if (st.child === child) st.child = null;
     };
 
-    promptTimer = setTimeout(() => {
-      promptTimer = null;
+    const promptTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      if (st.killTimer) {
-        clearTimeout(st.killTimer);
-        st.killTimer = null;
+      cleanup();
+      stopChild(child);
+      if (st.cancelled) {
+        resolve({ stopReason: "cancelled" });
+        return;
       }
-      if (st.child === child) st.child = null;
-      try {
-        if (!child.killed) child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      timeoutKillTimer = setTimeout(() => {
-        timeoutKillTimer = null;
-        try {
-          if (!child.killed) child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }, KILL_GRACE_MS);
-      timeoutKillTimer.unref();
       const err = new Error(
         `CCS CLI prompt timed out after ${formatDuration(promptTimeoutMs)}. Run 'ccs' in a terminal to verify your account profile authentication and CLI responsiveness.`,
       );
@@ -1130,7 +1093,6 @@ async function handleRequest(msg) {
           isNew: true,
           child: null,
           cancelled: false,
-          killTimer: null,
         });
         sendResult(id, { sessionId, profile, cwd });
         break;
@@ -1177,7 +1139,6 @@ async function handleRequest(msg) {
             isNew: false,
             child: null,
             cancelled: false,
-            killTimer: null,
           });
         }
         sendResult(id, { sessionId: parsed.sessionId, profile: parsed.profile, cwd });
