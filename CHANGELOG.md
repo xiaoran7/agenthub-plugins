@@ -6,6 +6,10 @@
 
 - **`kimi_cli` (`plugins/kimi-cli`)**: Added zero-dependency Moonshot Kimi CLI (`kimi acp`) ACP proxy plugin (`schema_version: 1`, `session_prefix: "kimi_"`, `aliases: ["kimi", "kimi_code"]`, capabilities `{ launch: true, resume: true, approvals: true, discover: false, history: false, models: false }`) with numeric `protocolVersion: 1` handshake, real upstream session ID preservation, `-32602` malformed session ID rejection, replay-free restart recovery (`session/resume` with replay-suppressed `session/load` fallback), separated `agent_thought_chunk` and `agent_message_chunk` streaming, `session/cancel` forwarding, bidirectional `session/request_permission` bridging, Windows `.cmd` npm shim resolution, and isolated fake-CLI tests in `scripts/validate-plugins.mjs`.
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
