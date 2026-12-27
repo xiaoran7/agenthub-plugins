@@ -747,12 +747,6 @@ async function auditRepo(rootDir) {
   const auditedPlugins = [];
   for (const dirEntry of dirs) {
     const pluginDir = path.join(pluginsRoot, dirEntry.name);
-    try {
-      fs.lstatSync(path.join(pluginDir, "plugin.json"));
-    } catch (err) {
-      if (err && err.code === "ENOENT") continue;
-      throw err;
-    }
     const displayDir = `plugins/${dirEntry.name}`;
     const manifestDisplay = `${displayDir}/plugin.json`;
     const { realPluginDir, regularFiles } = scanPluginDirFiles(pluginDir, displayDir, errors);
@@ -841,22 +835,13 @@ async function runSelfTest() {
   const hasDiag = (errors, needle) => errors.some((e) => e.includes(needle) && e.includes(" - ") && e.includes("Fix:"));
 
   try {
-    // 0. Valid baseline fixture (including a standalone non-manifest dir skipped like build-registry.mjs)
+    // 0. Valid baseline fixture
     const validRepo = path.join(tmpRoot, "valid-repo");
     const mValid = baseManifest();
     writeFixturePlugin(path.join(validRepo, "plugins", "alpha"), mValid);
-    const standaloneDir = path.join(validRepo, "plugins", "standalone-module");
-    fs.mkdirSync(standaloneDir, { recursive: true });
-    fs.writeFileSync(path.join(standaloneDir, "helper.mjs"), "export const ok = true;\n", "utf8");
     buildFixtureRegistry(validRepo, [{ dirName: "alpha", manifest: mValid }]);
     const validRes = await auditRepo(validRepo);
     expect("valid-baseline", validRes.errors.length === 0, validRes.errors.join("; "));
-    const standaloneSingleRes = await auditSinglePluginDir(standaloneDir, validRepo);
-    expect(
-      "standalone-dir-strict-when-explicit",
-      hasDiag(standaloneSingleRes.errors, "plugins/standalone-module/plugin.json:<file>"),
-      standaloneSingleRes.errors.join("; "),
-    );
 
     // 1. Defect Class 1: Duplicate plugin id (case-insensitive across dirs & registry.json)
     const dupRepo = path.join(tmpRoot, "dup-id-repo");
