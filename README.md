@@ -10,11 +10,13 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 
 | Plugin ID | Name | Session Prefix | Capabilities |
 | --- | --- | --- | --- |
+| `copilot_cli` | [GitHub Copilot CLI](plugins/copilot-cli) | `copilot_` | launch, approvals |
 | `dsh_acp` | [DeepSeek Harness (DSH ACP)](plugins/dsh-acp) | `dshacp_` | discover, launch, resume, models, approvals |
 | `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
 | `opencode` | [OpenCode](plugins/opencode) | `opencode_` | discover, launch, resume, models, history, approvals |
+| `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `qoder_` | discover, launch, resume, history, approvals |
 
 > **OpenCode (`opencode`)**: Connects to upstream [`anomalyco/opencode`](https://github.com/anomalyco/opencode) via its native `opencode acp` stdio server. Supports `OPENCODE_BINARY` path overrides, `opencode_cli` alias routing, integer ACP `protocolVersion: 1` translation, ACP-backed session discovery/history/models, and bidirectional `once`/`always`/`reject` permission approvals.
 
