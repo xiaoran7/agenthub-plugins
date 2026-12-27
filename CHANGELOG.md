@@ -5,6 +5,7 @@
 ### Added
 
 - **`openclaw` (`plugins/openclaw`)**：新增零依赖本地 OpenClaw Gateway (`v2026.12.21`) ACP 桥接插件，支持 `agenthub/probe`、基于 `session/list` 的 `agenthub/discover`（离线/缺失优雅降级）、`cwd` 绝对路径归一化、强制空 `mcpServers: []`、脱敏子进程失败错误提示（固定错误类别、退出码与网关检查提示，不回传原始 stderr 或本机路径）、Gateway 断连透传与子进程自动重启恢复、`_meta` 与环境变量会话路由、双向 `session/request_permission` 审批转发及 Windows `.cmd` shim 解析，并在 `scripts/validate-plugins.mjs` 中补齐隔离 Fake-CLI 回归测试。
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
 
 ### Fixed & Improved
 
