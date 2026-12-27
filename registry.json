@@ -117,6 +117,69 @@
       ]
     },
     {
+      "id": "magpie",
+      "name": "Magpie",
+      "display_name": "Magpie Gateway",
+      "version": "1.0.0",
+      "category": "gateway",
+      "description": "Official read-only Magpie gateway ACP plugin for health probing, model catalog discovery, capability tiering, and route metadata.",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/magpie",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "magpie_",
+      "icon": "icon.svg",
+      "aliases": [
+        "magpie_gateway",
+        "magpie-gateway"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": false,
+        "resume": false,
+        "models": true,
+        "history": false,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "node"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/magpie/adapter.mjs",
+          "sha256": "5c98169827b3510dd436c6e196d8d4105d73a8450f0e49bd0bad275d632fe0d3",
+          "size": 15325
+        },
+        {
+          "path": "http-client.mjs",
+          "url": "plugins/magpie/http-client.mjs",
+          "sha256": "60c0ff40189b0d47a694097e70ec21c1c1759db4955bfeac5e1c3be33c76007b",
+          "size": 10744
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/magpie/icon.svg",
+          "sha256": "6b620920abb76f2feb5d47b9a1bcae5f9efdd927b2f993de13edb76a5cc0e6b2",
+          "size": 457
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/magpie/plugin.json",
+          "sha256": "153668530a6e57b631060728a8d80fb674f19adf8244a1843a9764e462e468d0",
+          "size": 862
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",
