@@ -401,8 +401,10 @@ const newIds = (process.env.FAKE_KIMI_NEW_IDS || "")
 let newIdIdx = 0;
 
 function readState() {
-  if (!statePath || !fs.existsSync(statePath)) return { sessions: {}, cancelled: [] };
-  return JSON.parse(fs.readFileSync(statePath, "utf8"));
+  if (!statePath || !fs.existsSync(statePath)) return { sessions: {}, cancelled: [], methods: [] };
+  const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  if (!Array.isArray(parsed.methods)) parsed.methods = [];
+  return parsed;
 }
 
 function writeState(state) {
@@ -431,6 +433,12 @@ rl.on("line", (line) => {
       waiter.resolve(msg);
     }
     return;
+  }
+
+  if (msg.method) {
+    const st = readState();
+    st.methods.push(msg.method);
+    writeState(st);
   }
 
   if (msg.method === "session/cancel") {
@@ -688,6 +696,18 @@ rl.on("line", (line) => {
       },
       notify(method, params = {}) {
         child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+      },
+      rpcAndNotify(method, params = {}, notifyMethod, notifyParams = {}) {
+        return new Promise((resolve) => {
+          const id = nextId++;
+          pending.set(id, { resolve });
+          const batch =
+            JSON.stringify({ jsonrpc: "2.0", id, method, params }) +
+            "\n" +
+            JSON.stringify({ jsonrpc: "2.0", method: notifyMethod, params: notifyParams }) +
+            "\n";
+          child.stdin.write(batch);
+        });
       },
       close() {
         child.kill();
@@ -1072,6 +1092,62 @@ rl.on("line", (line) => {
     assert.equal(opaqueStateFinal.sessions.kimi_demo01.turns.length, 3);
   } finally {
     kimiOpaque3.close();
+  }
+
+  // 4f. Immediate session/cancel written in the same chunk as session/prompt must not dispatch prompt to child
+  const immediateCancelStatePath = path.join(tmpHome, "fake-kimi-immediate-cancel-state.json");
+  const kimiImmediateCancel = startInteractiveAdapter(kimiPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    KIMI_BINARY: fakeKimiBin,
+    FAKE_KIMI_STATE: immediateCancelStatePath,
+    FAKE_KIMI_MODE: "resume",
+    FAKE_KIMI_NEW_IDS: "cancel-race-01",
+  });
+  try {
+    const newRace = await kimiImmediateCancel.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+    assert.equal(newRace.result.sessionId, "kimi_cancel-race-01");
+
+    kimiImmediateCancel.clearUpdates();
+    const cancelledRes = await kimiImmediateCancel.rpcAndNotify(
+      "session/prompt",
+      { sessionId: "kimi_cancel-race-01", prompt: [{ text: "must-not-execute" }] },
+      "session/cancel",
+      { sessionId: "kimi_cancel-race-01" },
+    );
+    assert.equal(cancelledRes.result?.stopReason, "cancelled");
+    assert.equal(kimiImmediateCancel.updates.length, 0);
+
+    const stateAfterImmediateCancel = JSON.parse(fs.readFileSync(immediateCancelStatePath, "utf8"));
+    assert.equal(
+      stateAfterImmediateCancel.methods.filter((m) => m === "session/prompt").length,
+      0,
+      "Child process must receive 0 session/prompt calls when cancelled before dispatch",
+    );
+    assert.equal(stateAfterImmediateCancel.sessions["cancel-race-01"].turns.length, 0);
+
+    // Next turn on the same session must execute normally
+    kimiImmediateCancel.clearUpdates();
+    const nextTurnRes = await kimiImmediateCancel.rpc("session/prompt", {
+      sessionId: "kimi_cancel-race-01",
+      prompt: [{ text: "after-immediate-cancel" }],
+    });
+    assert.equal(nextTurnRes.result?.stopReason, "end_turn");
+    assert.equal(kimiImmediateCancel.updates.length, 2);
+    assert.equal(kimiImmediateCancel.updates[0].sessionId, "kimi_cancel-race-01");
+    assert.equal(kimiImmediateCancel.updates[0].update.content.text, "thought-1:after-immediate-cancel");
+    assert.equal(kimiImmediateCancel.updates[1].sessionId, "kimi_cancel-race-01");
+    assert.equal(kimiImmediateCancel.updates[1].update.content.text, "answer-1:after-immediate-cancel");
+
+    const stateAfterNextTurn = JSON.parse(fs.readFileSync(immediateCancelStatePath, "utf8"));
+    assert.equal(
+      stateAfterNextTurn.methods.filter((m) => m === "session/prompt").length,
+      1,
+      "Child process must receive exactly 1 session/prompt call after the next normal turn",
+    );
+    assert.equal(stateAfterNextTurn.sessions["cancel-race-01"].turns.length, 1);
+  } finally {
+    kimiImmediateCancel.close();
   }
   console.log("PASS: kimi_cli ACP plugin fixture test");
 

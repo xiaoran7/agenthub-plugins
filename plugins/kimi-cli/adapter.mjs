@@ -145,6 +145,42 @@ let permSeq = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
 const suppressedLoadSessions = new Map();
+const activePromptTurns = new Map();
+
+function registerPromptTurn(nativeId) {
+  const turn = { cancelled: false, dispatched: false };
+  let turns = activePromptTurns.get(nativeId);
+  if (!turns) {
+    turns = new Set();
+    activePromptTurns.set(nativeId, turns);
+  }
+  turns.add(turn);
+  return turn;
+}
+
+function unregisterPromptTurn(nativeId, turn) {
+  const turns = activePromptTurns.get(nativeId);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    activePromptTurns.delete(nativeId);
+  }
+}
+
+function cancelPromptTurns(nativeId) {
+  const turns = activePromptTurns.get(nativeId);
+  if (!turns || turns.size === 0) {
+    return { shouldForward: true };
+  }
+  let hasDispatched = false;
+  for (const turn of turns) {
+    turn.cancelled = true;
+    if (turn.dispatched) {
+      hasDispatched = true;
+    }
+  }
+  return { shouldForward: hasDispatched };
+}
 
 function resetChildState(errMessage) {
   for (const [, pending] of childPending.entries()) {
@@ -364,10 +400,28 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid sessionId");
           break;
         }
-        await ensureChildInit();
-        const nextParams = { ...params, sessionId: nativeId };
-        const res = await childRequest("session/prompt", nextParams);
-        sendResult(id, res);
+        const turn = registerPromptTurn(nativeId);
+        try {
+          try {
+            await ensureChildInit();
+          } catch (initErr) {
+            if (turn.cancelled) {
+              sendResult(id, { stopReason: "cancelled" });
+              break;
+            }
+            throw initErr;
+          }
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          turn.dispatched = true;
+          const nextParams = { ...params, sessionId: nativeId };
+          const res = await childRequest("session/prompt", nextParams);
+          sendResult(id, res);
+        } finally {
+          unregisterPromptTurn(nativeId, turn);
+        }
         break;
       }
       default: {
@@ -415,7 +469,8 @@ if (isMain) {
         }
         return;
       }
-      if (childProc && !childProc.killed) {
+      const { shouldForward } = cancelPromptTurns(nativeId);
+      if (shouldForward && childProc && !childProc.killed) {
         const nextParams = { ...(msg.params || {}), sessionId: nativeId };
         childProc.stdin.write(
           JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
