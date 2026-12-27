@@ -6,6 +6,10 @@
 
 - **`cc_switch` (`plugins/cc-switch`)**: Added a zero-dependency, read-only `category: "tool"` diagnostic plugin for desktop CC Switch (`farion1231/cc-switch` `v4.0.63`, session prefix `ccswitch_`, strictly distinct from `kaitranntt/ccs`). Opens `cc-switch.db` read-only (`{ readOnly: true }` + `PRAGMA query_only = ON`) querying only non-secret metadata columns, parses `settings.json` through a strict non-secret allowlist, probes local loopback proxies (`127.0.0.1`, `::1`, `localhost`) via `GET /health` and `GET /status` without an `Origin` header (1500ms timeout), rejects unsupported agent methods with `-32601`, and adds isolated validation fixtures in `scripts/validate-plugins.mjs`.
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
