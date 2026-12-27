@@ -565,8 +565,27 @@ function sendError(id, code, message) {
 
 const sessionProcesses = new Map();
 const sessionCwds = new Map();
+const activePrompts = new Map();
 const allProcesses = new Set();
 const hostPermissions = new Map();
+
+function registerActivePrompt(nativeId) {
+  const turn = { cancelled: false, dispatched: false };
+  let turns = activePrompts.get(nativeId);
+  if (!turns) {
+    turns = new Set();
+    activePrompts.set(nativeId, turns);
+  }
+  turns.add(turn);
+  return turn;
+}
+
+function unregisterActivePrompt(nativeId, turn) {
+  const turns = activePrompts.get(nativeId);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) activePrompts.delete(nativeId);
+}
 
 function spawnAuggieProcess(cwd) {
   const bin = discoverAuggieBinary();
@@ -859,31 +878,64 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid sessionId");
           break;
         }
-        let ctx = sessionProcesses.get(nativeId);
-        const requestedCwd = params?.cwd ? path.resolve(String(params.cwd)) : null;
-        if (!ctx || !ctx.isAlive() || (requestedCwd && ctx.cwd !== requestedCwd)) {
-          const fallbackCwd =
-            requestedCwd ||
-            sessionCwds.get(nativeId) ||
-            findSessionCwd(nativeId) ||
-            process.cwd();
-          const nextCtx = await createInitializedProcess(fallbackCwd);
-          try {
-            await nextCtx.request("session/load", {
-              sessionId: nativeId,
-              cwd: nextCtx.cwd,
-              mcpServers: Array.isArray(params?.mcpServers) ? params.mcpServers : [],
-            });
-          } catch (err) {
-            if (nextCtx.sessionIds.size === 0) nextCtx.kill();
-            throw err;
+        const turn = registerActivePrompt(nativeId);
+        try {
+          let ctx = sessionProcesses.get(nativeId);
+          const requestedCwd = params?.cwd ? path.resolve(String(params.cwd)) : null;
+          if (!ctx || !ctx.isAlive() || (requestedCwd && ctx.cwd !== requestedCwd)) {
+            const fallbackCwd =
+              requestedCwd ||
+              sessionCwds.get(nativeId) ||
+              findSessionCwd(nativeId) ||
+              process.cwd();
+            let nextCtx;
+            try {
+              nextCtx = await createInitializedProcess(fallbackCwd);
+            } catch (err) {
+              if (turn.cancelled) {
+                sendResult(id, { stopReason: "cancelled" });
+                break;
+              }
+              throw err;
+            }
+            if (turn.cancelled) {
+              if (nextCtx.sessionIds.size === 0) nextCtx.kill();
+              sendResult(id, { stopReason: "cancelled" });
+              break;
+            }
+            try {
+              await nextCtx.request("session/load", {
+                sessionId: nativeId,
+                cwd: nextCtx.cwd,
+                mcpServers: Array.isArray(params?.mcpServers) ? params.mcpServers : [],
+              });
+            } catch (err) {
+              if (nextCtx.sessionIds.size === 0) nextCtx.kill();
+              if (turn.cancelled) {
+                sendResult(id, { stopReason: "cancelled" });
+                break;
+              }
+              throw err;
+            }
+            if (turn.cancelled) {
+              if (nextCtx.sessionIds.size === 0) nextCtx.kill();
+              sendResult(id, { stopReason: "cancelled" });
+              break;
+            }
+            bindSessionToProcess(nativeId, nextCtx);
+            ctx = nextCtx;
           }
-          bindSessionToProcess(nativeId, nextCtx);
-          ctx = nextCtx;
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          turn.dispatched = true;
+          const nextParams = { ...params, sessionId: nativeId };
+          const res = await ctx.request("session/prompt", nextParams);
+          sendResult(id, res);
+        } finally {
+          unregisterActivePrompt(nativeId, turn);
         }
-        const nextParams = { ...params, sessionId: nativeId };
-        const res = await ctx.request("session/prompt", nextParams);
-        sendResult(id, res);
         break;
       }
       default: {
@@ -902,6 +954,7 @@ function shutdownChildren() {
   allProcesses.clear();
   sessionProcesses.clear();
   sessionCwds.clear();
+  activePrompts.clear();
   hostPermissions.clear();
 }
 
@@ -948,6 +1001,14 @@ if (isMain) {
         if (msg.id !== undefined) sendError(msg.id, -32602, "Invalid sessionId");
         return;
       }
+      let cancelledPreparing = false;
+      const turns = activePrompts.get(nativeId);
+      if (turns) {
+        for (const turn of turns) {
+          turn.cancelled = true;
+          if (!turn.dispatched) cancelledPreparing = true;
+        }
+      }
       const ctx = sessionProcesses.get(nativeId);
       const forwarded = Boolean(ctx && ctx.isAlive());
       if (forwarded) {
@@ -962,7 +1023,7 @@ if (isMain) {
         }
       }
       if (msg.id !== undefined) {
-        sendResult(msg.id, { cancelled: forwarded });
+        sendResult(msg.id, { cancelled: forwarded || cancelledPreparing });
       }
       return;
     }

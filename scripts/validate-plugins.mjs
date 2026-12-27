@@ -551,7 +551,8 @@ try {
   const fakeAuggieJs = path.join(fakeBinDir, "fake-auggie.mjs");
   fs.writeFileSync(
     fakeAuggieJs,
-    `import readline from "node:readline";
+    `import fs from "node:fs";
+import readline from "node:readline";
 
 const argv = process.argv.slice(2);
 if (argv.includes("--version")) {
@@ -593,6 +594,15 @@ let turnCount = 0;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+function logEvent(event, extra = {}) {
+  const logPath = process.env.FAKE_AUGGIE_LOG;
+  if (!logPath) return;
+  fs.appendFileSync(
+    logPath,
+    JSON.stringify({ pid: process.pid, workspaceRoot, event, ...extra }) + "\\n",
+  );
 }
 
 function askPermission(sessionId, title, options) {
@@ -656,6 +666,16 @@ rl.on("line", async (line) => {
 
   if (msg.method === "session/load") {
     const sid = String(msg.params?.sessionId || "");
+    logEvent("session/load", { sessionId: sid });
+    if (
+      process.env.FAKE_AUGGIE_DELAY_LOAD_DIR &&
+      workspaceRoot === process.env.FAKE_AUGGIE_DELAY_LOAD_DIR &&
+      process.env.FAKE_AUGGIE_RELEASE_LOAD_FILE
+    ) {
+      while (!fs.existsSync(process.env.FAKE_AUGGIE_RELEASE_LOAD_FILE)) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
     if (workspaceRoot.endsWith("repo-fail-load")) {
       send({
         jsonrpc: "2.0",
@@ -671,6 +691,7 @@ rl.on("line", async (line) => {
 
   if (msg.method === "session/cancel") {
     const sid = String(msg.params?.sessionId || "");
+    logEvent("session/cancel", { sessionId: sid });
     const active = pendingPrompts.get(sid);
     if (active) {
       clearTimeout(active.timer);
@@ -682,6 +703,7 @@ rl.on("line", async (line) => {
 
   if (msg.method === "session/prompt") {
     const sid = String(msg.params?.sessionId || "");
+    logEvent("session/prompt", { sessionId: sid });
     if (!loadedSessions.has(sid)) {
       send({
         jsonrpc: "2.0",
@@ -1103,6 +1125,106 @@ rl.on("line", async (line) => {
       "Prompt after child exit must reload session on a fresh child PID",
     );
     console.log("PASS: augment_code session reload (cwd switch, child exit & load failure) tests");
+
+    // Augment Test 7: session/cancel during delayed preparation (cwd switch awaiting session/load)
+    const repoDelayed = path.join(tmpHome, "repo-delayed-load");
+    fs.mkdirSync(repoDelayed, { recursive: true });
+    const augEventLog = path.join(tmpHome, "fake-auggie-events.jsonl");
+    const releaseLoadFile = path.join(tmpHome, "release-load.flag");
+    const readEvents = () => {
+      if (!fs.existsSync(augEventLog)) return [];
+      return fs
+        .readFileSync(augEventLog, "utf8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    };
+    const waitForEvent = async (predicate, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const found = readEvents().find(predicate);
+        if (found) return found;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error("Timed out waiting for fake-auggie event");
+    };
+
+    const delayedSess = startAdapterSession(augPluginDir, {
+      ...augBaseEnv,
+      FAKE_AUGGIE_LOG: augEventLog,
+      FAKE_AUGGIE_DELAY_LOAD_DIR: path.resolve(repoDelayed),
+      FAKE_AUGGIE_RELEASE_LOAD_FILE: releaseLoadFile,
+    });
+    try {
+      await delayedSess.rpc("initialize", { protocolVersion: 1 });
+      const created = await delayedSess.rpc("session/new", { cwd: repoA, mcpServers: [] });
+      const initialTurn = await delayedSess.rpc("session/prompt", {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "warm up repoA" }],
+      });
+      assert.equal(initialTurn.stopReason, "end_turn");
+      assert.equal(initialTurn.workspaceRoot, path.resolve(repoA));
+
+      // Trigger cwd switch whose new child pauses in session/load
+      const cancelledPromptPromise = delayedSess.rpc("session/prompt", {
+        sessionId: created.sessionId,
+        cwd: repoDelayed,
+        prompt: [{ type: "text", text: "must not execute after cancel" }],
+      });
+
+      const loadEvt = await waitForEvent(
+        (e) => e.event === "session/load" && e.workspaceRoot === path.resolve(repoDelayed),
+      );
+      const delayedPid = loadEvt.pid;
+      assert.notEqual(delayedPid, initialTurn.pid);
+
+      // Cancel while new child is still in session/load (session still bound to old child)
+      delayedSess.notify("session/cancel", { sessionId: created.sessionId });
+      await waitForEvent((e) => e.event === "session/cancel" && e.pid === initialTurn.pid);
+
+      // Release delayed session/load on the new child
+      fs.writeFileSync(releaseLoadFile, "go\n");
+
+      const cancelledRes = await cancelledPromptPromise;
+      assert.equal(
+        cancelledRes.stopReason,
+        "cancelled",
+        "Prompt cancelled during preparation must return stopReason=cancelled",
+      );
+      assert.equal(
+        await waitForPidExit(delayedPid),
+        true,
+        "Prepared child for cancelled turn must be terminated",
+      );
+
+      const promptsOnCancelledChild = readEvents().filter(
+        (e) => e.event === "session/prompt" && e.pid === delayedPid,
+      );
+      assert.equal(
+        promptsOnCancelledChild.length,
+        0,
+        "Cancelled turn must dispatch 0 session/prompt requests to prepared child",
+      );
+
+      // Next turn must complete normally
+      const nextTurn = await delayedSess.rpc("session/prompt", {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "next turn after prep cancel" }],
+      });
+      assert.equal(nextTurn.stopReason, "end_turn");
+      assert.equal(nextTurn.pid, initialTurn.pid);
+
+      const switchedAfterCancel = await delayedSess.rpc("session/prompt", {
+        sessionId: created.sessionId,
+        cwd: repoDelayed,
+        prompt: [{ type: "text", text: "subsequent switch succeeds" }],
+      });
+      assert.equal(switchedAfterCancel.stopReason, "end_turn");
+      assert.equal(switchedAfterCancel.workspaceRoot, path.resolve(repoDelayed));
+      console.log("PASS: augment_code preparation-phase cancellation test");
+    } finally {
+      delayedSess.close();
+    }
   } finally {
     augSess.close();
   }
