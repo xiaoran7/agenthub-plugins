@@ -748,6 +748,11 @@ async function cancelSession(nativeId) {
 
   turn.cancelled = true;
 
+  if (!turn.dispatched) {
+    settleActiveTurn(session, { stopReason: "cancelled" });
+    return true;
+  }
+
   const graceMs = getCancelGraceMs();
   if (!turn.cancelEscalationTimer) {
     turn.cancelEscalationTimer = setTimeout(() => {
@@ -925,8 +930,6 @@ async function handleRequest(msg) {
           session.autonomyLevel = mapPermissionModeToAutonomyLevel(meta.permissionMode);
         }
 
-        await ensureSessionLoaded(session);
-
         if (session.activeTurn) {
           sendError(id, -32006, "Another prompt is already active for this session");
           break;
@@ -937,19 +940,52 @@ async function handleRequest(msg) {
           .filter(Boolean)
           .join("\n");
 
+        let turn;
         const turnPromise = new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
-            settleActiveTurn(session, null, new RpcError(-32000, "Factory Droid prompt timeout"));
+            if (session.activeTurn === turn) {
+              settleActiveTurn(session, null, new RpcError(-32000, "Factory Droid prompt timeout"));
+            }
           }, DEFAULT_PROMPT_TIMEOUT_MS);
-          session.activeTurn = {
+          turn = {
             resolve,
             reject,
             timer,
             cancelled: false,
+            dispatched: false,
             cancelEscalationTimer: null,
           };
+          session.activeTurn = turn;
         });
 
+        try {
+          await ensureSessionLoaded(session);
+        } catch (err) {
+          if (turn.cancelled) {
+            if (session.activeTurn === turn) {
+              settleActiveTurn(session, { stopReason: "cancelled" });
+            }
+            const outcome = await turnPromise;
+            sendResult(id, outcome);
+            break;
+          }
+          if (session.activeTurn === turn) {
+            settleActiveTurn(session, null, err);
+          }
+          await turnPromise;
+          break;
+        }
+
+        if (turn.cancelled) {
+          if (session.activeTurn === turn) {
+            settleActiveTurn(session, { stopReason: "cancelled" });
+          }
+          const outcome = await turnPromise;
+          sendResult(id, outcome);
+          break;
+        }
+
+        turn.dispatched = true;
         try {
           await droidRequest(session, "droid.add_user_message", {
             sessionId: session.nativeId,
@@ -957,10 +993,12 @@ async function handleRequest(msg) {
             ...(session.model ? { modelId: session.model } : {}),
           });
         } catch (err) {
-          if (err?.code === -32800 && session.activeTurn?.cancelled) {
-            settleActiveTurn(session, { stopReason: "cancelled" });
-          } else {
-            settleActiveTurn(session, null, err);
+          if (session.activeTurn === turn) {
+            if (err?.code === -32800 && turn.cancelled) {
+              settleActiveTurn(session, { stopReason: "cancelled" });
+            } else {
+              settleActiveTurn(session, null, err);
+            }
           }
         }
 

@@ -698,6 +698,14 @@ process.stdin.on("data", (chunk) => {
     const notify = (method, params = {}) => {
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
     };
+    const rpcAndNotifyBatch = (rpcMethod, rpcParams, notifyMethod, notifyParams) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        const line1 = JSON.stringify({ jsonrpc: "2.0", id, method: rpcMethod, params: rpcParams });
+        const line2 = JSON.stringify({ jsonrpc: "2.0", method: notifyMethod, params: notifyParams });
+        child.stdin.write(line1 + "\n" + line2 + "\n");
+      });
     const close = () => {
       try {
         child.kill();
@@ -705,7 +713,7 @@ process.stdin.on("data", (chunk) => {
         // ignore
       }
     };
-    return { rpc, notify, notifications, close };
+    return { rpc, notify, rpcAndNotifyBatch, notifications, close };
   }
 
   const droidDir = path.join(rootDir, "plugins/factory-droid");
@@ -835,15 +843,86 @@ process.stdin.on("data", (chunk) => {
       assert.equal(errRes.error?.code, code);
     }
 
-    // Cancellation via droid.interrupt_session (-32800)
+    // Same-batch immediate cancellation (session/prompt + notification session/cancel in one stdin.write)
+    const loggedBeforeBatchCancel = fs
+      .readFileSync(fakeDroidLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean).length;
+    const immediateCancelRes = await client.rpcAndNotifyBatch(
+      "session/prompt",
+      {
+        sessionId: "droid_fd_sess_001",
+        prompt: [{ text: "turn2_must_not_dispatch" }],
+      },
+      "session/cancel",
+      { sessionId: "droid_fd_sess_001" },
+    );
+    assert.equal(immediateCancelRes.result?.stopReason, "cancelled");
+    await new Promise((r) => setTimeout(r, 40));
+    const loggedAfterBatchCancel = fs
+      .readFileSync(fakeDroidLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .slice(loggedBeforeBatchCancel)
+      .map((l) => JSON.parse(l));
+    assert.equal(
+      loggedAfterBatchCancel.some((e) => e.method === "droid.add_user_message"),
+      false,
+      "Same-batch immediate cancel must not dispatch droid.add_user_message to CLI",
+    );
+    assert.equal(
+      loggedAfterBatchCancel.some((e) => e.method === "droid.interrupt_session"),
+      false,
+      "Same-batch immediate cancel must not send droid.interrupt_session when nothing was dispatched",
+    );
+
+    // Subsequent normal turn after same-batch cancel still works on the same session
+    const postBatchCancelTurn = await client.rpc("session/prompt", {
+      sessionId: "droid_fd_sess_001",
+      prompt: [{ text: "turn2" }],
+    });
+    assert.equal(postBatchCancelTurn.result?.stopReason, "end_turn");
+
+    // In-flight cancellation via droid.interrupt_session (-32800)
+    const loggedBeforeInflightCancel = fs
+      .readFileSync(fakeDroidLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean).length;
     const cancelRpcPrompt = client.rpc("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "slow_cancel_rpc" }],
     });
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 75));
     client.notify("session/cancel", { sessionId: "droid_fd_sess_001" });
     const cancelRpcRes = await cancelRpcPrompt;
     assert.equal(cancelRpcRes.result?.stopReason, "cancelled");
+    const loggedAfterInflightCancel = fs
+      .readFileSync(fakeDroidLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .slice(loggedBeforeInflightCancel)
+      .map((l) => JSON.parse(l));
+    assert.ok(
+      loggedAfterInflightCancel.some(
+        (e) => e.method === "droid.add_user_message" && e.params?.text === "slow_cancel_rpc",
+      ),
+      "In-flight cancel test must have dispatched droid.add_user_message",
+    );
+    assert.ok(
+      loggedAfterInflightCancel.some((e) => e.method === "droid.interrupt_session"),
+      "In-flight cancel must forward droid.interrupt_session to CLI",
+    );
+
+    // Subsequent normal turn after in-flight cancel still works on the same session
+    const postInflightCancelTurn = await client.rpc("session/prompt", {
+      sessionId: "droid_fd_sess_001",
+      prompt: [{ text: "turn2" }],
+    });
+    assert.equal(postInflightCancelTurn.result?.stopReason, "end_turn");
 
     // Cancellation escalation to SIGTERM when child ignores droid.interrupt_session
     const cancelTermPrompt = client.rpc("session/prompt", {
