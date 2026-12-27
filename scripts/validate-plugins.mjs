@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -376,6 +377,307 @@ try {
     assert.notEqual(gLoadSymlink.result?.cwd, "/canary/outside/cwd");
   }
   console.log("PASS: grok_build ACP plugin fixture test");
+
+  // 2c. Grok Build async tail history regression tests
+  const { readTailLines } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
+  );
+  const fullFileTail = (filePath, maxLines = 600) =>
+    fs.readFileSync(filePath, "utf8").split(/\r?\n/).filter(Boolean).slice(-maxLines);
+
+  const tailGrokHome = path.join(tmpHome, ".grok-tail-test");
+  const createGrokSession = (sessionId, updatesContent) => {
+    const sessDir = path.join(tailGrokHome, "sessions", "grp1", sessionId);
+    fs.mkdirSync(sessDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessDir, "summary.json"),
+      JSON.stringify({
+        info: { id: sessionId, cwd: "/tmp/grokproj" },
+        generated_title: sessionId,
+        current_model_id: "grok-3-developer",
+        last_active_at: "2026-11-20T00:00:00.000Z",
+      }),
+    );
+    const updatesPath = path.join(sessDir, "updates.jsonl");
+    fs.writeFileSync(updatesPath, updatesContent);
+    return updatesPath;
+  };
+
+  // Empty (0-byte) and blank-only files
+  const emptyUpdates = createGrokSession("s_tail_empty", "");
+  const blankUpdates = createGrokSession("s_tail_blank", "\n\n\r\n\r\n\n");
+  assert.deepEqual(await readTailLines(emptyUpdates, 600), []);
+  assert.deepEqual(await readTailLines(blankUpdates, 600), []);
+
+  // Under 600 lines without trailing newline (offset-0 first line intact across multiple chunks)
+  const underLines = [
+    JSON.stringify({ type: "user", text: "first line at offset zero" }),
+    JSON.stringify({ type: "text", data: "part 1 " }),
+    JSON.stringify({ type: "text", data: "part 2" }),
+    JSON.stringify({ type: "end" }),
+  ];
+  const underUpdates = createGrokSession("s_tail_under", underLines.join("\n"));
+  assert.deepEqual(await readTailLines(underUpdates, 600), fullFileTail(underUpdates, 600));
+  assert.deepEqual(await readTailLines(underUpdates, 600, 16), fullFileTail(underUpdates, 600));
+
+  // Over 600 lines with mixed CRLF endings and blank lines
+  const overRawParts = [];
+  for (let i = 1; i <= 750; i += 1) {
+    const sep = i % 2 === 0 ? "\r\n" : "\n";
+    if (i % 5 === 0) overRawParts.push(sep);
+    if (i % 3 === 1) {
+      overRawParts.push(JSON.stringify({ type: "user", text: `u_${i}` }) + sep);
+    } else if (i % 3 === 2) {
+      overRawParts.push(JSON.stringify({ type: "text", data: `a_${i}` }) + sep);
+    } else {
+      overRawParts.push(JSON.stringify({ type: "end" }) + sep);
+    }
+  }
+  const overUpdates = createGrokSession("s_tail_over", overRawParts.join(""));
+  const overTail = await readTailLines(overUpdates, 600);
+  const overExpected = fullFileTail(overUpdates, 600);
+  assert.equal(overTail.length, 600);
+  assert.deepEqual(overTail, overExpected);
+
+  // Single line exceeding 64 KiB
+  const hugePayload = "L".repeat(90 * 1024);
+  const hugeUpdates = createGrokSession(
+    "s_tail_huge_line",
+    [
+      JSON.stringify({ type: "user", text: "before huge" }),
+      JSON.stringify({ type: "user", text: hugePayload }),
+      JSON.stringify({ type: "text", data: "after huge" }),
+      JSON.stringify({ type: "end" }),
+    ].join("\n") + "\n",
+  );
+  assert.deepEqual(await readTailLines(hugeUpdates, 600), fullFileTail(hugeUpdates, 600));
+
+  // Multi-byte UTF-8 characters spanning a 64 KiB chunk boundary
+  const chunkBytes = 64 * 1024;
+  const tailAfterBoundary = JSON.stringify({ type: "text", data: "tail-end" }) + "\n" + JSON.stringify({ type: "end" }) + "\n";
+  const tailAfterBytes = Buffer.byteLength(tailAfterBoundary, "utf8");
+  const utf8Marker = "边界测试🚀中文";
+  const utf8LinePrefix = '{"type":"user","text":"';
+  const utf8LineSuffix = '"}\n';
+  // Place the 4-byte emoji / 3-byte CJK bytes directly across fileSize - 65536
+  const fillerAfterMarkerLen = chunkBytes - tailAfterBytes - Buffer.byteLength(utf8LineSuffix, "utf8") - 5;
+  assert.ok(fillerAfterMarkerLen > 0);
+  const utf8Line = `${utf8LinePrefix}${"p".repeat(1024)}${utf8Marker}${"q".repeat(fillerAfterMarkerLen)}${utf8LineSuffix}`;
+  const utf8PrefixLine = JSON.stringify({ type: "user", text: "prefix-before-utf8" }) + "\n";
+  const utf8Updates = createGrokSession("s_tail_utf8", utf8PrefixLine + utf8Line + tailAfterBoundary);
+  const utf8FileSize = fs.statSync(utf8Updates).size;
+  const utf8BoundaryOffset = utf8FileSize - chunkBytes;
+  const utf8FullBuf = fs.readFileSync(utf8Updates);
+  const markerOffset = utf8FullBuf.indexOf(Buffer.from(utf8Marker, "utf8"));
+  assert.ok(
+    utf8BoundaryOffset > markerOffset && utf8BoundaryOffset < markerOffset + Buffer.byteLength(utf8Marker, "utf8"),
+    "UTF-8 marker must straddle the 64 KiB chunk boundary",
+  );
+  const utf8Tail = await readTailLines(utf8Updates, 600);
+  assert.deepEqual(utf8Tail, fullFileTail(utf8Updates, 600));
+  assert.ok(utf8Tail.some((l) => l.includes(utf8Marker)));
+  assert.ok(!utf8Tail.some((l) => l.includes("\uFFFD")));
+
+  // End-to-end agenthub/history parity checks
+  const [histEmpty, histBlank, histUnder, histOver, histHuge, histUtf8] = await callAdapter(
+    path.join(rootDir, "plugins/grok-build"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: tailGrokHome },
+    [
+      ["agenthub/history", { sessionId: "grok_s_tail_empty" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_blank" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_under" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_over" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_huge_line" }],
+      ["agenthub/history", { sessionId: "grok_s_tail_utf8" }],
+    ],
+  );
+  assert.deepEqual(histEmpty.items, []);
+  assert.deepEqual(histBlank.items, []);
+  assert.deepEqual(histUnder.items, [
+    { id: "grok_hist_1", type: "userMessage", text: "first line at offset zero" },
+    { id: "grok_hist_2", type: "agentMessage", text: "part 1 part 2" },
+  ]);
+  assert.equal(histOver.items.length, 400);
+  assert.equal(histOver.items[0].id, "grok_hist_1");
+  assert.equal(histOver.items[0].text, "u_151");
+  assert.equal(histOver.items[histOver.items.length - 1].id, "grok_hist_400");
+  assert.equal(histOver.items[histOver.items.length - 1].text, "a_749");
+  assert.equal(histHuge.items.length, 3);
+  assert.equal(histHuge.items[1].text, hugePayload);
+  assert.equal(histUtf8.items.length, 3);
+  assert.ok(histUtf8.items[1].text.includes(utf8Marker));
+  assert.ok(!histUtf8.items[1].text.includes("\uFFFD"));
+
+  // Bounded tail read, handle close in finally, and bytesRead === 0 truncation handling
+  const largeLines = [];
+  for (let i = 1; i <= 40000; i += 1) {
+    largeLines.push(JSON.stringify({ type: "text", data: `line-${i}-${"z".repeat(70)}` }));
+  }
+  const largeUpdates = createGrokSession("s_tail_large", largeLines.join("\n") + "\n");
+  const largeSize = fs.statSync(largeUpdates).size;
+  assert.ok(largeSize > 3 * 1024 * 1024);
+
+  const origOpen = fsp.open;
+  let totalBytesRead = 0;
+  let closedHandles = 0;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origRead = handle.read.bind(handle);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (...readArgs) => {
+      const res = await origRead(...readArgs);
+      totalBytesRead += res.bytesRead;
+      return res;
+    };
+    handle.close = async () => {
+      closedHandles += 1;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const largeTail = await readTailLines(largeUpdates, 600);
+    assert.equal(largeTail.length, 600);
+    assert.deepEqual(largeTail, fullFileTail(largeUpdates, 600));
+    assert.ok(
+      totalBytesRead <= 256 * 1024,
+      `Expected bounded tail read (<= 256 KiB), but read ${totalBytesRead} bytes of ${largeSize}`,
+    );
+    assert.equal(closedHandles, 1);
+  } finally {
+    fsp.open = origOpen;
+  }
+
+  // Simulated concurrent truncation (bytesRead === 0)
+  let truncClosed = false;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (buf) => ({ bytesRead: 0, buffer: buf });
+    handle.close = async () => {
+      truncClosed = true;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const truncTail = await readTailLines(underUpdates, 600);
+    assert.deepEqual(truncTail, []);
+    assert.equal(truncClosed, true);
+  } finally {
+    fsp.open = origOpen;
+  }
+
+  // Non-zero short reads (max 33 bytes per read, chunkSize = 64) with UTF-8 spanning chunk & short-read boundaries
+  const shortReadChunkSize = 64;
+  const shortReadMaxBytes = 33;
+  const shortReadLines = [
+    JSON.stringify({ type: "user", text: "short-read-01-中文边界🚀第一条消息" }),
+    JSON.stringify({ type: "text", data: "short-read-02-跨块解码测试🌟第二段内容" }),
+    JSON.stringify({ type: "end" }),
+    JSON.stringify({ type: "user", text: "short-read-04-多字节汉字🎉第三条记录" }),
+    JSON.stringify({ type: "text", data: "short-read-05-完整保留历史🔥第四段回复" }),
+    JSON.stringify({ type: "end" }),
+    JSON.stringify({ type: "user", text: "short-read-07-尾部对齐校验🧪第五条提问" }),
+    JSON.stringify({ type: "text", data: "short-read-08-最终收尾确认✅第六段总结" }),
+  ];
+  const shortReadUpdates = createGrokSession("s_tail_short_read", shortReadLines.join("\n") + "\n");
+  const shortReadFullBuf = fs.readFileSync(shortReadUpdates);
+  const shortReadSize = shortReadFullBuf.length;
+  // Verify multi-byte UTF-8 sequences actually straddle at least one 64-byte chunk boundary
+  // and at least one 33-byte short-read boundary inside a chunk.
+  let crossesChunkBoundary = false;
+  let crossesShortReadBoundary = false;
+  for (let pos = shortReadSize; pos > 0; ) {
+    const step = Math.min(shortReadChunkSize, pos);
+    pos -= step;
+    if (pos > 0 && (shortReadFullBuf[pos] & 0xc0) === 0x80) {
+      crossesChunkBoundary = true;
+    }
+    const mid = pos + shortReadMaxBytes;
+    if (step > shortReadMaxBytes && (shortReadFullBuf[mid] & 0xc0) === 0x80) {
+      crossesShortReadBoundary = true;
+    }
+  }
+  assert.ok(crossesChunkBoundary, "Short-read fixture must have UTF-8 spanning a 64-byte chunk boundary");
+  assert.ok(crossesShortReadBoundary, "Short-read fixture must have UTF-8 spanning a 33-byte short-read boundary");
+
+  let shortReadCalls = 0;
+  let shortReadClosed = 0;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origRead = handle.read.bind(handle);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (buf, offset, length, position) => {
+      shortReadCalls += 1;
+      const capped = Math.min(length, shortReadMaxBytes);
+      return origRead(buf, offset, capped, position);
+    };
+    handle.close = async () => {
+      shortReadClosed += 1;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const shortAll = await readTailLines(shortReadUpdates, 600, shortReadChunkSize);
+    const expectedAll = fullFileTail(shortReadUpdates, 600);
+    assert.equal(shortAll.length, expectedAll.length);
+    for (let i = 0; i < expectedAll.length; i += 1) {
+      assert.equal(shortAll[i], expectedAll[i], `Short-read line ${i} mismatch`);
+      assert.ok(!shortAll[i].includes("\uFFFD"), `Short-read line ${i} contains replacement char`);
+      assert.doesNotThrow(() => JSON.parse(shortAll[i]), `Short-read line ${i} must remain valid JSON`);
+    }
+
+    const shortLast5 = await readTailLines(shortReadUpdates, 5, shortReadChunkSize);
+    const expectedLast5 = fullFileTail(shortReadUpdates, 5);
+    assert.deepEqual(shortLast5, expectedLast5);
+    assert.ok(
+      shortReadCalls > Math.ceil(shortReadSize / shortReadChunkSize),
+      "Expected multiple short read() calls per chunk",
+    );
+    assert.equal(shortReadClosed, 2);
+  } finally {
+    fsp.open = origOpen;
+  }
+
+  // Simulated mid-chunk concurrent truncation after a tail chunk was already collected:
+  // must not concatenate across the missing byte gap.
+  let midTruncClosed = false;
+  let midTruncCalls = 0;
+  fsp.open = async (...args) => {
+    const handle = await origOpen.apply(fsp, args);
+    const origRead = handle.read.bind(handle);
+    const origClose = handle.close.bind(handle);
+    handle.read = async (buf, offset, length, position) => {
+      midTruncCalls += 1;
+      if (midTruncCalls === 1) {
+        return origRead(buf, offset, length, position);
+      }
+      if (midTruncCalls === 2) {
+        return origRead(buf, offset, Math.min(length, 20), position);
+      }
+      return { bytesRead: 0, buffer: buf };
+    };
+    handle.close = async () => {
+      midTruncClosed = true;
+      return origClose();
+    };
+    return handle;
+  };
+  try {
+    const midTruncTail = await readTailLines(shortReadUpdates, 600, shortReadChunkSize);
+    const expectedFirstChunkOnly = shortReadFullBuf
+      .subarray(shortReadSize - shortReadChunkSize)
+      .toString("utf8")
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.deepEqual(midTruncTail, expectedFirstChunkOnly);
+    assert.equal(midTruncClosed, true);
+  } finally {
+    fsp.open = origOpen;
+  }
+  console.log("PASS: grok_build async tail history regression tests");
 
   // 3. Gemini CLI synthetic fixture
   const gemProjDir = path.join(tmpHome, ".gemini", "tmp", "hash1");
@@ -1561,10 +1863,13 @@ rl.on("line", (line) => {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
+  const { resolveSpawnSpec: resolveCopilotSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/copilot-cli/adapter.mjs")).href
+  );
   const { resolveSpawnSpec: resolveDshSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/dsh-acp/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveKiroSpawn, resolveDshSpawn]) {
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveCopilotSpawn, resolveKiroSpawn, resolveDshSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -1577,9 +1882,1585 @@ rl.on("line", (line) => {
     assert.equal(fallback.options.windowsHide, true);
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
+
+  // 4b. Copilot CLI npm-loader.js .cmd shim and native executable resolution
+  const copilotLoaderDir = path.join(shimDir, "node_modules", "@github", "copilot");
+  fs.mkdirSync(copilotLoaderDir, { recursive: true });
+  const copilotLoaderJs = path.join(copilotLoaderDir, "npm-loader.js");
+  fs.writeFileSync(copilotLoaderJs, "console.log('1.0.129');\n");
+  const copilotCmd = path.join(shimDir, "copilot.cmd");
+  fs.writeFileSync(
+    copilotCmd,
+    '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@github\\copilot\\npm-loader.js" %*\r\n',
+  );
+  const copilotShimResolved = resolveCopilotSpawn(copilotCmd, ["--acp", "--stdio"], "win32");
+  assert.equal(copilotShimResolved.command, process.execPath);
+  assert.deepEqual(copilotShimResolved.args, [copilotLoaderJs, "--acp", "--stdio"]);
+  assert.equal(copilotShimResolved.options.shell, undefined);
+  assert.equal(copilotShimResolved.options.windowsHide, true);
+  const copilotExeResolved = resolveCopilotSpawn("C:\\Program Files\\Copilot\\copilot.exe", ["--acp", "--stdio"], "win32");
+  assert.equal(copilotExeResolved.command, "C:\\Program Files\\Copilot\\copilot.exe");
+  assert.deepEqual(copilotExeResolved.args, ["--acp", "--stdio"]);
+  assert.equal(copilotExeResolved.options.shell, undefined);
+  const copilotPosixResolved = resolveCopilotSpawn("/usr/local/bin/copilot", ["--acp", "--stdio"], "linux");
+  assert.equal(copilotPosixResolved.command, "/usr/local/bin/copilot");
+  assert.deepEqual(copilotPosixResolved.args, ["--acp", "--stdio"]);
+  assert.equal(copilotPosixResolved.options.shell, undefined);
   console.log("PASS: Windows .cmd npm shim resolver tests");
 
-  // 5. DSH ACP (dsh_acp) isolated fake-CLI tests
+  // 5. GitHub Copilot CLI isolated fake-CLI tests (no real tokens or paid backend calls)
+  const copilotEntry = registry.plugins.find((p) => p.id === "copilot_cli");
+  assert.ok(copilotEntry, "copilot_cli must be registered in registry.json");
+  assert.equal(copilotEntry.session_prefix, "copilot_");
+  assert.equal(copilotEntry.capabilities.launch, true);
+  assert.equal(copilotEntry.capabilities.approvals, true);
+  assert.equal(copilotEntry.capabilities.discover, false);
+  assert.equal(copilotEntry.capabilities.resume, false);
+  assert.equal(copilotEntry.capabilities.history, false);
+  assert.equal(copilotEntry.capabilities.models, false);
+
+  const copilotPluginDir = path.join(rootDir, "plugins/copilot-cli");
+  const copilotHome = path.join(tmpHome, "copilot-home");
+  const copilotXdgConfig = path.join(copilotHome, ".config");
+  const copilotXdgCache = path.join(copilotHome, ".cache");
+  const copilotXdgData = path.join(copilotHome, ".local", "share");
+  fs.mkdirSync(copilotXdgConfig, { recursive: true });
+  fs.mkdirSync(copilotXdgCache, { recursive: true });
+  fs.mkdirSync(copilotXdgData, { recursive: true });
+
+  const isolatedCopilotEnv = (extra = {}) => ({
+    HOME: copilotHome,
+    USERPROFILE: copilotHome,
+    XDG_CONFIG_HOME: copilotXdgConfig,
+    XDG_CACHE_HOME: copilotXdgCache,
+    XDG_DATA_HOME: copilotXdgData,
+    COPILOT_AUTO_UPDATE: "false",
+    ...extra,
+  });
+
+  function writeFakeCopilotCli(name, scriptBody) {
+    const jsPath = path.join(copilotHome, `${name}.mjs`);
+    fs.writeFileSync(jsPath, `#!/usr/bin/env node\n${scriptBody}`, "utf8");
+    if (process.platform === "win32") {
+      const cmdPath = path.join(copilotHome, `${name}.cmd`);
+      fs.writeFileSync(cmdPath, `@ECHO off\r\n"%_prog%" "%dp0%\\${name}.mjs" %*\r\n`, "utf8");
+      return cmdPath;
+    }
+    fs.chmodSync(jsPath, 0o755);
+    return jsPath;
+  }
+
+  function startInteractiveAdapter(pluginDir, envOverrides) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: { ...process.env, ...envOverrides },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const notifications = [];
+    const incomingRequests = [];
+    const notificationWaiters = [];
+    const requestWaiters = [];
+    let nextId = 1;
+
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      const hasId = msg.id !== undefined && msg.id !== null;
+      if (hasId && msg.method === undefined) {
+        const p = pending.get(msg.id);
+        if (p) {
+          pending.delete(msg.id);
+          p.resolve(msg);
+        }
+        return;
+      }
+      if (hasId && typeof msg.method === "string") {
+        incomingRequests.push(msg);
+        while (requestWaiters.length > 0) {
+          requestWaiters.shift()(msg);
+        }
+        return;
+      }
+      if (!hasId && typeof msg.method === "string") {
+        notifications.push(msg);
+        while (notificationWaiters.length > 0) {
+          notificationWaiters.shift()(msg);
+        }
+      }
+    });
+
+    const rpcRaw = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const notify = (method, params = {}) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    };
+
+    const rpcRawAndNotifyInBatch = (method, params, notifyMethod, notifyParams) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        const payload =
+          JSON.stringify({ jsonrpc: "2.0", id, method, params }) +
+          "\n" +
+          JSON.stringify({ jsonrpc: "2.0", method: notifyMethod, params: notifyParams }) +
+          "\n";
+        child.stdin.write(payload);
+      });
+
+    const respond = (id, result) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+    };
+
+    const waitForNotification = (predicate, timeoutMs = 4000) =>
+      new Promise((resolve, reject) => {
+        const existing = notifications.find(predicate);
+        if (existing) {
+          resolve(existing);
+          return;
+        }
+        const timer = setTimeout(() => {
+          reject(new Error("Timed out waiting for adapter notification"));
+        }, timeoutMs);
+        const onMsg = (msg) => {
+          if (predicate(msg)) {
+            clearTimeout(timer);
+            resolve(msg);
+          } else {
+            notificationWaiters.push(onMsg);
+          }
+        };
+        notificationWaiters.push(onMsg);
+      });
+
+    const waitForRequest = (predicate, timeoutMs = 4000) =>
+      new Promise((resolve, reject) => {
+        const existing = incomingRequests.find(predicate);
+        if (existing) {
+          resolve(existing);
+          return;
+        }
+        const timer = setTimeout(() => {
+          reject(new Error("Timed out waiting for adapter request"));
+        }, timeoutMs);
+        const onMsg = (msg) => {
+          if (predicate(msg)) {
+            clearTimeout(timer);
+            resolve(msg);
+          } else {
+            requestWaiters.push(onMsg);
+          }
+        };
+        requestWaiters.push(onMsg);
+      });
+
+    const close = () => {
+      rl.close();
+      child.kill();
+    };
+
+    return {
+      rpcRaw,
+      notify,
+      rpcRawAndNotifyInBatch,
+      respond,
+      notifications,
+      incomingRequests,
+      waitForNotification,
+      waitForRequest,
+      close,
+    };
+  }
+
+  // 5a. Missing binary probe
+  const [cMissingProbe] = await callAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({
+      COPILOT_CLI_BIN: path.join(copilotHome, "nonexistent-copilot"),
+      PATH: "",
+    }),
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(cMissingProbe.available, false);
+  assert.equal(cMissingProbe.binary_path, null);
+  assert.match(String(cMissingProbe.error || ""), /copilot/i);
+  assert.match(String(cMissingProbe.error || ""), /copilot login/i);
+
+  // 5b. Unauthenticated -32000 diagnostic
+  const fakeUnauthBin = writeFakeCopilotCli(
+    "fake-copilot-unauth",
+    `
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (process.env.COPILOT_AUTO_UPDATE !== "false") {
+  process.stderr.write("Expected COPILOT_AUTO_UPDATE=false\\n");
+  process.exit(2);
+}
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+if (!args.includes("--acp") || !args.includes("--stdio")) {
+  process.stderr.write("Unexpected args: " + args.join(" ") + "\\n");
+  process.exit(2);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    if (msg.params?.protocolVersion !== 1) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Expected integer protocolVersion 1" } }) + "\\n");
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "copilot-cli", version: "1.0.129" } } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } }) + "\\n");
+  }
+});
+`,
+  );
+  const [cInitRaw, cProbeRaw, cUnauthNewRaw] = await callAdapterRaw(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeUnauthBin }),
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["agenthub/probe", {}],
+      ["session/new", { cwd: copilotHome, mcpServers: [] }],
+    ],
+  );
+  assert.equal(cInitRaw.result?.protocolVersion, 1);
+  assert.equal(cProbeRaw.result?.available, true);
+  assert.match(String(cProbeRaw.result?.version || ""), /1\.0\.129/);
+  assert.equal(cUnauthNewRaw.error?.code, -32000);
+  assert.match(String(cUnauthNewRaw.error?.message || ""), /copilot login/i);
+
+  // 5c. Two-turn session/new + session/prompt streaming + session/cancel
+  const fakeCancelBin = writeFakeCopilotCli(
+    "fake-copilot-cancel",
+    `
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let activePrompt = null;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "native_cancel_1" } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    if (text === "long-running") {
+      activePrompt = { id: msg.id, sessionId: msg.params.sessionId };
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working..." } } },
+      }) + "\\n");
+    } else {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn 2 ok" } } },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "session/cancel" && activePrompt && msg.params?.sessionId === activePrompt.sessionId) {
+    const p = activePrompt;
+    activePrompt = null;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: p.id, result: { stopReason: "cancelled" } }) + "\\n");
+  }
+});
+`,
+  );
+  const cancelSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeCancelBin }),
+  );
+  try {
+    const newRes = await cancelSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] });
+    assert.equal(newRes.result?.sessionId, "copilot_native_cancel_1");
+
+    const turn1Promise = cancelSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_cancel_1",
+      prompt: [{ type: "text", text: "long-running" }],
+    });
+    const chunk1 = await cancelSession.waitForNotification(
+      (n) => n.method === "session/update" && n.params?.update?.content?.text === "working...",
+    );
+    assert.equal(chunk1.params.sessionId, "copilot_native_cancel_1");
+
+    cancelSession.notify("session/cancel", { sessionId: "copilot_native_cancel_1" });
+    const turn1Res = await turn1Promise;
+    assert.equal(turn1Res.result?.stopReason, "cancelled");
+
+    const turn2Res = await cancelSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_cancel_1",
+      prompt: [{ type: "text", text: "follow-up" }],
+    });
+    assert.equal(turn2Res.result?.stopReason, "end_turn");
+    const chunk2 = await cancelSession.waitForNotification(
+      (n) => n.method === "session/update" && n.params?.update?.content?.text === "turn 2 ok",
+    );
+    assert.equal(chunk2.params.sessionId, "copilot_native_cancel_1");
+  } finally {
+    cancelSession.close();
+  }
+
+  // 5d. session/request_permission with numeric id: 0 refusal followed by turn 2 in same session & PID
+  const fakePermBin = writeFakeCopilotCli(
+    "fake-copilot-perm",
+    `
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let pendingTurn1 = null;
+let refusedOption = null;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "native_perm_1" } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    if (text === "run-tool") {
+      pendingTurn1 = { id: msg.id, sessionId: msg.params.sessionId };
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 0,
+        method: "session/request_permission",
+        params: {
+          sessionId: msg.params.sessionId,
+          toolCall: { toolCallId: "tc_1", title: "Run shell command" },
+          options: [
+            { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+            { optionId: "reject_once", kind: "reject_once", name: "Reject once" },
+          ],
+        },
+      }) + "\\n");
+    } else if (text === "after-refusal") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "turn2:" + process.pid + ":" + String(refusedOption) },
+          },
+        },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", pid: process.pid } }) + "\\n");
+    }
+    return;
+  }
+  if (msg.id === 0 && msg.method === undefined && pendingTurn1) {
+    refusedOption = msg.result?.outcome?.optionId || msg.result?.outcome?.outcome || "unknown";
+    const t1 = pendingTurn1;
+    pendingTurn1 = null;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: t1.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "refused:" + refusedOption },
+        },
+      },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: t1.id, result: { stopReason: "end_turn", pid: process.pid } }) + "\\n");
+  }
+});
+`,
+  );
+  const permSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakePermBin }),
+  );
+  try {
+    const newRes = await permSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] });
+    assert.equal(newRes.result?.sessionId, "copilot_native_perm_1");
+
+    const turn1Promise = permSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_perm_1",
+      prompt: [{ type: "text", text: "run-tool" }],
+    });
+
+    const permReq = await permSession.waitForRequest((r) => r.method === "session/request_permission");
+    assert.equal(permReq.params?.sessionId, "copilot_native_perm_1");
+    permSession.respond(permReq.id, {
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+
+    const turn1Res = await turn1Promise;
+    assert.equal(turn1Res.result?.stopReason, "end_turn");
+    const refusedChunk = await permSession.waitForNotification(
+      (n) => n.method === "session/update" && n.params?.update?.content?.text === "refused:reject_once",
+    );
+    assert.equal(refusedChunk.params.sessionId, "copilot_native_perm_1");
+
+    const turn2Res = await permSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_perm_1",
+      prompt: [{ type: "text", text: "after-refusal" }],
+    });
+    assert.equal(turn2Res.result?.stopReason, "end_turn");
+    assert.equal(turn2Res.result?.pid, turn1Res.result?.pid);
+    const turn2Chunk = await permSession.waitForNotification(
+      (n) =>
+        n.method === "session/update" &&
+        n.params?.update?.content?.text === `turn2:${turn1Res.result.pid}:reject_once`,
+    );
+    assert.equal(turn2Chunk.params.sessionId, "copilot_native_perm_1");
+  } finally {
+    permSession.close();
+  }
+
+  // 5e. Older CLI rejecting --stdio falls back cleanly to --acp
+  const fakeLegacyStdioBin = writeFakeCopilotCli(
+    "fake-copilot-legacy-stdio",
+    `
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.100\\n");
+  process.exit(0);
+}
+if (args.includes("--stdio")) {
+  process.stderr.write("error: unknown option '--stdio'\\n");
+  process.exit(1);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+  }
+});
+`,
+  );
+  const [cLegacyProbe] = await callAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeLegacyStdioBin }),
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(cLegacyProbe.available, true);
+  assert.deepEqual(cLegacyProbe.acp_args, ["--acp"]);
+
+  // 5f. Concurrent cold-start session/new calls share one initialization and get distinct sessionIds
+  const fakeConcurrentInitBin = writeFakeCopilotCli(
+    "fake-copilot-concurrent-init",
+    `
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    }, 150);
+    return;
+  }
+  if (msg.method === "session/new") {
+    seq += 1;
+    process.stdout.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { sessionId: "native_conc_" + seq, pid: process.pid },
+      }) + "\\n",
+    );
+  }
+});
+`,
+  );
+  const concurrentSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeConcurrentInitBin }),
+  );
+  try {
+    const [concRes1, concRes2] = await Promise.all([
+      concurrentSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+      concurrentSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+    ]);
+    assert.equal(concRes1.error, undefined);
+    assert.equal(concRes2.error, undefined);
+    assert.match(String(concRes1.result?.sessionId || ""), /^copilot_native_conc_/);
+    assert.match(String(concRes2.result?.sessionId || ""), /^copilot_native_conc_/);
+    assert.notEqual(concRes1.result.sessionId, concRes2.result.sessionId);
+    assert.equal(concRes1.result.pid, concRes2.result.pid);
+  } finally {
+    concurrentSession.close();
+  }
+
+  // 5g. First-round initialization failure cleans up initPromise so subsequent retry succeeds
+  const retryAttemptFile = path.join(copilotHome, "retry-attempt-count.txt");
+  const fakeRetryInitBin = writeFakeCopilotCli(
+    "fake-copilot-retry-init",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const stateFile = ${JSON.stringify(retryAttemptFile)};
+const attempt = fs.existsSync(stateFile) ? Number(fs.readFileSync(stateFile, "utf8")) + 1 : 1;
+fs.writeFileSync(stateFile, String(attempt), "utf8");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    if (attempt === 1) {
+      setTimeout(() => {
+        process.stdout.write(
+          JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient startup failure" } }) + "\\n",
+        );
+      }, 60);
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { sessionId: "native_retry_ok", attempt, pid: process.pid },
+      }) + "\\n",
+    );
+  }
+});
+`,
+  );
+  const retrySession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeRetryInitBin }),
+  );
+  try {
+    const [fail1, fail2] = await Promise.all([
+      retrySession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+      retrySession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+    ]);
+    assert.equal(fail1.error?.code, -32000);
+    assert.match(String(fail1.error?.message || ""), /transient startup failure/i);
+    assert.equal(fail2.error?.code, -32000);
+    assert.match(String(fail2.error?.message || ""), /transient startup failure/i);
+
+    const retryOk = await retrySession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] });
+    assert.equal(retryOk.error, undefined);
+    assert.equal(retryOk.result?.sessionId, "copilot_native_retry_ok");
+    assert.equal(retryOk.result?.attempt, 2);
+  } finally {
+    retrySession.close();
+  }
+
+  // 5h. Late exit from an older child process does not disrupt the active replacement child
+  const lateExitMarkerFile = path.join(copilotHome, "late-exit-marker.txt");
+  const fakeLateExitBin = writeFakeCopilotCli(
+    "fake-copilot-late-exit",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+const markerFile = ${JSON.stringify(lateExitMarkerFile)};
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+if (args.includes("--stdio")) {
+  process.on("SIGTERM", () => {
+    setTimeout(() => {
+      fs.writeFileSync(markerFile, "exited", "utf8");
+      process.exit(1);
+    }, 180);
+  });
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      process.stderr.write("error: unknown option '--stdio'\\n");
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "unknown option '--stdio'" } }) + "\\n",
+      );
+    }
+  });
+} else {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+      }, 40);
+      return;
+    }
+    if (msg.method === "session/new") {
+      setTimeout(() => {
+        process.stdout.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "native_late_exit_1", pid: process.pid },
+          }) + "\\n",
+        );
+      }, 260);
+      return;
+    }
+    if (msg.method === "session/prompt") {
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { stopReason: "end_turn", pid: process.pid },
+        }) + "\\n",
+      );
+    }
+  });
+}
+`,
+  );
+  const lateExitSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeLateExitBin }),
+  );
+  try {
+    const [lateNew1, lateNew2] = await Promise.all([
+      lateExitSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+      lateExitSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] }),
+    ]);
+    assert.equal(lateNew1.error, undefined);
+    assert.equal(lateNew2.error, undefined);
+    assert.equal(lateNew1.result?.sessionId, "copilot_native_late_exit_1");
+    assert.equal(lateNew2.result?.sessionId, "copilot_native_late_exit_1");
+    assert.equal(lateNew1.result?.pid, lateNew2.result?.pid);
+    if (process.platform !== "win32") {
+      assert.equal(fs.existsSync(lateExitMarkerFile), true);
+    }
+    const latePrompt = await lateExitSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_late_exit_1",
+      prompt: [{ type: "text", text: "after-old-exit" }],
+    });
+    assert.equal(latePrompt.error, undefined);
+    assert.equal(latePrompt.result?.stopReason, "end_turn");
+    assert.equal(latePrompt.result?.pid, lateNew1.result?.pid);
+  } finally {
+    lateExitSession.close();
+  }
+
+  // 5i. Same-batch immediate session/cancel settles as cancelled without dispatching to CLI,
+  // while in-flight cancel forwards to CLI and the next turn still succeeds
+  const immediateCancelTraceFile = path.join(copilotHome, "immediate-cancel-trace.ndjson");
+  const fakeImmediateCancelBin = writeFakeCopilotCli(
+    "fake-copilot-immediate-cancel",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+const traceFile = ${JSON.stringify(immediateCancelTraceFile)};
+const record = (entry) => {
+  fs.appendFileSync(traceFile, JSON.stringify(entry) + "\\n", "utf8");
+};
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let activePrompt = null;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "native_imm_cancel_1" } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    record({ method: "session/prompt", sessionId: msg.params?.sessionId, text });
+    if (text === "in-flight-cancel") {
+      activePrompt = { id: msg.id, sessionId: msg.params.sessionId };
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: msg.params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "in-flight-started" } },
+          },
+        }) + "\\n",
+      );
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    record({ method: "session/cancel", sessionId: msg.params?.sessionId });
+    if (activePrompt && msg.params?.sessionId === activePrompt.sessionId) {
+      const p = activePrompt;
+      activePrompt = null;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: p.id, result: { stopReason: "cancelled" } }) + "\\n");
+    }
+  }
+});
+`,
+  );
+  const immCancelSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeImmediateCancelBin }),
+  );
+  try {
+    const immNew = await immCancelSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] });
+    assert.equal(immNew.error, undefined);
+    assert.equal(immNew.result?.sessionId, "copilot_native_imm_cancel_1");
+
+    // Same-batch two lines in a single stdin.write: session/prompt + session/cancel notification
+    const sameBatchRes = await immCancelSession.rpcRawAndNotifyInBatch(
+      "session/prompt",
+      {
+        sessionId: "copilot_native_imm_cancel_1",
+        prompt: [{ type: "text", text: "same-batch-cancel" }],
+      },
+      "session/cancel",
+      { sessionId: "copilot_native_imm_cancel_1" },
+    );
+    assert.equal(sameBatchRes.error, undefined);
+    assert.equal(sameBatchRes.result?.stopReason, "cancelled");
+
+    // In-flight cancel: wait until prompt is dispatched and running, then cancel
+    const inFlightPromise = immCancelSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_imm_cancel_1",
+      prompt: [{ type: "text", text: "in-flight-cancel" }],
+    });
+    const startedChunk = await immCancelSession.waitForNotification(
+      (n) => n.method === "session/update" && n.params?.update?.content?.text === "in-flight-started",
+    );
+    assert.equal(startedChunk.params.sessionId, "copilot_native_imm_cancel_1");
+    immCancelSession.notify("session/cancel", { sessionId: "copilot_native_imm_cancel_1" });
+    const inFlightRes = await inFlightPromise;
+    assert.equal(inFlightRes.error, undefined);
+    assert.equal(inFlightRes.result?.stopReason, "cancelled");
+
+    // Next turn on the same session executes normally
+    const nextTurnRes = await immCancelSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_imm_cancel_1",
+      prompt: [{ type: "text", text: "next-turn-ok" }],
+    });
+    assert.equal(nextTurnRes.error, undefined);
+    assert.equal(nextTurnRes.result?.stopReason, "end_turn");
+
+    const traceEvents = fs
+      .readFileSync(immediateCancelTraceFile, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(traceEvents, [
+      { method: "session/prompt", sessionId: "native_imm_cancel_1", text: "in-flight-cancel" },
+      { method: "session/cancel", sessionId: "native_imm_cancel_1" },
+      { method: "session/prompt", sessionId: "native_imm_cancel_1", text: "next-turn-ok" },
+    ]);
+  } finally {
+    immCancelSession.close();
+  }
+  console.log("PASS: copilot_cli ACP plugin isolated fake-CLI tests");
+
+  // 6. Qoder CLI plugin tests (isolated fake CLI, missing CLI, offline history, security, Windows shim)
+  const qoderEntry = registry.plugins.find((p) => p.id === "qoder_cli");
+  assert.ok(qoderEntry, "qoder_cli must be registered in registry.json");
+  assert.equal(qoderEntry.session_prefix, "qoder_");
+  assert.equal(qoderEntry.capabilities?.discover, true);
+  assert.equal(qoderEntry.capabilities?.history, true);
+  assert.equal(qoderEntry.capabilities?.launch, true);
+  assert.equal(qoderEntry.capabilities?.resume, true);
+  assert.equal(qoderEntry.capabilities?.approvals, true);
+  assert.equal(qoderEntry.capabilities?.models, false);
+  const allPrefixes = registry.plugins.map((p) => p.session_prefix);
+  assert.equal(new Set(allPrefixes).size, allPrefixes.length, "session_prefix values must be unique");
+
+  const {
+    discoverQoderBinary,
+    resolveQoderConfigDir,
+    resolveSpawnSpec: resolveQoderSpawn,
+  } = await import(pathToFileURL(path.join(rootDir, "plugins/qoder-cli/adapter.mjs")).href);
+
+  // 5a. Config root precedence & binary preference (qodercli > qoder)
+  assert.equal(
+    resolveQoderConfigDir({ QODER_CONFIG_DIR: "/custom/qoder", QODER_CLI_HOME: "/cli-home", HOME: "/home/u" }),
+    path.resolve("/custom/qoder"),
+  );
+  assert.equal(
+    resolveQoderConfigDir({ QODER_CLI_HOME: "/cli-home", HOME: "/home/u" }),
+    path.join(path.resolve("/cli-home"), ".qoder"),
+  );
+  assert.equal(
+    resolveQoderConfigDir({ HOME: "/home/u" }),
+    path.join("/home/u", ".qoder"),
+  );
+
+  const binPrefDir = path.join(tmpHome, "qoder-bin-pref");
+  fs.mkdirSync(binPrefDir, { recursive: true });
+  const qoderFallbackBin = path.join(binPrefDir, "qoder");
+  const qoderCliPreferredBin = path.join(binPrefDir, "qodercli");
+  fs.writeFileSync(qoderFallbackBin, "#!/bin/sh\necho fallback\n");
+  assert.equal(
+    discoverQoderBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: binPrefDir }, "linux"),
+    qoderFallbackBin,
+  );
+  fs.writeFileSync(qoderCliPreferredBin, "#!/bin/sh\necho preferred\n");
+  assert.equal(
+    discoverQoderBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: binPrefDir }, "linux"),
+    qoderCliPreferredBin,
+  );
+
+  // 5b. Missing CLI probe & session/new error handling
+  const emptyHome = path.join(tmpHome, "qoder-empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  const missingCliResps = await callAdapterRaw(
+    path.join(rootDir, "plugins/qoder-cli"),
+    { HOME: emptyHome, USERPROFILE: emptyHome, PATH: "", QODER_BINARY: "" },
+    [
+      ["initialize", { protocolVersion: 1 }],
+      ["agenthub/probe", {}],
+      ["session/new", { cwd: emptyHome }],
+    ],
+  );
+  assert.equal(missingCliResps[0].result?.protocolVersion, 1);
+  assert.equal(missingCliResps[1].result?.available, false);
+  assert.equal(missingCliResps[1].result?.binary_path, null);
+  assert.match(String(missingCliResps[1].result?.error || ""), /@qoder-ai\/qodercli/);
+  assert.equal(missingCliResps[2].error?.code, -32000);
+  assert.match(String(missingCliResps[2].error?.message || ""), /@qoder-ai\/qodercli/);
+
+  // 5c. Offline discover & history with space-and-CJK cwd, title precedence, and traversal rejection
+  const qoderConfigDir = path.join(tmpHome, "qoder-cfg");
+  const cjkWorkspace = path.join(tmpHome, "测试 项目", "my workspace");
+  fs.mkdirSync(cjkWorkspace, { recursive: true });
+  const qoderProjDir = path.join(qoderConfigDir, "projects", "-tmp-------my-workspace");
+  fs.mkdirSync(qoderProjDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_custom.jsonl"),
+    [
+      JSON.stringify({
+        type: "user",
+        sessionId: "qsess_custom",
+        cwd: cjkWorkspace,
+        timestamp: "2026-12-26T10:00:00.000Z",
+        message: { role: "user", content: "first user prompt" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        sessionId: "qsess_custom",
+        cwd: cjkWorkspace,
+        timestamp: "2026-12-26T10:00:05.000Z",
+        message: {
+          role: "assistant",
+          model: "qoder-pro",
+          usage: { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 10 },
+          content: [
+            { type: "thinking", thinking: "checking files" },
+            { type: "tool_use", id: "tu_1", name: "read_file", input: { path: "README.md" } },
+            { type: "text", text: "Done inspecting." },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        sessionId: "qsess_custom",
+        cwd: cjkWorkspace,
+        timestamp: "2026-12-26T10:00:06.000Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu_1", content: "file content ok" }],
+        },
+      }),
+      JSON.stringify({ type: "summary", summary: "Summary Title" }),
+      JSON.stringify({ type: "last-prompt", lastPrompt: "Last Prompt Title" }),
+      JSON.stringify({ type: "ai-title", aiTitle: "AI Title" }),
+      JSON.stringify({ type: "custom-title", customTitle: "Custom Title" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_ai.jsonl"),
+    [
+      JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T09:00:00.000Z", content: "u2" }),
+      JSON.stringify({ summary: "Summary 2", lastPrompt: "Last 2", aiTitle: "AI 2" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_last.jsonl"),
+    [
+      JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T08:00:00.000Z", content: "u3" }),
+      JSON.stringify({ summary: "Summary 3", lastPrompt: "Last 3" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_summary.jsonl"),
+    [
+      JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T07:00:00.000Z", content: "u4" }),
+      JSON.stringify({ summary: "Summary 4" }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(qoderProjDir, "qsess_first.jsonl"),
+    JSON.stringify({ type: "user", cwd: cjkWorkspace, timestamp: "2026-12-26T06:00:00.000Z", content: "First User Fallback" }) + "\n",
+  );
+
+  // Outside canary file + symlink escape attempt
+  const qoderOutsideFile = path.join(tmpHome, "outside-qoder.jsonl");
+  fs.writeFileSync(
+    qoderOutsideFile,
+    JSON.stringify({ type: "user", cwd: "/canary/outside", content: "CANARY_QODER_ESCAPE" }) + "\n",
+  );
+  const qoderSymlinkFile = path.join(qoderProjDir, "sym_escape.jsonl");
+  let qoderSymlinkCreated = false;
+  try {
+    fs.symlinkSync(qoderOutsideFile, qoderSymlinkFile);
+    qoderSymlinkCreated = true;
+  } catch {
+    // Symlinks may require elevated privileges on Windows
+  }
+
+  const qoderOfflineReqs = [
+    ["agenthub/discover", {}],
+    ["agenthub/history", { sessionId: "qoder_qsess_custom" }],
+    ["agenthub/history", { sessionId: "qoder_../../../outside-qoder" }],
+    ["agenthub/history", { sessionId: "../outside-qoder" }],
+    ["agenthub/history", { sessionId: "qoder_-flag" }],
+    ["session/load", { sessionId: "qoder_../../../outside-qoder" }],
+    ["session/prompt", { sessionId: "qoder_-flag", prompt: [{ type: "text", text: "hi" }] }],
+  ];
+  if (qoderSymlinkCreated) {
+    qoderOfflineReqs.push(["agenthub/history", { sessionId: "qoder_sym_escape" }]);
+  }
+  const qoderOfflineResps = await callAdapterRaw(
+    path.join(rootDir, "plugins/qoder-cli"),
+    { HOME: emptyHome, USERPROFILE: emptyHome, PATH: "", QODER_CONFIG_DIR: qoderConfigDir },
+    qoderOfflineReqs,
+  );
+  const qDiscSessions = qoderOfflineResps[0].result?.sessions || [];
+  assert.equal(qDiscSessions.length, 5);
+  assert.equal(qDiscSessions.some((s) => s.id === "qoder_sym_escape"), false);
+  const byId = new Map(qDiscSessions.map((s) => [s.id, s]));
+  assert.equal(byId.get("qoder_qsess_custom")?.cwd, cjkWorkspace);
+  assert.equal(byId.get("qoder_qsess_custom")?.title, "Custom Title");
+  assert.equal(byId.get("qoder_qsess_custom")?.model, "qoder-pro");
+  assert.equal(byId.get("qoder_qsess_custom")?.total_tokens, 140);
+  assert.equal(byId.get("qoder_qsess_ai")?.title, "AI 2");
+  assert.equal(byId.get("qoder_qsess_last")?.title, "Last 3");
+  assert.equal(byId.get("qoder_qsess_summary")?.title, "Summary 4");
+  assert.equal(byId.get("qoder_qsess_first")?.title, "First User Fallback");
+
+  const qHistItems = qoderOfflineResps[1].result?.items || [];
+  assert.deepEqual(
+    qHistItems.map((i) => i.type),
+    ["userMessage", "thinking", "commandExecution", "agentMessage"],
+  );
+  assert.equal(qHistItems[0].text, "first user prompt");
+  assert.equal(qHistItems[1].text, "checking files");
+  assert.equal(qHistItems[2].command, "read_file");
+  assert.equal(qHistItems[2].output, "file content ok");
+  assert.equal(qHistItems[3].text, "Done inspecting.");
+  assert.deepEqual(qoderOfflineResps[2].result?.items, []);
+  assert.deepEqual(qoderOfflineResps[3].result?.items, []);
+  assert.deepEqual(qoderOfflineResps[4].result?.items, []);
+  assert.equal(qoderOfflineResps[5].error?.code, -32602);
+  assert.equal(qoderOfflineResps[6].error?.code, -32602);
+  if (qoderSymlinkCreated) {
+    assert.deepEqual(qoderOfflineResps[7].result?.items, []);
+  }
+
+  // 5d. Isolated fake CLI ACP lifecycle: integer protocolVersion 1, two-turn streaming, approvals, resume, cancel
+  const fakeQoderBin = path.join(tmpHome, "fake-qodercli.mjs");
+  fs.writeFileSync(
+    fakeQoderBin,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+
+if (process.argv.includes("--version")) {
+  process.stdout.write("1.2.6-fake\\n");
+  process.exit(0);
+}
+if (!process.argv.includes("--acp")) {
+  process.stderr.write("expected --acp\\n");
+  process.exit(2);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let initialized = false;
+let turnCount = 0;
+let pendingPerm = null;
+let pendingCancelPrompt = null;
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    if (pendingPerm && msg.id === pendingPerm.permId) {
+      const done = pendingPerm;
+      pendingPerm = null;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: done.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "turn1 approved:" + String(msg.result?.outcome?.outcome || "ok") },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: done.promptReqId, result: { stopReason: "end_turn" } });
+    }
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    if (typeof msg.params?.protocolVersion !== "number" || !Number.isInteger(msg.params.protocolVersion) || msg.params.protocolVersion !== 1) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "protocolVersion must be integer 1" } });
+      return;
+    }
+    initialized = true;
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+
+  if (!initialized) {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "not initialized" } });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "native_sess_1", cwd: msg.params?.cwd || "" } });
+    return;
+  }
+
+  if (msg.method === "session/load") {
+    if (String(msg.params?.sessionId || "").startsWith("qoder_")) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "expected unprefixed native sessionId" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, cwd: msg.params.cwd } });
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    if (String(msg.params?.sessionId || "").startsWith("qoder_")) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "expected unprefixed native sessionId" } });
+      return;
+    }
+    turnCount += 1;
+    const sid = msg.params.sessionId;
+    if (turnCount === 1) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking turn 1" } } },
+      });
+      pendingPerm = { permId: "child_perm_1", promptReqId: msg.id, sessionId: sid };
+      send({
+        jsonrpc: "2.0",
+        id: "child_perm_1",
+        method: "session/request_permission",
+        params: { sessionId: sid, toolCall: { toolCallId: "tc1", title: "run check" } },
+      });
+      return;
+    }
+    if (turnCount === 2) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn2 streamed reply" } } },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    pendingCancelPrompt = { promptReqId: msg.id, sessionId: sid };
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "turn3_waiting_cancel" } } },
+    });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    if (pendingCancelPrompt && msg.params?.sessionId === pendingCancelPrompt.sessionId) {
+      const done = pendingCancelPrompt;
+      pendingCancelPrompt = null;
+      send({ jsonrpc: "2.0", id: done.promptReqId, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  // Interactive client for fake Qoder CLI lifecycle verification
+  const qAdapter = spawn(process.execPath, ["adapter.mjs"], {
+    cwd: path.join(rootDir, "plugins/qoder-cli"),
+    env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome, QODER_BINARY: fakeQoderBin },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const qRl = readline.createInterface({ input: qAdapter.stdout, crlfDelay: Infinity });
+    const qPending = new Map();
+    const qUpdates = [];
+    const qPermRequests = [];
+    let qNextId = 1;
+    let onTurn3Started = null;
+
+    qRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && qPending.has(msg.id)) {
+        const p = qPending.get(msg.id);
+        qPending.delete(msg.id);
+        p.resolve(msg);
+      } else if (msg.method === "session/update") {
+        qUpdates.push(msg.params);
+        if (msg.params?.update?.content?.text === "turn3_waiting_cancel" && onTurn3Started) {
+          const cb = onTurn3Started;
+          onTurn3Started = null;
+          cb();
+        }
+      } else if (msg.method === "session/request_permission") {
+        qPermRequests.push(msg);
+        qAdapter.stdin.write(
+          JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } }) + "\n",
+        );
+      }
+    });
+
+    const qRpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = qNextId++;
+        qPending.set(id, { resolve });
+        qAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const qProbeResp = await qRpc("agenthub/probe", {});
+    assert.equal(qProbeResp.result?.available, true);
+    assert.equal(qProbeResp.result?.version, "1.2.6-fake");
+
+    const qNewResp = await qRpc("session/new", { cwd: cjkWorkspace });
+    assert.equal(qNewResp.result?.sessionId, "qoder_native_sess_1");
+    assert.equal(qNewResp.result?.cwd, cjkWorkspace);
+
+    const qTurn1 = await qRpc("session/prompt", {
+      sessionId: "qoder_native_sess_1",
+      prompt: [{ type: "text", text: "hello turn 1" }],
+    });
+    assert.equal(qTurn1.result?.stopReason, "end_turn");
+    assert.equal(qPermRequests.length, 1);
+    assert.equal(qPermRequests[0].params?.sessionId, "qoder_native_sess_1");
+
+    const qTurn2 = await qRpc("session/prompt", {
+      sessionId: "qoder_native_sess_1",
+      prompt: [{ type: "text", text: "hello turn 2" }],
+    });
+    assert.equal(qTurn2.result?.stopReason, "end_turn");
+    assert.ok(qUpdates.some((u) => u.sessionId === "qoder_native_sess_1" && u.update?.content?.text === "turn1 approved:selected"));
+    assert.ok(qUpdates.some((u) => u.sessionId === "qoder_native_sess_1" && u.update?.content?.text === "turn2 streamed reply"));
+
+    const qLoadResp = await qRpc("session/load", { sessionId: "qoder_native_sess_1", cwd: cjkWorkspace });
+    assert.equal(qLoadResp.result?.sessionId, "qoder_native_sess_1");
+
+    const turn3StartedPromise = new Promise((resolve) => {
+      onTurn3Started = resolve;
+    });
+    const turn3Promise = qRpc("session/prompt", {
+      sessionId: "qoder_native_sess_1",
+      prompt: [{ type: "text", text: "long running turn 3" }],
+    });
+    await turn3StartedPromise;
+    qAdapter.stdin.write(
+      JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "qoder_native_sess_1" } }) + "\n",
+    );
+    const qTurn3 = await turn3Promise;
+    assert.equal(qTurn3.result?.stopReason, "cancelled");
+  } finally {
+    qAdapter.kill();
+  }
+
+  // 5e. Windows .cmd npm shim resolution & execution in a space-and-CJK path (without shell: true)
+  const cjkShimDir = path.join(tmpHome, "测试 目录", "npm shims");
+  const qoderShimTargetDir = path.join(cjkShimDir, "node_modules", "@qoder-ai", "qodercli", "bundle");
+  fs.mkdirSync(qoderShimTargetDir, { recursive: true });
+  const qoderJsTarget = path.join(qoderShimTargetDir, "qodercli.js");
+  fs.writeFileSync(
+    qoderJsTarget,
+    'process.stdout.write(JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + "\\n");\n',
+  );
+  const qoderCmdShim = path.join(cjkShimDir, "qodercli.cmd");
+  fs.writeFileSync(
+    qoderCmdShim,
+    '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@qoder-ai\\qodercli\\bundle\\qodercli.js" %*\r\n',
+  );
+  const resolvedQoder = resolveQoderSpawn(qoderCmdShim, ["--acp", "参数 空格"], "win32");
+  assert.equal(resolvedQoder.command, process.execPath);
+  assert.deepEqual(resolvedQoder.args, [qoderJsTarget, "--acp", "参数 空格"]);
+  assert.equal(resolvedQoder.options.windowsHide, true);
+  assert.equal(resolvedQoder.options.shell, undefined);
+
+  const shimExec = spawnSync(resolvedQoder.command, resolvedQoder.args, {
+    cwd: cjkWorkspace,
+    encoding: "utf8",
+    ...resolvedQoder.options,
+  });
+  assert.equal(shimExec.status, 0);
+  const shimOut = JSON.parse(shimExec.stdout.trim());
+  assert.equal(fs.realpathSync(shimOut.cwd), fs.realpathSync(cjkWorkspace));
+  assert.deepEqual(shimOut.args, ["--acp", "参数 空格"]);
+
+  const unresolvableCmd = path.join(cjkShimDir, "plain.cmd");
+  fs.writeFileSync(unresolvableCmd, "@echo off\r\nmybin.exe %*\r\n");
+  assert.throws(() => resolveQoderSpawn(unresolvableCmd, ["--acp"], "win32"));
+
+  // 5f. Child stderr redaction & exit-reason differentiation regression test
+  const syntheticEmail = "synthetic.user@example.invalid";
+  const syntheticNote = "PRIVATE_LOCAL_NOTE_94821";
+  const crashCounterFile = path.join(tmpHome, "qoder-crash-count.txt");
+  const crashingQoderBin = path.join(tmpHome, "crashing-qodercli.mjs");
+  fs.writeFileSync(
+    crashingQoderBin,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    const countFile = process.env.QODER_CRASH_COUNTER;
+    const attempt = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8").trim()) + 1 : 1;
+    fs.writeFileSync(countFile, String(attempt));
+    process.stderr.write("diag email=${syntheticEmail} note=${syntheticNote}\\n");
+    if (attempt === 1) {
+      process.exit(1);
+    }
+    if (attempt === 2) {
+      process.exit(0);
+    }
+    process.kill(process.pid, "SIGTERM");
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const crashReqs = [
+    { jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: cjkWorkspace } },
+    { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: cjkWorkspace } },
+    ...(process.platform !== "win32"
+      ? [{ jsonrpc: "2.0", id: 3, method: "session/new", params: { cwd: cjkWorkspace } }]
+      : []),
+  ];
+  const crashAdapter = spawn(process.execPath, ["adapter.mjs"], {
+    cwd: path.join(rootDir, "plugins/qoder-cli"),
+    env: {
+      ...process.env,
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      QODER_BINARY: crashingQoderBin,
+      QODER_CRASH_COUNTER: crashCounterFile,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const cRl = readline.createInterface({ input: crashAdapter.stdout, crlfDelay: Infinity });
+    const cPending = new Map();
+    cRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && cPending.has(msg.id)) {
+        const p = cPending.get(msg.id);
+        cPending.delete(msg.id);
+        p.resolve(msg);
+      }
+    });
+    const sendCrashReq = (req) =>
+      new Promise((resolve) => {
+        cPending.set(req.id, { resolve });
+        crashAdapter.stdin.write(JSON.stringify(req) + "\n");
+      });
+
+    const exit1Resp = await sendCrashReq(crashReqs[0]);
+    assert.equal(exit1Resp.error?.code, -32000);
+    assert.match(exit1Resp.error?.message || "", /qoder_acp_exited \(code=1\)/);
+    assert.match(exit1Resp.error?.message || "", /qodercli --acp/i);
+    assert.ok(!JSON.stringify(exit1Resp).includes(syntheticEmail), "stderr synthetic email must not leak into JSON-RPC error");
+    assert.ok(!JSON.stringify(exit1Resp).includes(syntheticNote), "stderr synthetic private note must not leak into JSON-RPC error");
+
+    const exit0Resp = await sendCrashReq(crashReqs[1]);
+    assert.equal(exit0Resp.error?.code, -32000);
+    assert.match(exit0Resp.error?.message || "", /qoder_acp_closed \(code=0\)/);
+    assert.notEqual(exit0Resp.error?.message, exit1Resp.error?.message);
+    assert.ok(!JSON.stringify(exit0Resp).includes(syntheticEmail));
+    assert.ok(!JSON.stringify(exit0Resp).includes(syntheticNote));
+
+    if (process.platform !== "win32") {
+      const sigTermResp = await sendCrashReq(crashReqs[2]);
+      assert.equal(sigTermResp.error?.code, -32000);
+      assert.match(sigTermResp.error?.message || "", /qoder_acp_terminated \(signal=SIGTERM\)/);
+      assert.notEqual(sigTermResp.error?.message, exit1Resp.error?.message);
+      assert.notEqual(sigTermResp.error?.message, exit0Resp.error?.message);
+      assert.ok(!JSON.stringify(sigTermResp).includes(syntheticEmail));
+      assert.ok(!JSON.stringify(sigTermResp).includes(syntheticNote));
+    }
+  } finally {
+    crashAdapter.kill();
+  }
+
+  // 5g. Immediate same-batch cancel, in-flight cancel, and next-turn recovery regression test
+  const cancelEventLog = path.join(tmpHome, "qoder-cancel-events.jsonl");
+  const cancelFakeBin = path.join(tmpHome, "cancel-qodercli.mjs");
+  fs.writeFileSync(
+    cancelFakeBin,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const logFile = process.env.QODER_CANCEL_LOG;
+const record = (entry) => fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let activePrompt = null;
+
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "cancel_sess_1", cwd: msg.params?.cwd || "" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    record({ method: "session/prompt", sessionId: msg.params?.sessionId || "", text });
+    if (text === "inflight_cancelled_prompt") {
+      activePrompt = { id: msg.id, sessionId: msg.params.sessionId };
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "inflight_started" } },
+        },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply:" + text } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    record({ method: "session/cancel", sessionId: msg.params?.sessionId || "" });
+    if (activePrompt && msg.params?.sessionId === activePrompt.sessionId) {
+      const done = activePrompt;
+      activePrompt = null;
+      send({ jsonrpc: "2.0", id: done.id, result: { stopReason: "cancelled" } });
+    }
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const cancelAdapter = spawn(process.execPath, ["adapter.mjs"], {
+    cwd: path.join(rootDir, "plugins/qoder-cli"),
+    env: {
+      ...process.env,
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      QODER_BINARY: cancelFakeBin,
+      QODER_CANCEL_LOG: cancelEventLog,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const kRl = readline.createInterface({ input: cancelAdapter.stdout, crlfDelay: Infinity });
+    const kPending = new Map();
+    const kUpdates = [];
+    let kNextId = 1;
+    let onInflightStarted = null;
+
+    kRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && kPending.has(msg.id)) {
+        const p = kPending.get(msg.id);
+        kPending.delete(msg.id);
+        p.resolve(msg);
+      } else if (msg.method === "session/update") {
+        kUpdates.push(msg.params);
+        if (msg.params?.update?.content?.text === "inflight_started" && onInflightStarted) {
+          const cb = onInflightStarted;
+          onInflightStarted = null;
+          cb();
+        }
+      }
+    });
+
+    const kRpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = kNextId++;
+        kPending.set(id, { resolve });
+        cancelAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const readCancelLog = () => {
+      if (!fs.existsSync(cancelEventLog)) return [];
+      return fs
+        .readFileSync(cancelEventLog, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    };
+
+    const kNew = await kRpc("session/new", { cwd: cjkWorkspace });
+    assert.equal(kNew.result?.sessionId, "qoder_cancel_sess_1");
+
+    // 1) Same-batch two-line write: session/prompt request + session/cancel notification (no id)
+    const batchPromptId = kNextId++;
+    const batchPromptPromise = new Promise((resolve) => {
+      kPending.set(batchPromptId, { resolve });
+    });
+    cancelAdapter.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: batchPromptId,
+        method: "session/prompt",
+        params: {
+          sessionId: "qoder_cancel_sess_1",
+          prompt: [{ type: "text", text: "batch_cancelled_prompt" }],
+        },
+      }) +
+        "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: "qoder_cancel_sess_1" },
+        }) +
+        "\n",
+    );
+    const batchResp = await batchPromptPromise;
+    assert.equal(batchResp.result?.stopReason, "cancelled");
+    assert.deepEqual(
+      readCancelLog(),
+      [],
+      "same-batch cancelled prompt must not dispatch session/prompt or session/cancel to child CLI",
+    );
+
+    // 2) In-flight cancel: prompt is dispatched to child CLI, then cancelled while running
+    const inflightStarted = new Promise((resolve) => {
+      onInflightStarted = resolve;
+    });
+    const inflightPromise = kRpc("session/prompt", {
+      sessionId: "qoder_cancel_sess_1",
+      prompt: [{ type: "text", text: "inflight_cancelled_prompt" }],
+    });
+    await inflightStarted;
+    cancelAdapter.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "qoder_cancel_sess_1" },
+      }) + "\n",
+    );
+    const inflightResp = await inflightPromise;
+    assert.equal(inflightResp.result?.stopReason, "cancelled");
+
+    // 3) Next turn after both cancellations executes normally
+    const nextTurnResp = await kRpc("session/prompt", {
+      sessionId: "qoder_cancel_sess_1",
+      prompt: [{ type: "text", text: "followup_normal_prompt" }],
+    });
+    assert.equal(nextTurnResp.result?.stopReason, "end_turn");
+    assert.ok(
+      kUpdates.some(
+        (u) => u.sessionId === "qoder_cancel_sess_1" && u.update?.content?.text === "reply:followup_normal_prompt",
+      ),
+    );
+
+    const finalEvents = readCancelLog();
+    assert.deepEqual(finalEvents, [
+      { method: "session/prompt", sessionId: "cancel_sess_1", text: "inflight_cancelled_prompt" },
+      { method: "session/cancel", sessionId: "cancel_sess_1" },
+      { method: "session/prompt", sessionId: "cancel_sess_1", text: "followup_normal_prompt" },
+    ]);
+  } finally {
+    cancelAdapter.kill();
+  }
+  console.log("PASS: qoder_cli ACP plugin fixture, lifecycle & Windows shim tests");
+
+  // 7. DSH ACP (dsh_acp) isolated fake-CLI tests
   const dshEntry = registry.plugins.find((p) => p.id === "dsh_acp");
   assert.ok(dshEntry, "Missing dsh_acp entry in registry.json");
   assert.equal(dshEntry.session_prefix, "dshacp_");
@@ -2202,7 +4083,7 @@ rl.on("line", (line) => {
   }
   console.log("PASS: dsh_acp cancel during delayed prompt preparation test");
 
-  // 5. Child process & probe diagnostics hardening tests
+  // 8. Child process & probe diagnostics hardening tests
   const diagDir = path.join(tmpHome, "diag-fixtures");
   fs.mkdirSync(diagDir, { recursive: true });
   const missingGeminiPath = path.join(diagDir, "missing-gemini-bin");
