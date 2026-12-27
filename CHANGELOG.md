@@ -6,6 +6,10 @@
 
 - **`cline_cli` (`plugins/cline-cli`)**: Added a zero-dependency native Cline CLI ACP plugin (`cline@3.0.77` / `cli-v3.0.77`) with `cline --acp` stdio proxying, strict no-auto-approve enforcement (blocking CLI auto-approve flags and ACP `session/set_config_option` for `auto_approve`), Plan/Act mode forwarding with a post-turn-1 `sessionManager` switch guard, bidirectional `session/request_permission` and `session/cancel` bridging, read-only `node:sqlite` + directory-fallback local discovery/history/models against standalone `~/.cline/data/` with path-traversal and symlink-escape guards, Windows `cline.cmd` extensionless `node_modules/cline/bin/cline` shim resolution, and isolated fake-CLI validation coverage in `scripts/validate-plugins.mjs`.
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
