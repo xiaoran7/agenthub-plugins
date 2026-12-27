@@ -819,8 +819,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/jetbrains-junie/adapter.mjs",
-          "sha256": "8709e1189b752ee25f6f98ae1c4bf1b3dd58d874561e1967e118f8541614d854",
-          "size": 17796
+          "sha256": "3cea39d88b23d5639d12c12bcf59760cdf69d22a39cb7873db2eca03719fc952",
+          "size": 27935
         },
         {
           "path": "icon.svg",

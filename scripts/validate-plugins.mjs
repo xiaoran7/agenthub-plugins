@@ -7156,7 +7156,13 @@ rl.on("line", async (line) => {
   // 9. Magpie standalone usage module & 8-rule synthetic parity fixture suite
   await validateMagpieUsageParity({ rootDir, tmpHome, registry });
 
-  await (await import("./validate-jetbrains-junie.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-jetbrains-junie.mjs")).default({
+    rootDir,
+    registry,
+    tmpHome,
+    callAdapter,
+    callAdapterRaw,
+  });
   // 10. CCS account-profile ACP plugin isolated fake-CLI tests
   const ccsEntry = registry.plugins.find((p) => p.id === "ccs");
   assert.ok(ccsEntry, "Missing ccs entry in registry.json");

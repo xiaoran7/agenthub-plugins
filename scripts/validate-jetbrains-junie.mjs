@@ -5,7 +5,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export default async function validate({ rootDir, registry, tmpHome, callAdapter }) {
+export default async function validate({ rootDir, registry, tmpHome, callAdapter, callAdapterRaw }) {
   // 10. JetBrains Junie ACP plugin fixture & Windows shim tests
   const junieEntry = registry.plugins.find((p) => p.id === "jetbrains_junie");
   assert.ok(junieEntry, "jetbrains_junie missing from registry.json");
@@ -52,6 +52,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
 
   // 9b. Binary discovery checks (~/.local/share/junie/current and AppData/Roaming/npm/junie.cmd)
   const {
+    inspectJunieBinary,
     discoverJunieBinary,
     resolveSpawnSpec: resolveJunieSpawn,
   } = await import(
@@ -557,7 +558,11 @@ rl.on("line", (line) => {
     // Trigger child exit, then verify fresh child spawns and re-initializes cleanly
     await assert.rejects(
       () => concurrentAdapter.rpc("session/new", { cwd: "__trigger_exit__", mcpServers: [] }),
-      /junie_acp_exited/,
+      (err) => {
+        assert.match(err.message, /exited with code 1 \(process exit error\)/);
+        assert.ok(!err.message.includes("junie_acp_exited"));
+        return true;
+      },
     );
     const [r3, r4] = await Promise.all([
       concurrentAdapter.rpc("session/new", { cwd: junieHome, mcpServers: [] }),
@@ -786,6 +791,337 @@ rl.on("line", (line) => {
   } finally {
     cancelRaceChild.kill();
   }
+
+  // 9g. Invalid JUNIE_BINARY override diagnostics (missing path and directory path)
+  const juniePluginDir = path.join(rootDir, "plugins/jetbrains-junie");
+  const junieDiagDir = path.join(tmpHome, "junie-diag-fixtures");
+  fs.mkdirSync(junieDiagDir, { recursive: true });
+  const missingJunieOverride = path.join(junieDiagDir, "does-not-exist-junie");
+
+  const inspectedMissing = inspectJunieBinary({
+    HOME: emptyJunieHome,
+    USERPROFILE: emptyJunieHome,
+    PATH: "",
+    JUNIE_BINARY: missingJunieOverride,
+  });
+  assert.equal(inspectedMissing.binary, null);
+  assert.ok(inspectedMissing.error.includes("JUNIE_BINARY"));
+  assert.ok(inspectedMissing.error.includes(missingJunieOverride));
+  assert.equal(
+    discoverJunieBinary({
+      HOME: emptyJunieHome,
+      USERPROFILE: emptyJunieHome,
+      PATH: "",
+      JUNIE_BINARY: missingJunieOverride,
+    }),
+    null,
+  );
+
+  const [jProbeMissingOverride] = await callAdapter(
+    juniePluginDir,
+    { HOME: emptyJunieHome, USERPROFILE: emptyJunieHome, PATH: "", JUNIE_BINARY: missingJunieOverride },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(jProbeMissingOverride.available, false);
+  assert.equal(jProbeMissingOverride.binary_path, null);
+  assert.equal(jProbeMissingOverride.version, null);
+  assert.ok(jProbeMissingOverride.error.includes("JUNIE_BINARY"));
+  assert.ok(jProbeMissingOverride.error.includes(missingJunieOverride));
+
+  const [jProbeDirOverride] = await callAdapter(
+    juniePluginDir,
+    { HOME: emptyJunieHome, USERPROFILE: emptyJunieHome, PATH: "", JUNIE_BINARY: junieDiagDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(jProbeDirOverride.available, false);
+  assert.equal(jProbeDirOverride.binary_path, null);
+  assert.equal(jProbeDirOverride.version, null);
+  assert.ok(jProbeDirOverride.error.includes("JUNIE_BINARY"));
+  assert.ok(jProbeDirOverride.error.includes(junieDiagDir));
+
+  // Helper to wrap a JS fixture script as an executable (with .cmd shim on win32)
+  const makeFakeJunieExec = (name, source) => {
+    const scriptPath = path.join(junieDiagDir, `${name}.mjs`);
+    fs.writeFileSync(scriptPath, `#!${process.execPath}\n${source}`, "utf8");
+    if (process.platform !== "win32") {
+      fs.chmodSync(scriptPath, 0o755);
+      return scriptPath;
+    }
+    const cmdPath = path.join(junieDiagDir, `${name}.cmd`);
+    fs.writeFileSync(cmdPath, `@ECHO off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, "utf8");
+    return cmdPath;
+  };
+
+  const syntheticEmailMarker = "synthetic.user+junie@example.invalid";
+  const syntheticPrivateNoteMarker = "JUNIE_PRIVATE_CANARY_9f8e7d";
+
+  const authFailingJunieBin = makeFakeJunieExec(
+    "fail-auth-stderr",
+    `process.stderr.write("Authentication required: please login\\nAccount: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
+  );
+  const genericFailingJunieBin = makeFakeJunieExec(
+    "fail-generic-stderr",
+    `process.stderr.write("Unexpected internal failure\\nAccount: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n");\nprocess.exit(2);\n`,
+  );
+  const hangingJunieBin = makeFakeJunieExec(
+    "hang-always",
+    `process.on("SIGTERM", () => {});\nsetInterval(() => {}, 60_000);\n`,
+  );
+
+  // 9h. POSIX 0644 EACCES probe and spawn recovery (skipped on win32)
+  if (process.platform !== "win32") {
+    const nonExecJunie = path.join(junieDiagDir, "non-exec-junie");
+    fs.writeFileSync(nonExecJunie, "#!/bin/sh\necho 4327.12\n", "utf8");
+    fs.chmodSync(nonExecJunie, 0o644);
+
+    const [jProbeEacces] = await callAdapter(
+      juniePluginDir,
+      { HOME: emptyJunieHome, USERPROFILE: emptyJunieHome, PATH: "", JUNIE_BINARY: nonExecJunie },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(jProbeEacces.available, false);
+    assert.equal(jProbeEacces.binary_path, nonExecJunie);
+    assert.equal(jProbeEacces.version, null);
+    assert.match(jProbeEacces.error || "", /permission error.*EACCES/i);
+    assert.ok(jProbeEacces.error.includes("JUNIE_BINARY"));
+
+    const [jSpawnEacces, jAliveAfterEacces] = await callAdapterRaw(
+      juniePluginDir,
+      { HOME: emptyJunieHome, USERPROFILE: emptyJunieHome, PATH: "", JUNIE_BINARY: nonExecJunie },
+      [
+        ["session/new", { cwd: junieHome, mcpServers: [] }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.equal(jSpawnEacces.error?.code, -32000);
+    assert.match(jSpawnEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(jSpawnEacces.error?.message?.includes("JUNIE_BINARY"));
+    assert.ok(jSpawnEacces.error?.message?.includes(nonExecJunie));
+    assert.equal(jAliveAfterEacces.result?.protocolVersion, "1.0");
+
+    // Probe SIGTERM termination without stderr canary leaks
+    const probeSignalJunieBin = makeFakeJunieExec(
+      "probe-signal",
+      `process.stderr.write("Account: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n");\nprocess.kill(process.pid, "SIGTERM");\n`,
+    );
+    const [jProbeSignal] = await callAdapter(
+      juniePluginDir,
+      { HOME: emptyJunieHome, USERPROFILE: emptyJunieHome, PATH: "", JUNIE_BINARY: probeSignalJunieBin },
+      [["agenthub/probe", {}]],
+    );
+    const jSignalSerialized = JSON.stringify(jProbeSignal);
+    assert.equal(jProbeSignal.available, false);
+    assert.equal(jProbeSignal.binary_path, probeSignalJunieBin);
+    assert.equal(jProbeSignal.version, null);
+    assert.ok((jProbeSignal.error || "").includes("SIGTERM"));
+    assert.ok((jProbeSignal.error || "").includes("signal termination"));
+    assert.ok(!jSignalSerialized.includes(syntheticEmailMarker));
+    assert.ok(!jSignalSerialized.includes(syntheticPrivateNoteMarker));
+  }
+
+  // 9i. Hardened probe exit-2, timeout, and non-positive timeout fallback (zero stderr canary leaks)
+  const [jProbeExit2] = await callAdapter(
+    juniePluginDir,
+    { HOME: emptyJunieHome, USERPROFILE: emptyJunieHome, PATH: "", JUNIE_BINARY: genericFailingJunieBin },
+    [["agenthub/probe", {}]],
+  );
+  const jExit2Serialized = JSON.stringify(jProbeExit2);
+  assert.equal(jProbeExit2.available, false);
+  assert.equal(jProbeExit2.binary_path, genericFailingJunieBin);
+  assert.equal(jProbeExit2.version, null);
+  assert.ok((jProbeExit2.error || "").includes("code 2"));
+  assert.ok((jProbeExit2.error || "").includes("process exit error"));
+  assert.ok(!jExit2Serialized.includes(syntheticEmailMarker));
+  assert.ok(!jExit2Serialized.includes(syntheticPrivateNoteMarker));
+
+  const [jProbeTimeout] = await callAdapter(
+    juniePluginDir,
+    {
+      HOME: emptyJunieHome,
+      USERPROFILE: emptyJunieHome,
+      PATH: "",
+      JUNIE_BINARY: hangingJunieBin,
+      JUNIE_PROBE_TIMEOUT_MS: "150",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(jProbeTimeout.available, false);
+  assert.equal(jProbeTimeout.binary_path, hangingJunieBin);
+  assert.equal(jProbeTimeout.version, null);
+  assert.match(jProbeTimeout.error || "", /probe timeout|timed out/i);
+
+  // Non-positive / non-numeric timeout env vars fall back to defaults without failing healthy probe
+  const [jProbeInvalidTimeoutFallback] = await callAdapter(
+    juniePluginDir,
+    {
+      HOME: junieHome,
+      USERPROFILE: junieHome,
+      PATH: "",
+      JUNIE_BINARY: fakeJunieBin,
+      JUNIE_PROBE_TIMEOUT_MS: "-5",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(jProbeInvalidTimeoutFallback.available, true);
+  assert.equal(jProbeInvalidTimeoutFallback.version, "4327.12");
+  assert.equal(jProbeInvalidTimeoutFallback.error, null);
+
+  // 9j. Sanitized auth vs generic child exit diagnostics (zero stderr canary leaks, no bare junie_acp_exited)
+  const assertSanitizedJunieExit = (resp, expectedCodeText, expectedCategory) => {
+    assert.equal(resp.error?.code, -32000);
+    const msg = resp.error?.message || "";
+    const serialized = JSON.stringify(resp);
+    assert.ok(msg.includes(expectedCodeText), `Expected '${expectedCodeText}' in: ${msg}`);
+    assert.ok(msg.includes(expectedCategory), `Expected '${expectedCategory}' in: ${msg}`);
+    assert.ok(!msg.includes("junie_acp_exited"), `Bare junie_acp_exited present in: ${msg}`);
+    assert.ok(!serialized.includes(syntheticEmailMarker), `Email canary leaked: ${serialized}`);
+    assert.ok(!serialized.includes(syntheticPrivateNoteMarker), `Note canary leaked: ${serialized}`);
+  };
+
+  const [jAuthExitErr] = await callAdapterRaw(
+    juniePluginDir,
+    { HOME: emptyJunieHome, USERPROFILE: emptyJunieHome, PATH: "", JUNIE_BINARY: authFailingJunieBin },
+    [["session/new", { cwd: junieHome, mcpServers: [] }]],
+  );
+  assertSanitizedJunieExit(jAuthExitErr, "code 1", "authentication error");
+
+  const [jGenericExitErr] = await callAdapterRaw(
+    juniePluginDir,
+    { HOME: emptyJunieHome, USERPROFILE: emptyJunieHome, PATH: "", JUNIE_BINARY: genericFailingJunieBin },
+    [["session/new", { cwd: junieHome, mcpServers: [] }]],
+  );
+  assertSanitizedJunieExit(jGenericExitErr, "code 2", "process exit error");
+  assert.notEqual(jAuthExitErr.error?.message, jGenericExitErr.error?.message);
+
+  // 9k. Bounded JUNIE_REQUEST_TIMEOUT_MS (initialize + recovery, session/new) & JUNIE_PROMPT_TIMEOUT_MS (session/cancel + recovery)
+  const initHangCounterFile = path.join(junieDiagDir, "init-hang-counter.txt");
+  fs.writeFileSync(initHangCounterFile, "0", "utf8");
+  const initTimeoutRecoveryBin = makeFakeJunieExec(
+    "init-timeout-recovery",
+    `import fs from "node:fs";
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args[0] !== "--acp" || args[1] !== "true") process.exit(1);
+
+const counterFile = process.env.FAKE_JUNIE_COUNTER_FILE;
+const attempt = Number(fs.readFileSync(counterFile, "utf8").trim() || "0") + 1;
+fs.writeFileSync(counterFile, String(attempt), "utf8");
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    if (attempt === 1) {
+      // Hang on first child's initialize so adapter times out, sends SIGTERM, and resets state
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0", agentInfo: { name: "fake-junie-recover", version: "4327.12" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    if (msg.params?.cwd === "__hang_session_new__") {
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "recovered_" + attempt, pid: process.pid } });
+  }
+});
+`,
+  );
+
+  const [jInitTimeoutErr, jInitRecovered, jSessionNewTimeoutErr, jAfterSessionNewTimeout] =
+    await callAdapterRaw(
+      juniePluginDir,
+      {
+        HOME: emptyJunieHome,
+        USERPROFILE: emptyJunieHome,
+        PATH: "",
+        JUNIE_BINARY: initTimeoutRecoveryBin,
+        FAKE_JUNIE_COUNTER_FILE: initHangCounterFile,
+        JUNIE_REQUEST_TIMEOUT_MS: "750",
+      },
+      [
+        ["session/new", { cwd: junieHome, mcpServers: [] }],
+        ["session/new", { cwd: junieHome, mcpServers: [] }],
+        ["session/new", { cwd: "__hang_session_new__", mcpServers: [] }],
+        ["session/new", { cwd: junieHome, mcpServers: [] }],
+      ],
+    );
+  assert.equal(jInitTimeoutErr.error?.code, -32000);
+  assert.match(jInitTimeoutErr.error?.message || "", /request 'initialize' timed out/i);
+  assert.equal(jInitRecovered.result?.sessionId, "junie_recovered_2");
+  assert.equal(jSessionNewTimeoutErr.error?.code, -32000);
+  assert.match(jSessionNewTimeoutErr.error?.message || "", /request 'session\/new' timed out/i);
+  assert.equal(jAfterSessionNewTimeout.result?.sessionId, "junie_recovered_2");
+
+  // Prompt timeout forwards session/cancel with native sessionId and adapter recovers for follow-up turn
+  const promptTimeoutBin = makeFakeJunieExec(
+    "prompt-timeout-cancel",
+    `import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args[0] !== "--acp" || args[1] !== "true") process.exit(1);
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const cancelledNativeIds = [];
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0", agentInfo: { name: "fake-junie-prompt-to", version: "4327.12" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "native_timeout_1" } });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    cancelledNativeIds.push(msg.params?.sessionId || "");
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    if (text === "hang-this-prompt") {
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn", text, cancelledNativeIds: [...cancelledNativeIds] },
+    });
+  }
+});
+`,
+  );
+
+  const [jPromptToNew, jPromptToErr, jPromptToFollowup] = await callAdapterRaw(
+    juniePluginDir,
+    {
+      HOME: emptyJunieHome,
+      USERPROFILE: emptyJunieHome,
+      PATH: "",
+      JUNIE_BINARY: promptTimeoutBin,
+      JUNIE_PROMPT_TIMEOUT_MS: "150",
+    },
+    [
+      ["session/new", { cwd: junieHome, mcpServers: [] }],
+      ["session/prompt", { sessionId: "junie_native_timeout_1", prompt: [{ type: "text", text: "hang-this-prompt" }] }],
+      ["session/prompt", { sessionId: "junie_native_timeout_1", prompt: [{ type: "text", text: "after-timeout" }] }],
+    ],
+  );
+  assert.equal(jPromptToNew.result?.sessionId, "junie_native_timeout_1");
+  assert.equal(jPromptToErr.error?.code, -32000);
+  assert.match(jPromptToErr.error?.message || "", /request 'session\/prompt' timed out/i);
+  assert.equal(jPromptToFollowup.result?.stopReason, "end_turn");
+  assert.equal(jPromptToFollowup.result?.text, "after-timeout");
+  assert.deepEqual(jPromptToFollowup.result?.cancelledNativeIds, ["native_timeout_1"]);
 
   console.log("PASS: jetbrains_junie ACP plugin fixture & Windows shim tests");
 }
