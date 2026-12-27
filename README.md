@@ -10,10 +10,12 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 
 | Plugin ID | Name | Category | Session Prefix | Capabilities |
 | --- | --- | --- | --- | --- |
+| `copilot_cli` | [GitHub Copilot CLI](plugins/copilot-cli) | `agent` | `copilot_` | launch, approvals |
 | `dsh_acp` | [DeepSeek Harness (DSH ACP)](plugins/dsh-acp) | `agent` | `dshacp_` | discover, launch, resume, models, approvals |
 | `zcode` | [ZCode](plugins/zcode) | `agent` | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `agent` | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `agent` | `gemini_` | discover, launch, resume, models, history, approvals |
+| `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `agent` | `qoder_` | discover, launch, resume, history, approvals |
 | `mcp_inspector` | [MCP Inspector](plugins/mcp-inspector) | `tool` | `mcpinsp_` | discover, history (read-only) |
 
 ### DeepSeek Harness (`dsh_acp`) Setup & Capability Gaps
