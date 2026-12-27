@@ -338,6 +338,215 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
     "gpt-6-astra above 272_000 threshold switches to long-context tier",
   );
 
+  // 4b. Override price compilation, precedence, invalid inputs, mutation & per-batch regression
+  assert.equal(magpie.compileOverridePrices(null), null);
+  assert.equal(magpie.compileOverridePrices(undefined), null);
+  assert.equal(magpie.compileOverridePrices([]), null);
+  assert.equal(magpie.compileOverridePrices({}), null);
+  assert.equal(
+    magpie.compileOverridePrices({
+      bad_non_obj: "invalid",
+      bad_nan: { input: Number.NaN, output: 1.0 },
+      bad_inf: { input: 1.0, output: Number.POSITIVE_INFINITY },
+    }),
+    null,
+    "tables with only invalid entries must compile to null",
+  );
+
+  const arbitraryMap = new Map([["claude-sonnet-4-6", { input: 999, output: 999 }]]);
+  assert.equal(
+    magpie.compileOverridePrices(arbitraryMap),
+    null,
+    "arbitrary Map must not be misidentified as a compiled override index",
+  );
+  assert.equal(
+    magpie.priceForModel("claude-sonnet-4-6", arbitraryMap).input,
+    3.0,
+    "priceForModel must ignore arbitrary Map and fall back to built-in rates",
+  );
+
+  const overrideTable = {
+    "provider-a/custom-model": {
+      input: 1.25,
+      output: 5.0,
+      cache_read: 0.1,
+      cache_write: 0.5,
+    },
+    "*/custom-model": {
+      input: 2.5,
+      output: 10.0,
+      cache_read: 0.2,
+      cache_write: 1.0,
+    },
+    "*/tiered-precedence": {
+      input: 4.0,
+      output: 12.0,
+      cache_read: 0.4,
+      cache_write: 2.0,
+      tier: { above: 100, input: 99.0, output: 99.0 },
+      tiers: [{ above: 1000, input: 8.0, output: 24.0, cache_read: 0.8 }],
+    },
+    "*/single-tier": {
+      input: 1.0,
+      output: 2.0,
+      tier: { above: 500, input: 3.0, output: 6.0 },
+    },
+    "*/invalid-entry": {
+      input: Number.NaN,
+      output: 10.0,
+    },
+  };
+
+  const compiledOverrides = magpie.compileOverridePrices(overrideTable);
+  assert.ok(compiledOverrides !== null, "valid override table must compile");
+  assert.equal(
+    magpie.compileOverridePrices(compiledOverrides),
+    compiledOverrides,
+    "compileOverridePrices must return already-compiled index in O(1)",
+  );
+
+  // Full key precedes bare wildcard key; unmatched falls back to built-in
+  for (const table of [overrideTable, compiledOverrides]) {
+    const exactPrice = magpie.priceForModel("provider-a/custom-model", table);
+    assert.equal(exactPrice.input, 1.25);
+    assert.equal(exactPrice.output, 5.0);
+
+    const wildcardPrice = magpie.priceForModel("provider-b/custom-model", table);
+    assert.equal(wildcardPrice.input, 2.5);
+    assert.equal(wildcardPrice.output, 10.0);
+
+    const tieredPrice = magpie.priceForModel("acme/tiered-precedence", table);
+    assert.equal(tieredPrice.tier.above, 1000, "tiers[0] must take precedence over tier");
+    assert.equal(tieredPrice.tier.input, 8.0);
+    assert.equal(tieredPrice.tier.cache_write, 2.0, "missing tier cache_write inherits base");
+
+    const singleTierPrice = magpie.priceForModel("acme/single-tier", table);
+    assert.equal(singleTierPrice.tier.above, 500);
+    assert.equal(singleTierPrice.tier.input, 3.0);
+
+    const invalidFallback = magpie.priceForModel("acme/invalid-entry", table);
+    assert.equal(invalidFallback.input, 3.0, "invalid override entry must fall back to built-in");
+  }
+
+  const overrideRows = [
+    {
+      t: "2026-12-20T11:00:00Z",
+      served: "provider-a/custom-model",
+      in: 1_000_000,
+      out: 500_000,
+      cache_read: 0,
+      cache_write: 0,
+    },
+    {
+      t: "2026-12-20T11:00:01Z",
+      served: "provider-b/custom-model",
+      in: 1_000_000,
+      out: 500_000,
+      cache_read: 0,
+      cache_write: 0,
+    },
+    {
+      t: "2026-12-20T11:00:02Z",
+      served: "acme/tiered-precedence",
+      in: 1_500,
+      out: 500,
+      cache_read: 0,
+      cache_write: 0,
+    },
+    {
+      t: "2026-12-20T11:00:03Z",
+      served: "claude-sonnet-4-6",
+      in: 1_000_000,
+      out: 0,
+      cache_read: 0,
+      cache_write: 0,
+    },
+  ];
+  const overrideJsonl = overrideRows.map((r) => JSON.stringify(r)).join("\n");
+  const expectedOverrideCosts = [
+    (1_000_000 * 1.25 + 500_000 * 5.0) / 1_000_000,
+    (1_000_000 * 2.5 + 500_000 * 10.0) / 1_000_000,
+    (1_500 * 8.0 + 500 * 24.0) / 1_000_000,
+    (1_000_000 * 3.0) / 1_000_000,
+  ];
+
+  const parsedJsonlRaw = magpie.parseUsageJsonl(overrideJsonl, { modelPrices: overrideTable });
+  const parsedJsonlCompiled = magpie.parseUsageJsonl(overrideJsonl, {
+    modelPrices: compiledOverrides,
+  });
+  const sourceRowsResult = await magpie.readMagpieUsageSource(
+    async () => ({ rows: overrideRows }),
+    { modelPrices: overrideTable },
+  );
+  const sourceJsonlResult = await magpie.readMagpieUsageSource(
+    async () => ({ usageJsonl: overrideJsonl }),
+    { modelPrices: overrideTable },
+  );
+
+  for (const [label, recs] of [
+    ["parseUsageJsonl(raw)", parsedJsonlRaw],
+    ["parseUsageJsonl(compiled)", parsedJsonlCompiled],
+    ["readMagpieUsageSource(rows)", sourceRowsResult.records],
+    ["readMagpieUsageSource(usageJsonl)", sourceJsonlResult.records],
+  ]) {
+    assert.equal(recs.length, expectedOverrideCosts.length, `${label} record count`);
+    for (let i = 0; i < expectedOverrideCosts.length; i += 1) {
+      assertClose(recs[i].cost, expectedOverrideCosts[i], 1e-9, `${label} row[${i}] cost`);
+    }
+  }
+
+  // Mutating a plain modelPrices object between calls must reflect updated rates (no stale cache)
+  const mutablePrices = { "*/mutable-model": { input: 2.0, output: 4.0 } };
+  const mutableJsonl = JSON.stringify({
+    t: "2026-12-20T11:10:00Z",
+    served: "acme/mutable-model",
+    in: 1_000_000,
+    out: 0,
+  });
+  const beforeMutation = magpie.parseUsageJsonl(mutableJsonl, { modelPrices: mutablePrices });
+  assertClose(beforeMutation[0].cost, 2.0, 1e-9, "cost before modelPrices mutation");
+  mutablePrices["*/mutable-model"] = { input: 7.5, output: 4.0 };
+  const afterMutation = magpie.parseUsageJsonl(mutableJsonl, { modelPrices: mutablePrices });
+  assertClose(afterMutation[0].cost, 7.5, 1e-9, "cost after modelPrices mutation");
+
+  // Regression check: each override key must be read once per batch, not once per row
+  let getterReads = 0;
+  const countedPrices = {};
+  Object.defineProperty(countedPrices, "*/counted-model", {
+    enumerable: true,
+    get() {
+      getterReads += 1;
+      return { input: 5.0, output: 10.0 };
+    },
+  });
+  const batchRows = Array.from({ length: 25 }, (_, i) => ({
+    t: `2026-12-20T11:20:${String(i).padStart(2, "0")}Z`,
+    served: "acme/counted-model",
+    in: 1000,
+    out: 500,
+  }));
+  const batchJsonl = batchRows.map((r) => JSON.stringify(r)).join("\n");
+
+  const countedJsonlRecs = magpie.parseUsageJsonl(batchJsonl, { modelPrices: countedPrices });
+  assert.equal(countedJsonlRecs.length, 25);
+  assert.equal(
+    getterReads,
+    1,
+    "parseUsageJsonl must read each override key once per batch (not once per row)",
+  );
+
+  getterReads = 0;
+  const countedSourceRes = await magpie.readMagpieUsageSource(
+    async () => ({ rows: batchRows }),
+    { modelPrices: countedPrices },
+  );
+  assert.equal(countedSourceRes.records.length, 25);
+  assert.equal(
+    getterReads,
+    1,
+    "readMagpieUsageSource(rows) must read each override key once per batch (not once per row)",
+  );
+
   // 5. Explicit unknown quota states (never fabricate zeros for missing fields)
   const missingQuota = magpie.summarizeQuotaState(null, { account: "acct_missing" });
   assert.equal(missingQuota.status, "unknown");
