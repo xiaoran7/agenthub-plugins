@@ -76,6 +76,10 @@ async function callAdapterRaw(pluginDir, envOverrides, requests) {
   });
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   const pending = new Map();
+  let adapterStderr = "";
+  child.stderr.on("data", (chunk) => {
+    if (adapterStderr.length < 4096) adapterStderr += chunk.toString("utf8");
+  });
   let nextId = 1;
   rl.on("line", (line) => {
     const t = line.trim();
@@ -87,10 +91,20 @@ async function callAdapterRaw(pluginDir, envOverrides, requests) {
       p.resolve(msg);
     }
   });
+  child.on("exit", (code, signal) => {
+    for (const [, p] of pending.entries()) {
+      p.reject(
+        new Error(
+          `Adapter exited unexpectedly (code=${code}, signal=${signal}): ${adapterStderr.trim()}`,
+        ),
+      );
+    }
+    pending.clear();
+  });
   const rpc = (method, params = {}) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const id = nextId++;
-      pending.set(id, { resolve });
+      pending.set(id, { resolve, reject });
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
 
@@ -421,7 +435,10 @@ try {
   const { resolveSpawnSpec: resolveGrokSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/grok-build/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn]) {
+  const { resolveSpawnSpec: resolveDshSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/dsh-acp/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveDshSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -436,7 +453,1009 @@ try {
   }
   console.log("PASS: Windows .cmd npm shim resolver tests");
 
-  // Helper to create isolated temporary plugin repositories under tmpHome
+  // 5. DSH ACP (dsh_acp) isolated fake-CLI tests
+  const dshEntry = registry.plugins.find((p) => p.id === "dsh_acp");
+  assert.ok(dshEntry, "Missing dsh_acp entry in registry.json");
+  assert.equal(dshEntry.session_prefix, "dshacp_");
+  assert.deepEqual(dshEntry.aliases, ["dsh_acp", "deepseek_dsh"]);
+  assert.deepEqual(dshEntry.capabilities, {
+    discover: true,
+    launch: true,
+    resume: true,
+    models: true,
+    history: false,
+    approvals: true,
+  });
+
+  function createInteractiveAdapter(pluginDir, envOverrides, onServerRequest) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: { ...process.env, ...envOverrides },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const notifications = [];
+    const notificationWaiters = [];
+    let nextId = 1;
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+        return;
+      }
+      if (msg.id !== undefined && msg.method) {
+        if (onServerRequest) {
+          onServerRequest(msg, (responsePayload) => {
+            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...responsePayload }) + "\n");
+          });
+        }
+        return;
+      }
+      if (msg.method) {
+        notifications.push(msg);
+        for (let i = notificationWaiters.length - 1; i >= 0; i -= 1) {
+          const waiter = notificationWaiters[i];
+          if (waiter.predicate(msg)) {
+            notificationWaiters.splice(i, 1);
+            waiter.resolve(msg);
+          }
+        }
+      }
+    });
+    return {
+      notifications,
+      rpc(method, params = {}) {
+        return new Promise((resolve) => {
+          const id = nextId++;
+          pending.set(id, { resolve });
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+      },
+      notify(method, params = {}) {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+      },
+      waitForNotification(predicate, timeoutMs = 5000) {
+        const existing = notifications.find(predicate);
+        if (existing) return Promise.resolve(existing);
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            const idx = notificationWaiters.findIndex((w) => w.resolve === onMatch);
+            if (idx >= 0) notificationWaiters.splice(idx, 1);
+            reject(new Error("Timed out waiting for notification"));
+          }, timeoutMs);
+          const onMatch = (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          };
+          notificationWaiters.push({ predicate, resolve: onMatch });
+        });
+      },
+      close() {
+        child.kill();
+      },
+    };
+  }
+
+  const fakeDshDir = path.join(tmpHome, "fake-dsh");
+  const fakeDshHome = path.join(tmpHome, "dsh-home");
+  const fakeDshPatch = path.join(fakeDshDir, "patch.json");
+  const fakeDshLog = path.join(fakeDshDir, "events.jsonl");
+  fs.mkdirSync(fakeDshDir, { recursive: true });
+  fs.mkdirSync(fakeDshHome, { recursive: true });
+  fs.writeFileSync(fakeDshPatch, JSON.stringify({ permissions: "ask" }) + "\n");
+
+  const fakeDshScript = path.join(fakeDshDir, "fake-dsh.mjs");
+  fs.writeFileSync(
+    fakeDshScript,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'const argv = process.argv.slice(2);',
+      'if (argv.includes("--version")) {',
+      '  process.stdout.write("dsh 0.4.0-rc.1\\n");',
+      '  process.exit(0);',
+      '}',
+      'const logFile = process.env.FAKE_DSH_LOG;',
+      'function logEvent(evt) {',
+      '  if (logFile) fs.appendFileSync(logFile, JSON.stringify(evt) + "\\n");',
+      '}',
+      'logEvent({ type: "spawn", argv, dshHome: process.env.DSH_HOME || null });',
+      'const configOptions = [',
+      '  { id: "model", category: "model", currentValue: "deepseek-chat", options: [',
+      '    { value: "deepseek-chat", name: "DeepSeek Chat" },',
+      '    { value: "deepseek-reasoner", name: "DeepSeek Reasoner" }',
+      '  ] },',
+      '  { id: "reasoning_effort", category: "thought_level", currentValue: "medium", options: [',
+      '    { value: "low", name: "Low" },',
+      '    { value: "medium", name: "Medium" },',
+      '    { value: "high", name: "High" }',
+      '  ] }',
+      '];',
+      'function write(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }',
+      'const pendingCancel = new Map();',
+      'const pendingPerms = new Map();',
+      'let srvReqId = 100;',
+      'const initDelayMs = Number(process.env.FAKE_DSH_INIT_DELAY_MS || "0");',
+      'const rejectDupInit = process.env.FAKE_DSH_REJECT_DUPLICATE_INIT === "1";',
+      'const failFirstInit = process.env.FAKE_DSH_FAIL_FIRST_INIT === "1";',
+      'const holdConfigUntilCancel = process.env.FAKE_DSH_HOLD_CONFIG_UNTIL_CANCEL === "1";',
+      'const heldConfigReplies = [];',
+      'let heldConfigReleased = false;',
+      'let initAttempt = 0;',
+      'let initAccepted = 0;',
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed.startsWith("{")) return;',
+      '  const msg = JSON.parse(trimmed);',
+      '  if (msg.id !== undefined && msg.method === undefined) {',
+      '    const cb = pendingPerms.get(String(msg.id));',
+      '    if (cb) { pendingPerms.delete(String(msg.id)); cb(msg.result); }',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/cancel") {',
+      '    const sid = msg.params?.sessionId;',
+      '    logEvent({ type: "cancel", sessionId: sid });',
+      '    if (heldConfigReplies.length > 0) {',
+      '      heldConfigReleased = true;',
+      '      while (heldConfigReplies.length > 0) {',
+      '        const reply = heldConfigReplies.shift();',
+      '        reply();',
+      '      }',
+      '    }',
+      '    const waiter = pendingCancel.get(sid);',
+      '    if (waiter) {',
+      '      pendingCancel.delete(sid);',
+      '      write({ jsonrpc: "2.0", id: waiter.id, result: { stopReason: "cancelled" } });',
+      '    }',
+      '    return;',
+      '  }',
+      '  const { id, method, params = {} } = msg;',
+      '  if (method === "initialize") {',
+      '    initAttempt += 1;',
+      '    logEvent({ type: "initialize", attempt: initAttempt });',
+      '    if (failFirstInit && initAttempt === 1) {',
+      '      const failInit = () => write({ jsonrpc: "2.0", id, error: { code: -32000, message: "transient initialize failure" } });',
+      '      if (initDelayMs > 0) setTimeout(failInit, initDelayMs); else failInit();',
+      '    } else if (rejectDupInit && initAccepted >= 1) {',
+      '      write({ jsonrpc: "2.0", id, error: { code: -32000, message: "duplicate initialize" } });',
+      '    } else {',
+      '      initAccepted += 1;',
+      '      const okInit = () => write({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentInfo: { name: "dsh-acp", version: "0.4.0-rc.1" }, configOptions } });',
+      '      if (initDelayMs > 0) setTimeout(okInit, initDelayMs); else okInit();',
+      '    }',
+      '  } else if (method === "session/list") {',
+      '    if (!params.cursor) {',
+      '      write({ jsonrpc: "2.0", id, result: { sessions: [{ sessionId: "sess_dsh_1", cwd: "/tmp/dsh-proj-1", title: "First DSH", updatedAt: "2026-12-20T10:00:00Z" }], nextCursor: "page2" } });',
+      '    } else if (params.cursor === "page2") {',
+      '      write({ jsonrpc: "2.0", id, result: { sessions: [{ sessionId: "sess_dsh_2", cwd: "/tmp/dsh-proj-2", title: "Second DSH", updatedAt: "2026-12-21T10:00:00Z" }], nextCursor: null } });',
+      '    } else {',
+      '      write({ jsonrpc: "2.0", id, result: { sessions: [], nextCursor: null } });',
+      '    }',
+      '  } else if (method === "session/new") {',
+      '    logEvent({ type: "new", params });',
+      '    write({ jsonrpc: "2.0", id, result: { sessionId: "sess_new_1", configOptions } });',
+      '  } else if (method === "session/load") {',
+      '    write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found: session/load" } });',
+      '  } else if (method === "session/resume") {',
+      '    logEvent({ type: "resume", params });',
+      '    write({ jsonrpc: "2.0", id, result: { sessionId: params.sessionId, configOptions } });',
+      '  } else if (method === "session/set_config_option") {',
+      '    logEvent({ type: "set_config_option", params });',
+      '    const sendReply = () => write({ jsonrpc: "2.0", id, result: { configOptions } });',
+      '    if (holdConfigUntilCancel && !heldConfigReleased) {',
+      '      heldConfigReplies.push(sendReply);',
+      '    } else {',
+      '      sendReply();',
+      '    }',
+      '  } else if (method === "session/prompt") {',
+      '    const sid = params.sessionId;',
+      '    const text = Array.isArray(params.prompt) ? (params.prompt[0]?.text || "") : "";',
+      '    logEvent({ type: "prompt", sessionId: sid, text });',
+      '    if (text === "cancel-me") {',
+      '      pendingCancel.set(sid, { id });',
+      '      write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working..." } } } });',
+      '      return;',
+      '    }',
+      '    if (text.startsWith("need-permission:")) {',
+      '      const tcId = `tc_${text.slice(16)}`;',
+      '      write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: tcId, title: "Run shell command", kind: "execute", rawInput: { command: "echo hello-dsh" } } } });',
+      '      const reqId = srvReqId++;',
+      '      pendingPerms.set(String(reqId), (permResult) => {',
+      '        logEvent({ type: "permission_result", tcId, permResult });',
+      '        write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", permissionResult: permResult } });',
+      '      });',
+      '      write({ jsonrpc: "2.0", id: reqId, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: tcId }, options: [{ optionId: "allow-once", kind: "allow_once", name: "Allow once" }, { optionId: "reject-once", kind: "reject_once", name: "Reject once" }] } });',
+      '      return;',
+      '    }',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `thinking:${text}` } } } });',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "tc_1", title: "Read file", kind: "read", rawInput: { path: "README.md" } } } });',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "tc_1", status: "completed" } } });',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `reply:${text}` } } } });',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 256, size: 128000 } } });',
+      '    write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });',
+      '  } else {',
+      '    write({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown method: ${method}` } });',
+      '  }',
+      '});',
+      '',
+    ].join("\n"),
+  );
+
+  let fakeDshBin;
+  if (process.platform === "win32") {
+    fakeDshBin = path.join(fakeDshDir, "dsh.cmd");
+    fs.writeFileSync(fakeDshBin, `@ECHO off\r\n"${process.execPath}" "${fakeDshScript}" %*\r\n`);
+  } else {
+    fakeDshBin = path.join(fakeDshDir, "dsh");
+    fs.writeFileSync(fakeDshBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeDshScript}" "$@"\n`);
+    fs.chmodSync(fakeDshBin, 0o755);
+  }
+
+  const dshPluginDir = path.join(rootDir, "plugins/dsh-acp");
+  const dshBaseEnv = {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    DSH_BINARY: fakeDshBin,
+    DSH_PROFILE: "custom-acp-profile",
+    DSH_PATCH: fakeDshPatch,
+    DSH_HOME: fakeDshHome,
+    FAKE_DSH_LOG: fakeDshLog,
+  };
+
+  // 5a. Probe, launch, multi-turn streaming, discover, models, session/load -> session/resume
+  const dshClient1 = createInteractiveAdapter(dshPluginDir, dshBaseEnv);
+  try {
+    const initResp = await dshClient1.rpc("initialize", { protocolVersion: 1 });
+    assert.equal(initResp.result.capabilities.history, false);
+    assert.equal(initResp.result.capabilities.approvals, true);
+    assert.equal(initResp.result.capabilities.discover, true);
+    assert.equal(initResp.result.capabilities.resume, true);
+
+    const probeResp = await dshClient1.rpc("agenthub/probe", {});
+    assert.equal(probeResp.result.available, true);
+    assert.equal(probeResp.result.binary_path, fakeDshBin);
+    assert.equal(probeResp.result.version, "dsh 0.4.0-rc.1");
+
+    const discResp = await dshClient1.rpc("agenthub/discover", {});
+    assert.equal(discResp.result.sessions.length, 2);
+    assert.deepEqual(
+      discResp.result.sessions.map((s) => s.id),
+      ["dshacp_sess_dsh_2", "dshacp_sess_dsh_1"],
+    );
+
+    const modelsResp = await dshClient1.rpc("agenthub/models", {});
+    assert.ok(modelsResp.result.models.some((m) => m.id === "deepseek-chat"));
+    assert.ok(modelsResp.result.models.some((m) => m.id === "deepseek-reasoner"));
+
+    const histResp = await dshClient1.rpc("agenthub/history", { sessionId: "dshacp_sess_dsh_1" });
+    assert.deepEqual(histResp.result.items, []);
+
+    const newResp = await dshClient1.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+      _meta: { model: "deepseek-reasoner", effort: "high" },
+    });
+    assert.equal(newResp.result.sessionId, "dshacp_sess_new_1");
+
+    const turn1 = await dshClient1.rpc("session/prompt", {
+      sessionId: "dshacp_sess_new_1",
+      prompt: [{ type: "text", text: "turn 1" }],
+    });
+    assert.equal(turn1.result.stopReason, "end_turn");
+
+    const turn2 = await dshClient1.rpc("session/prompt", {
+      sessionId: "dshacp_sess_new_1",
+      prompt: [{ type: "text", text: "turn 2" }],
+      _meta: { model: "deepseek-chat", effort: "low" },
+    });
+    assert.equal(turn2.result.stopReason, "end_turn");
+
+    const updateTypes = new Set(
+      dshClient1.notifications
+        .filter((n) => n.method === "session/update")
+        .map((n) => n.params?.update?.sessionUpdate),
+    );
+    for (const expectedType of [
+      "agent_thought_chunk",
+      "tool_call",
+      "tool_call_update",
+      "agent_message_chunk",
+      "usage_update",
+    ]) {
+      assert.ok(updateTypes.has(expectedType), `Missing update type: ${expectedType}`);
+    }
+    for (const n of dshClient1.notifications.filter((x) => x.method === "session/update")) {
+      assert.equal(n.params.sessionId, "dshacp_sess_new_1");
+    }
+
+    // Active session load should succeed without calling upstream session/resume
+    const activeLoad = await dshClient1.rpc("session/load", {
+      sessionId: "dshacp_sess_new_1",
+      cwd: "/tmp/dsh-workspace",
+    });
+    assert.equal(activeLoad.result.sessionId, "dshacp_sess_new_1");
+
+    // Validation checks: invalid session ID and non-absolute cwd
+    const badIdLoad = await dshClient1.rpc("session/load", {
+      sessionId: "dshacp_../escape",
+      cwd: "/tmp/dsh-workspace",
+    });
+    assert.equal(badIdLoad.error?.code, -32602);
+    const badCwdLoad = await dshClient1.rpc("session/load", {
+      sessionId: "dshacp_sess_dsh_1",
+      cwd: "relative/path",
+    });
+    assert.equal(badCwdLoad.error?.code, -32602);
+  } finally {
+    dshClient1.close();
+  }
+
+  // Fresh adapter instance translating session/load -> upstream session/resume
+  const dshClientResume = createInteractiveAdapter(dshPluginDir, dshBaseEnv);
+  try {
+    const resumed = await dshClientResume.rpc("session/load", {
+      sessionId: "dshacp_sess_dsh_2",
+      cwd: "/tmp/dsh-proj-2",
+      mcpServers: [],
+    });
+    assert.equal(resumed.result.sessionId, "dshacp_sess_dsh_2");
+  } finally {
+    dshClientResume.close();
+  }
+
+  const dshEvents = fs
+    .readFileSync(fakeDshLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const spawnEvt = dshEvents.find((e) => e.type === "spawn");
+  assert.deepEqual(spawnEvt.argv, [
+    "--profile",
+    "custom-acp-profile",
+    "--from-default-profile",
+    "acp",
+    "--patch",
+    fakeDshPatch,
+  ]);
+  assert.equal(spawnEvt.dshHome, fakeDshHome);
+  const configOpts = dshEvents.filter((e) => e.type === "set_config_option");
+  assert.ok(configOpts.some((e) => e.params.configId === "model" && e.params.value === "deepseek-reasoner"));
+  assert.ok(configOpts.some((e) => e.params.configId === "reasoning_effort" && e.params.value === "high"));
+  assert.ok(configOpts.some((e) => e.params.configId === "model" && e.params.value === "deepseek-chat"));
+  assert.ok(configOpts.some((e) => e.params.configId === "reasoning_effort" && e.params.value === "low"));
+  const resumeEvts = dshEvents.filter((e) => e.type === "resume");
+  assert.equal(resumeEvts.length, 1);
+  assert.equal(resumeEvts[0].params.sessionId, "sess_dsh_2");
+  assert.equal(resumeEvts[0].params.cwd, "/tmp/dsh-proj-2");
+  console.log("PASS: dsh_acp probe, multi-turn streaming, discover, models & session/load->resume test");
+
+  // 5b. Missing dsh binary handling
+  const [dshMissingProbe, dshMissingDisc, dshMissingNew] = await callAdapterRaw(
+    dshPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      DSH_BINARY: path.join(tmpHome, "does-not-exist", "dsh"),
+      PATH: "",
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["session/new", { cwd: "/tmp/dsh-workspace", mcpServers: [] }],
+    ],
+  );
+  assert.equal(dshMissingProbe.result.available, false);
+  assert.equal(dshMissingProbe.result.binary_path, null);
+  assert.ok(dshMissingProbe.result.error);
+  assert.deepEqual(dshMissingDisc.result.sessions, []);
+  assert.ok(dshMissingNew.error);
+  console.log("PASS: dsh_acp missing binary test");
+
+  // 5c. session/cancel returning stopReason: "cancelled"
+  const dshCancelClient = createInteractiveAdapter(dshPluginDir, dshBaseEnv);
+  try {
+    const newSess = await dshCancelClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    const promptPromise = dshCancelClient.rpc("session/prompt", {
+      sessionId: newSess.result.sessionId,
+      prompt: [{ type: "text", text: "cancel-me" }],
+    });
+    await dshCancelClient.waitForNotification(
+      (n) => n.method === "session/update" && n.params?.update?.sessionUpdate === "agent_message_chunk",
+    );
+    dshCancelClient.notify("session/cancel", { sessionId: newSess.result.sessionId });
+    const cancelledResp = await promptPromise;
+    assert.equal(cancelledResp.result.stopReason, "cancelled");
+  } finally {
+    dshCancelClient.close();
+  }
+  console.log("PASS: dsh_acp session/cancel test");
+
+  // 5d. session/request_permission metadata enrichment + allow-once, reject-once, fail-closed cancel/invalid
+  const permDecisions = [
+    { result: { outcome: { outcome: "selected", optionId: "allow-once" } } },
+    { result: { outcome: { outcome: "selected", optionId: "reject-once" } } },
+    { result: { outcome: { outcome: "cancelled" } } },
+    { result: { outcome: { outcome: "selected", optionId: "allow-always-invalid" } } },
+  ];
+  const seenPermRequests = [];
+  let permIdx = 0;
+  const dshPermClient = createInteractiveAdapter(dshPluginDir, dshBaseEnv, (req, respond) => {
+    if (req.method === "session/request_permission") {
+      seenPermRequests.push(req);
+      const reply = permDecisions[permIdx++];
+      respond(reply);
+    }
+  });
+  try {
+    const newSess = await dshPermClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    const sid = newSess.result.sessionId;
+    const pAllow = await dshPermClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need-permission:allow" }],
+    });
+    const pReject = await dshPermClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need-permission:reject" }],
+    });
+    const pCancel = await dshPermClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need-permission:cancel" }],
+    });
+    const pInvalid = await dshPermClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need-permission:invalid" }],
+    });
+
+    assert.equal(seenPermRequests.length, 4);
+    for (const req of seenPermRequests) {
+      assert.equal(req.params.sessionId, sid);
+      assert.equal(req.params.toolCall.title, "Run shell command");
+      assert.equal(req.params.toolCall.kind, "execute");
+      assert.deepEqual(req.params.toolCall.rawInput, { command: "echo hello-dsh" });
+    }
+    assert.deepEqual(pAllow.result.permissionResult, {
+      outcome: { outcome: "selected", optionId: "allow-once" },
+    });
+    assert.deepEqual(pReject.result.permissionResult, {
+      outcome: { outcome: "selected", optionId: "reject-once" },
+    });
+    assert.deepEqual(pCancel.result.permissionResult, {
+      outcome: { outcome: "cancelled" },
+    });
+    assert.deepEqual(pInvalid.result.permissionResult, {
+      outcome: { outcome: "selected", optionId: "reject-once" },
+    });
+  } finally {
+    dshPermClient.close();
+  }
+  console.log("PASS: dsh_acp session/request_permission enrichment & fail-closed test");
+
+  // 5e. Cold-start concurrent discover deduplicates initialize & failed initialize is retryable
+  const concurrentInitLog = path.join(fakeDshDir, "fake-dsh-concurrent.jsonl");
+  const dshConcurrentClient = createInteractiveAdapter(dshPluginDir, {
+    ...dshBaseEnv,
+    FAKE_DSH_LOG: concurrentInitLog,
+    FAKE_DSH_INIT_DELAY_MS: "100",
+    FAKE_DSH_REJECT_DUPLICATE_INIT: "1",
+  });
+  try {
+    const [disc1, disc2] = await Promise.all([
+      dshConcurrentClient.rpc("agenthub/discover", {}),
+      dshConcurrentClient.rpc("agenthub/discover", {}),
+    ]);
+    assert.equal(disc1.error, undefined);
+    assert.equal(disc2.error, undefined);
+    assert.equal(disc1.result.sessions.length, 2);
+    assert.equal(disc2.result.sessions.length, 2);
+  } finally {
+    dshConcurrentClient.close();
+  }
+  const concurrentEvents = fs
+    .readFileSync(concurrentInitLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(concurrentEvents.filter((e) => e.type === "spawn").length, 1);
+  assert.equal(concurrentEvents.filter((e) => e.type === "initialize").length, 1);
+
+  const retryInitLog = path.join(fakeDshDir, "fake-dsh-retry.jsonl");
+  const dshRetryClient = createInteractiveAdapter(dshPluginDir, {
+    ...dshBaseEnv,
+    FAKE_DSH_LOG: retryInitLog,
+    FAKE_DSH_INIT_DELAY_MS: "50",
+    FAKE_DSH_FAIL_FIRST_INIT: "1",
+    FAKE_DSH_REJECT_DUPLICATE_INIT: "1",
+  });
+  try {
+    const [fail1, fail2] = await Promise.all([
+      dshRetryClient.rpc("agenthub/discover", {}),
+      dshRetryClient.rpc("agenthub/discover", {}),
+    ]);
+    assert.equal(fail1.error?.code, -32000);
+    assert.match(fail1.error?.message || "", /transient initialize failure/);
+    assert.equal(fail2.error?.code, -32000);
+    assert.match(fail2.error?.message || "", /transient initialize failure/);
+
+    const [ok1, ok2] = await Promise.all([
+      dshRetryClient.rpc("agenthub/discover", {}),
+      dshRetryClient.rpc("agenthub/discover", {}),
+    ]);
+    assert.equal(ok1.error, undefined);
+    assert.equal(ok2.error, undefined);
+    assert.equal(ok1.result.sessions.length, 2);
+    assert.equal(ok2.result.sessions.length, 2);
+  } finally {
+    dshRetryClient.close();
+  }
+  const retryEvents = fs
+    .readFileSync(retryInitLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(retryEvents.filter((e) => e.type === "spawn").length, 1);
+  assert.equal(retryEvents.filter((e) => e.type === "initialize").length, 2);
+  console.log("PASS: dsh_acp concurrent cold-start initialize deduplication & retry test");
+
+  // 5f. Cancel during delayed prompt preparation prevents upstream session/prompt dispatch
+  const prepCancelLog = path.join(fakeDshDir, "fake-dsh-prep-cancel.jsonl");
+  const readJsonl = (filePath) =>
+    fs.existsSync(filePath)
+      ? fs
+          .readFileSync(filePath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : [];
+  const waitForLogEvent = async (filePath, predicate, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const events = readJsonl(filePath);
+      if (events.some(predicate)) return events;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("Timed out waiting for fake DSH log event");
+  };
+  const dshPrepCancelClient = createInteractiveAdapter(dshPluginDir, {
+    ...dshBaseEnv,
+    FAKE_DSH_LOG: prepCancelLog,
+    FAKE_DSH_HOLD_CONFIG_UNTIL_CANCEL: "1",
+  });
+  try {
+    const newSess = await dshPrepCancelClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    const sid = newSess.result.sessionId;
+
+    const cancelledPromptPromise = dshPrepCancelClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "cancelled-during-prep" }],
+      _meta: { model: "deepseek-reasoner", effort: "high" },
+    });
+    await waitForLogEvent(
+      prepCancelLog,
+      (e) => e.type === "set_config_option" && e.params?.value === "deepseek-reasoner",
+    );
+    dshPrepCancelClient.notify("session/cancel", { sessionId: sid });
+    const cancelledResp = await cancelledPromptPromise;
+    assert.equal(cancelledResp.error, undefined);
+    assert.equal(cancelledResp.result.stopReason, "cancelled");
+
+    const afterCancelEvents = readJsonl(prepCancelLog);
+    assert.equal(afterCancelEvents.filter((e) => e.type === "cancel").length, 1);
+    assert.equal(afterCancelEvents.filter((e) => e.type === "prompt").length, 0);
+    assert.equal(afterCancelEvents.filter((e) => e.type === "set_config_option").length, 1);
+
+    const nextTurnResp = await dshPrepCancelClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "next-turn-after-prep-cancel" }],
+    });
+    assert.equal(nextTurnResp.error, undefined);
+    assert.equal(nextTurnResp.result.stopReason, "end_turn");
+
+    const finalEvents = readJsonl(prepCancelLog);
+    const prompts = finalEvents.filter((e) => e.type === "prompt");
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].text, "next-turn-after-prep-cancel");
+  } finally {
+    dshPrepCancelClient.close();
+  }
+  console.log("PASS: dsh_acp cancel during delayed prompt preparation test");
+
+  // 5. Child process & probe diagnostics hardening tests
+  const diagDir = path.join(tmpHome, "diag-fixtures");
+  fs.mkdirSync(diagDir, { recursive: true });
+  const missingGeminiPath = path.join(diagDir, "missing-gemini-bin");
+  const missingGrokPath = path.join(diagDir, "missing-grok-bin");
+  const missingZcodePath = path.join(diagDir, "missing-zcode.cjs");
+
+  // 5a. Invalid override probes (missing path and directory path)
+  const [gemProbeMissing] = await callAdapter(
+    path.join(rootDir, "plugins/gemini-cli"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: missingGeminiPath },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(gemProbeMissing.available, false);
+  assert.equal(gemProbeMissing.binary_path, null);
+  assert.equal(gemProbeMissing.version, null);
+  assert.ok(gemProbeMissing.error.includes("GEMINI_BINARY"));
+  assert.ok(gemProbeMissing.error.includes(missingGeminiPath));
+
+  const [gemProbeDir] = await callAdapter(
+    path.join(rootDir, "plugins/gemini-cli"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: diagDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(gemProbeDir.available, false);
+  assert.ok(gemProbeDir.error.includes("GEMINI_BINARY"));
+  assert.ok(gemProbeDir.error.includes(diagDir));
+
+  const [grokProbeMissing] = await callAdapter(
+    path.join(rootDir, "plugins/grok-build"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: missingGrokPath },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(grokProbeMissing.available, false);
+  assert.equal(grokProbeMissing.binary_path, null);
+  assert.equal(grokProbeMissing.version, null);
+  assert.ok(grokProbeMissing.error.includes("GROK_BINARY"));
+  assert.ok(grokProbeMissing.error.includes(missingGrokPath));
+
+  const [zcodeProbeMissing] = await callAdapter(
+    path.join(rootDir, "plugins/zcode"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath, ZCODE_APP_SERVER_PATH: missingZcodePath },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(zcodeProbeMissing.available, false);
+  assert.equal(zcodeProbeMissing.version, null);
+  assert.ok(zcodeProbeMissing.error.includes("ZCODE_APP_SERVER_PATH"));
+  assert.ok(zcodeProbeMissing.error.includes(missingZcodePath));
+  console.log("PASS: invalid override probe diagnostics tests");
+
+  // 5b. grok-build resumable gating when grok is missing vs present
+  const [grokDiscMissing] = await callAdapter(
+    path.join(rootDir, "plugins/grok-build"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      GROK_HOME: path.join(tmpHome, ".grok"),
+      GROK_BINARY: "",
+      PATH: "",
+    },
+    [["agenthub/discover", {}]],
+  );
+  assert.equal(grokDiscMissing.sessions.length, 1);
+  assert.equal(grokDiscMissing.sessions[0].resumable, false);
+
+  const existingGrokStub = path.join(diagDir, "grok-stub");
+  fs.writeFileSync(existingGrokStub, "#!/bin/sh\nexit 0\n");
+  const [grokDiscPresent] = await callAdapter(
+    path.join(rootDir, "plugins/grok-build"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      GROK_HOME: path.join(tmpHome, ".grok"),
+      GROK_BINARY: existingGrokStub,
+      PATH: "",
+    },
+    [["agenthub/discover", {}]],
+  );
+  assert.equal(grokDiscPresent.sessions.length, 1);
+  assert.equal(grokDiscPresent.sessions[0].resumable, true);
+  console.log("PASS: grok_build resumable gating tests");
+
+  // 5c. Spawn EACCES handling (no uncaught crash; adapter stays responsive)
+  if (process.platform !== "win32") {
+    const nonExecFile = path.join(diagDir, "non-exec-bin");
+    fs.writeFileSync(nonExecFile, "#!/bin/sh\necho should-not-run\n");
+    fs.chmodSync(nonExecFile, 0o644);
+    const dummyZcodeScript = path.join(diagDir, "dummy-zcode.cjs");
+    fs.writeFileSync(dummyZcodeScript, "process.exit(0);\n");
+
+    const [gemEacces, gemAlive] = await callAdapterRaw(
+      path.join(rootDir, "plugins/gemini-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: nonExecFile },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.equal(gemEacces.error?.code, -32000);
+    assert.match(gemEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(gemEacces.error?.message?.includes(nonExecFile));
+    assert.equal(gemAlive.result?.protocolVersion, "1.0");
+
+    const [zcodeEacces, zcodeAlive] = await callAdapterRaw(
+      path.join(rootDir, "plugins/zcode"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        ZCODE_DB: dbPath,
+        NODE_BINARY: nonExecFile,
+        ZCODE_APP_SERVER_PATH: dummyZcodeScript,
+      },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.equal(zcodeEacces.error?.code, -32000);
+    assert.match(zcodeEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.equal(zcodeAlive.result?.protocolVersion, "1.0");
+
+    const [grokNewForEacces, grokEacces, grokAlive] = await callAdapterRaw(
+      path.join(rootDir, "plugins/grok-build"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: nonExecFile },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "hello" }] }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.ok(grokNewForEacces.result?.sessionId);
+    assert.equal(grokEacces.error?.code, -32000);
+    assert.match(grokEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(grokEacces.error?.message?.includes(nonExecFile));
+    assert.equal(grokAlive.result?.protocolVersion, "1.0");
+    console.log("PASS: spawn EACCES handling tests");
+  }
+
+  // 5d. Non-zero exit diagnostics: classify exit reason without leaking raw stderr
+  const syntheticEmailMarker = "synthetic.user+diag@example.invalid";
+  const syntheticPrivateNoteMarker = "PRIVATE_NOTE_CANARY_9f8e7d";
+
+  const authFailingScript = path.join(diagDir, "fail-auth-stderr.mjs");
+  fs.writeFileSync(
+    authFailingScript,
+    `#!${process.execPath}\nprocess.stderr.write("Authentication required: please login\\nAccount: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
+  );
+  if (process.platform !== "win32") fs.chmodSync(authFailingScript, 0o755);
+
+  const genericFailingScript = path.join(diagDir, "fail-generic-stderr.mjs");
+  fs.writeFileSync(
+    genericFailingScript,
+    `#!${process.execPath}\nprocess.stderr.write("Unexpected internal failure\\nAccount: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n");\nprocess.exit(2);\n`,
+  );
+  if (process.platform !== "win32") fs.chmodSync(genericFailingScript, 0o755);
+
+  const assertSanitizedExitResponse = (resp, expectedCodeText, expectedCategory, forbiddenLegacyCode) => {
+    assert.equal(resp.error?.code, -32000);
+    const msg = resp.error?.message || "";
+    const serialized = JSON.stringify(resp);
+    assert.ok(msg.includes(expectedCodeText), `Expected '${expectedCodeText}' in: ${msg}`);
+    assert.ok(msg.includes(expectedCategory), `Expected '${expectedCategory}' in: ${msg}`);
+    assert.ok(!serialized.includes(syntheticEmailMarker), `Synthetic email marker leaked into response: ${serialized}`);
+    assert.ok(
+      !serialized.includes(syntheticPrivateNoteMarker),
+      `Synthetic private note marker leaked into response: ${serialized}`,
+    );
+    if (forbiddenLegacyCode) {
+      assert.ok(!msg.includes(forbiddenLegacyCode), `Legacy code '${forbiddenLegacyCode}' present in: ${msg}`);
+    }
+  };
+
+  const [zcodeAuthExitErr] = await callAdapterRaw(
+    path.join(rootDir, "plugins/zcode"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath, ZCODE_APP_SERVER_PATH: authFailingScript },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assertSanitizedExitResponse(zcodeAuthExitErr, "code 1", "authentication error", "zcode_process_exited");
+
+  const [zcodeGenericExitErr] = await callAdapterRaw(
+    path.join(rootDir, "plugins/zcode"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath, ZCODE_APP_SERVER_PATH: genericFailingScript },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assertSanitizedExitResponse(zcodeGenericExitErr, "code 2", "process exit error", "zcode_process_exited");
+  assert.notEqual(zcodeAuthExitErr.error?.message, zcodeGenericExitErr.error?.message);
+
+  if (process.platform !== "win32") {
+    const [gemAuthExitErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/gemini-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: authFailingScript },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assertSanitizedExitResponse(gemAuthExitErr, "code 1", "authentication error", "gemini_acp_exited");
+
+    const [gemGenericExitErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/gemini-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome, GEMINI_BINARY: genericFailingScript },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assertSanitizedExitResponse(gemGenericExitErr, "code 2", "process exit error", "gemini_acp_exited");
+    assert.notEqual(gemAuthExitErr.error?.message, gemGenericExitErr.error?.message);
+
+    const [grokAuthExitErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/grok-build"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: authFailingScript },
+      [["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "hi" }] }]],
+    );
+    assertSanitizedExitResponse(grokAuthExitErr, "code 1", "authentication error", null);
+
+    const [grokGenericExitErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/grok-build"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        GROK_HOME: path.join(tmpHome, ".grok"),
+        GROK_BINARY: genericFailingScript,
+      },
+      [["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "hi" }] }]],
+    );
+    assertSanitizedExitResponse(grokGenericExitErr, "code 2", "process exit error", null);
+    assert.notEqual(grokAuthExitErr.error?.message, grokGenericExitErr.error?.message);
+  }
+  console.log("PASS: non-zero exit sanitized diagnostics tests");
+
+  // 5e. Bounded request & prompt timeouts
+  const hangingScript = path.join(diagDir, "hang.mjs");
+  fs.writeFileSync(hangingScript, `#!${process.execPath}\nsetInterval(() => {}, 60_000);\n`);
+  if (process.platform !== "win32") fs.chmodSync(hangingScript, 0o755);
+
+  const [zcodeTimeoutErr] = await callAdapterRaw(
+    path.join(rootDir, "plugins/zcode"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      ZCODE_DB: dbPath,
+      ZCODE_APP_SERVER_PATH: hangingScript,
+      ZCODE_REQUEST_TIMEOUT_MS: "150",
+    },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assert.equal(zcodeTimeoutErr.error?.code, -32000);
+  assert.match(zcodeTimeoutErr.error?.message || "", /timed out/i);
+  assert.ok(!zcodeTimeoutErr.error?.message?.includes("zcode_timeout"));
+
+  if (process.platform !== "win32") {
+    const [gemTimeoutErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/gemini-cli"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        GEMINI_CLI_HOME: tmpHome,
+        GEMINI_BINARY: hangingScript,
+        GEMINI_ACP_REQUEST_TIMEOUT_MS: "150",
+      },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assert.equal(gemTimeoutErr.error?.code, -32000);
+    assert.match(gemTimeoutErr.error?.message || "", /timed out/i);
+    assert.match(gemTimeoutErr.error?.message || "", /gemini/i);
+
+    const [grokTimeoutErr] = await callAdapterRaw(
+      path.join(rootDir, "plugins/grok-build"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        GROK_HOME: path.join(tmpHome, ".grok"),
+        GROK_BINARY: hangingScript,
+        GROK_PROMPT_TIMEOUT_MS: "150",
+      },
+      [["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "hi" }] }]],
+    );
+    assert.equal(grokTimeoutErr.error?.code, -32000);
+    assert.match(grokTimeoutErr.error?.message || "", /timed out/i);
+    assert.match(grokTimeoutErr.error?.message || "", /grok/i);
+  }
+  console.log("PASS: bounded request and prompt timeout tests");
+
+  // 5f. Probe executability, non-zero exit, timeout, signal, and healthy control fixtures
+  if (process.platform !== "win32") {
+    const probeNonExecFile = path.join(diagDir, "probe-non-exec");
+    fs.writeFileSync(probeNonExecFile, "#!/bin/sh\necho 1.2.3\n");
+    fs.chmodSync(probeNonExecFile, 0o644);
+
+    const probeSignalScript = path.join(diagDir, "probe-signal.mjs");
+    fs.writeFileSync(
+      probeSignalScript,
+      `#!${process.execPath}\nprocess.stderr.write("Account: ${syntheticEmailMarker}\\nNote: ${syntheticPrivateNoteMarker}\\n");\nprocess.kill(process.pid, "SIGTERM");\n`,
+    );
+    fs.chmodSync(probeSignalScript, 0o755);
+
+    const probeHealthyScript = path.join(diagDir, "probe-healthy.mjs");
+    fs.writeFileSync(probeHealthyScript, `#!${process.execPath}\nprocess.stdout.write("1.2.3\\n");\nprocess.exit(0);\n`);
+    fs.chmodSync(probeHealthyScript, 0o755);
+
+    const probeTargets = [
+      {
+        name: "gemini-cli",
+        dir: path.join(rootDir, "plugins/gemini-cli"),
+        baseEnv: { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome },
+        binEnv: "GEMINI_BINARY",
+        timeoutEnv: "GEMINI_PROBE_TIMEOUT_MS",
+      },
+      {
+        name: "grok-build",
+        dir: path.join(rootDir, "plugins/grok-build"),
+        baseEnv: { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok") },
+        binEnv: "GROK_BINARY",
+        timeoutEnv: "GROK_PROBE_TIMEOUT_MS",
+      },
+    ];
+
+    for (const target of probeTargets) {
+      // Non-executable regular file (0644 -> EACCES)
+      const [probeEacces] = await callAdapter(
+        target.dir,
+        { ...target.baseEnv, [target.binEnv]: probeNonExecFile },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(probeEacces.available, false, `${target.name} 0644 probe must be unavailable`);
+      assert.equal(probeEacces.binary_path, probeNonExecFile);
+      assert.equal(probeEacces.version, null);
+      assert.match(probeEacces.error || "", /permission error.*EACCES/i);
+
+      // Script exiting with code 2 on --version (must not leak stderr canaries)
+      const [probeExit2] = await callAdapter(
+        target.dir,
+        { ...target.baseEnv, [target.binEnv]: genericFailingScript },
+        [["agenthub/probe", {}]],
+      );
+      const exit2Serialized = JSON.stringify(probeExit2);
+      assert.equal(probeExit2.available, false, `${target.name} exit-2 probe must be unavailable`);
+      assert.equal(probeExit2.binary_path, genericFailingScript);
+      assert.equal(probeExit2.version, null);
+      assert.ok((probeExit2.error || "").includes("code 2"));
+      assert.ok((probeExit2.error || "").includes("process exit error"));
+      assert.ok(!exit2Serialized.includes(syntheticEmailMarker));
+      assert.ok(!exit2Serialized.includes(syntheticPrivateNoteMarker));
+
+      // Script timing out on --version (ETIMEDOUT)
+      const [probeTimeout] = await callAdapter(
+        target.dir,
+        { ...target.baseEnv, [target.binEnv]: hangingScript, [target.timeoutEnv]: "150" },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(probeTimeout.available, false, `${target.name} timeout probe must be unavailable`);
+      assert.equal(probeTimeout.binary_path, hangingScript);
+      assert.equal(probeTimeout.version, null);
+      assert.match(probeTimeout.error || "", /probe timeout|timed out/i);
+
+      // Script terminated by signal on --version (SIGTERM)
+      const [probeSignal] = await callAdapter(
+        target.dir,
+        { ...target.baseEnv, [target.binEnv]: probeSignalScript },
+        [["agenthub/probe", {}]],
+      );
+      const signalSerialized = JSON.stringify(probeSignal);
+      assert.equal(probeSignal.available, false, `${target.name} signal probe must be unavailable`);
+      assert.equal(probeSignal.binary_path, probeSignalScript);
+      assert.equal(probeSignal.version, null);
+      assert.ok((probeSignal.error || "").includes("SIGTERM"));
+      assert.ok((probeSignal.error || "").includes("signal termination"));
+      assert.ok(!signalSerialized.includes(syntheticEmailMarker));
+      assert.ok(!signalSerialized.includes(syntheticPrivateNoteMarker));
+
+      // Healthy control fixture (--version exits 0 with version output)
+      const [probeHealthy] = await callAdapter(
+        target.dir,
+        { ...target.baseEnv, [target.binEnv]: probeHealthyScript },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(probeHealthy.available, true, `${target.name} healthy probe must be available`);
+      assert.equal(probeHealthy.binary_path, probeHealthyScript);
+      assert.equal(probeHealthy.version, "1.2.3");
+      assert.equal(probeHealthy.error, null);
+    }
+    console.log("PASS: probe executability, exit/signal/timeout, and healthy control tests");
+  }
+
+  // 6. Helper to create isolated temporary plugin repositories under tmpHome
   const fixturesRoot = path.join(tmpHome, "registry-fixtures");
   fs.mkdirSync(fixturesRoot, { recursive: true });
   let fixtureSeq = 0;
