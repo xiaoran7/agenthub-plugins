@@ -101,8 +101,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/cc-switch/adapter.mjs",
-          "sha256": "f2d41bdbdc9f71c98ed85fdfea53ffbae3ce40c61fc1c647b60891fb31b64d4a",
-          "size": 30770
+          "sha256": "d99b07ba3c160bc17dd69828f557010a7b39e5daef093347d903c18e5d1d03b1",
+          "size": 30946
         },
         {
           "path": "icon.svg",

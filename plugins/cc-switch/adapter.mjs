@@ -162,6 +162,9 @@ export function readAllowlistedSettings(configDir) {
     } else if (key === "managedApps" || key === "disabledFeatures") {
       const sanitized = sanitizeIdentifierArray(val);
       if (sanitized !== null) {
+        if (key === "disabledFeatures" && val.includes("routing") && !sanitized.includes("routing")) {
+          sanitized[MAX_SETTINGS_ARRAY_ITEMS - 1] = "routing";
+        }
         filtered[key] = sanitized;
       }
     } else if (key === "language") {

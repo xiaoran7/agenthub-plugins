@@ -776,6 +776,19 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       );
       assert.equal(capProbe.diagnostics.settings.managedApps.length, 64);
       assert.equal("disabledFeatures" in capProbe.diagnostics.settings, false);
+      fs.copyFileSync(v32DbPath, path.join(capDir, "cc-switch.db"));
+      fs.writeFileSync(
+        path.join(capDir, "settings.json"),
+        JSON.stringify({ disabledFeatures: [...eightyApps, "routing"], enableLocalProxy: true }),
+      );
+      const [lateRouting] = await callAdapter(
+        path.join(rootDir, "plugins/cc-switch"),
+        { HOME: tmpHome, USERPROFILE: tmpHome, CC_SWITCH_CONFIG_DIR: capDir },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(lateRouting.diagnostics.settings.disabledFeatures.length, 64);
+      assert.ok(lateRouting.diagnostics.settings.disabledFeatures.includes("routing"));
+      assert.equal(v32Requests.length, 0);
 
       // Non-array managedApps falls back to treating all apps as managed and keeps proxy probing active
       const fallbackDir = path.join(tmpHome, "cc-switch-non-array-fallback");
