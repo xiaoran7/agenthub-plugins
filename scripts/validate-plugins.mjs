@@ -415,6 +415,7 @@ try {
   const openclawDir = path.join(rootDir, "plugins/openclaw");
   const fakeOcScript = path.join(tmpHome, "fake-openclaw.mjs");
   const fakeOcSpawnCountFile = path.join(tmpHome, "fake-openclaw-spawns.txt");
+  const fakeOcPromptLogFile = path.join(tmpHome, "fake-openclaw-prompts.jsonl");
   fs.writeFileSync(
     fakeOcScript,
     `import fs from "node:fs";
@@ -554,6 +555,10 @@ rl.on("line", (line) => {
       return;
     }
     const text = Array.isArray(params.prompt) ? String(params.prompt[0]?.text || "") : "";
+    const promptLogFile = process.env.FAKE_OC_PROMPT_LOG_FILE;
+    if (promptLogFile) {
+      fs.appendFileSync(promptLogFile, JSON.stringify({ sessionId: sid, text }) + "\\n", "utf8");
+    }
 
     if (text === "turn1-approval") {
       write({
@@ -821,12 +826,36 @@ rl.on("line", (line) => {
     const notify = (method, params = {}) => {
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
     };
+    const writeBatch = (items) => {
+      const promises = [];
+      const lines = [];
+      for (const item of items) {
+        if (item.request) {
+          const id = nextId++;
+          promises.push(
+            new Promise((resolve) => {
+              pending.set(id, { resolve });
+            }),
+          );
+          lines.push(
+            JSON.stringify({ jsonrpc: "2.0", id, method: item.method, params: item.params ?? {} }),
+          );
+        } else {
+          lines.push(
+            JSON.stringify({ jsonrpc: "2.0", method: item.method, params: item.params ?? {} }),
+          );
+        }
+      }
+      child.stdin.write(lines.join("\n") + "\n");
+      return promises;
+    };
 
     try {
       return await fn({
         rpc,
         rpcRaw,
         notify,
+        writeBatch,
         updates,
         permissionRequests,
         setOnPermission(handler) {
@@ -848,8 +877,18 @@ rl.on("line", (line) => {
       OPENCLAW_BINARY: fakeOcBin,
       FAKE_OC_MODE: "online",
       FAKE_OC_SPAWN_COUNT_FILE: fakeOcSpawnCountFile,
+      FAKE_OC_PROMPT_LOG_FILE: fakeOcPromptLogFile,
     },
-    async ({ rpc, rpcRaw, notify, updates, permissionRequests, setOnPermission, setOnUpdate }) => {
+    async ({
+      rpc,
+      rpcRaw,
+      notify,
+      writeBatch,
+      updates,
+      permissionRequests,
+      setOnPermission,
+      setOnUpdate,
+    }) => {
       // Online discovery with relative cwd
       const disc = await rpc("agenthub/discover", { cwd: "." });
       assert.equal(disc.sessions.length, 1);
@@ -896,7 +935,7 @@ rl.on("line", (line) => {
         ),
       );
 
-      // Turn 2: streaming + session/cancel
+      // Turn 2: streaming + in-flight session/cancel
       let cancelSent = false;
       setOnUpdate((u) => {
         if (!cancelSent && u.update?.content?.text === "Turn 2 streaming...") {
@@ -911,6 +950,54 @@ rl.on("line", (line) => {
       assert.equal(turn2.stopReason, "cancelled");
       assert.equal(turn2.cancelledSid, "oc_sess_42");
       setOnUpdate(null);
+
+      // Same-batch immediate cancel: session/prompt + notification session/cancel in a single stdin.write
+      const [sameBatchRespPromise] = writeBatch([
+        {
+          request: true,
+          method: "session/prompt",
+          params: {
+            sessionId: "openclaw_oc_sess_42",
+            prompt: [{ type: "text", text: "same-batch-cancel" }],
+          },
+        },
+        {
+          request: false,
+          method: "session/cancel",
+          params: { sessionId: "openclaw_oc_sess_42" },
+        },
+      ]);
+      const sameBatchResp = await sameBatchRespPromise;
+      assert.equal(sameBatchResp.error, undefined);
+      assert.equal(sameBatchResp.result?.stopReason, "cancelled");
+
+      // Next turn on the same session must still dispatch and complete normally
+      const afterImmediateCancel = await rpc("session/prompt", {
+        sessionId: "openclaw_oc_sess_42",
+        prompt: [{ type: "text", text: "after-same-batch-cancel" }],
+      });
+      assert.equal(afterImmediateCancel.stopReason, "end_turn");
+      assert.ok(
+        updates.some(
+          (u) =>
+            u.sessionId === "openclaw_oc_sess_42" &&
+            u.update?.content?.text === "Echo: after-same-batch-cancel",
+        ),
+      );
+      const dispatchedPrompts = fs
+        .readFileSync(fakeOcPromptLogFile, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      assert.ok(
+        !dispatchedPrompts.some((p) => p.text === "same-batch-cancel"),
+        "same-batch cancelled prompt must not be dispatched to openclaw CLI",
+      );
+      assert.ok(
+        dispatchedPrompts.some((p) => p.text === "after-same-batch-cancel"),
+        "subsequent prompt after same-batch cancel must be dispatched normally",
+      );
 
       // session/load and session/resume normalization
       const loaded = await rpc("session/load", {
