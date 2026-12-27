@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
-export default async function validate({ rootDir, registry, tmpHome, callAdapter }) {
+export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Kimi CLI isolated fake-CLI ACP proxy fixture
   const kimiEntry = registry.plugins.find((p) => p.id === "kimi_cli");
   assert.ok(kimiEntry, "Missing kimi_cli entry in registry.json");
@@ -37,6 +37,7 @@ if (args[0] !== "acp") {
 }
 
 const statePath = process.env.FAKE_KIMI_STATE;
+const hangInitOncePath = process.env.FAKE_KIMI_HANG_INIT_ONCE_STATE;
 const mode = process.env.FAKE_KIMI_MODE || "resume";
 const newIds = (process.env.FAKE_KIMI_NEW_IDS || "")
   .split(",")
@@ -100,6 +101,20 @@ rl.on("line", (line) => {
 
   const { id, method, params = {} } = msg;
   if (method === "initialize") {
+    if (hangInitOncePath) {
+      let hungOnce = false;
+      if (fs.existsSync(hangInitOncePath)) {
+        try {
+          hungOnce = Boolean(JSON.parse(fs.readFileSync(hangInitOncePath, "utf8")).hungOnce);
+        } catch {
+          hungOnce = false;
+        }
+      }
+      if (!hungOnce) {
+        fs.writeFileSync(hangInitOncePath, JSON.stringify({ hungOnce: true }), "utf8");
+        return;
+      }
+    }
     if (typeof params.protocolVersion !== "number" || params.protocolVersion !== 1) {
       send({ jsonrpc: "2.0", id, error: { code: -32602, message: "protocolVersion must be numeric 1" } });
       return;
@@ -184,7 +199,7 @@ rl.on("line", (line) => {
       .map((p) => (typeof p?.text === "string" ? p.text : ""))
       .join("\\n");
 
-    if (text === "trigger-cancel") {
+    if (text === "trigger-cancel" || text === "trigger-hang") {
       new Promise((resolve) => {
         pendingCancels.set(sid, { resolve });
       }).then((result) => {
@@ -792,6 +807,236 @@ rl.on("line", (line) => {
     assert.equal(stateAfterNextTurn.sessions["cancel-race-01"].turns.length, 1);
   } finally {
     kimiImmediateCancel.close();
+  }
+
+  // 4g. Explicit KIMI_BINARY override diagnostics (missing path, directory, and unset PATH fallback)
+  const kimiDiagDir = path.join(tmpHome, "kimi-diag-fixtures");
+  fs.mkdirSync(kimiDiagDir, { recursive: true });
+  const missingOverridePath = path.join(kimiDiagDir, "missing-kimi-bin");
+  const [kProbeMissingOverride] = await callAdapter(
+    kimiPluginDir,
+    { HOME: missingKimiHome, USERPROFILE: missingKimiHome, PATH: "", KIMI_BINARY: missingOverridePath },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kProbeMissingOverride.available, false);
+  assert.equal(kProbeMissingOverride.binary_path, null);
+  assert.equal(kProbeMissingOverride.version, null);
+  assert.ok(kProbeMissingOverride.error.includes("KIMI_BINARY"));
+  assert.ok(kProbeMissingOverride.error.includes(missingOverridePath));
+
+  const [kProbeDirOverride] = await callAdapter(
+    kimiPluginDir,
+    { HOME: missingKimiHome, USERPROFILE: missingKimiHome, PATH: "", KIMI_BINARY: kimiDiagDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kProbeDirOverride.available, false);
+  assert.equal(kProbeDirOverride.binary_path, null);
+  assert.equal(kProbeDirOverride.version, null);
+  assert.ok(kProbeDirOverride.error.includes("KIMI_BINARY"));
+  assert.ok(kProbeDirOverride.error.includes(kimiDiagDir));
+
+  const [kProbeUnsetMissing] = await callAdapter(
+    kimiPluginDir,
+    { HOME: missingKimiHome, USERPROFILE: missingKimiHome, PATH: "", KIMI_BINARY: "" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kProbeUnsetMissing.available, false);
+  assert.equal(kProbeUnsetMissing.binary_path, null);
+  assert.equal(kProbeUnsetMissing.version, null);
+  assert.match(kProbeUnsetMissing.error, /@moonshot-ai\/kimi-code/);
+
+  // 4h. Hardened probe negative paths & sanitized child exit diagnostics (POSIX)
+  const syntheticEmailCanary = "kimi.user+diag@example.invalid";
+  const syntheticSecretCanary = "KIMI_PRIVATE_CANARY_7a6b5c";
+
+  if (process.platform !== "win32") {
+    const kimiNonExecFile = path.join(kimiDiagDir, "kimi-non-exec");
+    fs.writeFileSync(kimiNonExecFile, "#!/bin/sh\necho kimi-code 2.11.0-fake\n", "utf8");
+    fs.chmodSync(kimiNonExecFile, 0o644);
+
+    const kimiAuthFailScript = path.join(kimiDiagDir, "kimi-auth-fail.mjs");
+    fs.writeFileSync(
+      kimiAuthFailScript,
+      `#!${process.execPath}\nprocess.stderr.write("Authentication required: please login\\nAccount: ${syntheticEmailCanary}\\nSecret: ${syntheticSecretCanary}\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
+      "utf8",
+    );
+    fs.chmodSync(kimiAuthFailScript, 0o755);
+
+    const kimiGenericFailScript = path.join(kimiDiagDir, "kimi-generic-fail.mjs");
+    fs.writeFileSync(
+      kimiGenericFailScript,
+      `#!${process.execPath}\nprocess.stderr.write("Unexpected internal failure\\nAccount: ${syntheticEmailCanary}\\nSecret: ${syntheticSecretCanary}\\n");\nprocess.exit(2);\n`,
+      "utf8",
+    );
+    fs.chmodSync(kimiGenericFailScript, 0o755);
+
+    const kimiSignalScript = path.join(kimiDiagDir, "kimi-signal-fail.mjs");
+    fs.writeFileSync(
+      kimiSignalScript,
+      `#!${process.execPath}\nprocess.stderr.write("Account: ${syntheticEmailCanary}\\nSecret: ${syntheticSecretCanary}\\n");\nprocess.kill(process.pid, "SIGTERM");\n`,
+      "utf8",
+    );
+    fs.chmodSync(kimiSignalScript, 0o755);
+
+    const kimiHangScript = path.join(kimiDiagDir, "kimi-hang.mjs");
+    fs.writeFileSync(kimiHangScript, `#!${process.execPath}\nsetInterval(() => {}, 60_000);\n`, "utf8");
+    fs.chmodSync(kimiHangScript, 0o755);
+
+    // Non-executable 0644 file -> EACCES probe failure
+    const [kProbeEacces] = await callAdapter(
+      kimiPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, KIMI_BINARY: kimiNonExecFile },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(kProbeEacces.available, false);
+    assert.equal(kProbeEacces.binary_path, kimiNonExecFile);
+    assert.equal(kProbeEacces.version, null);
+    assert.match(kProbeEacces.error || "", /permission error.*EACCES/i);
+
+    // Non-zero exit (code 2) probe failure without stderr canary leaks
+    const [kProbeExit2] = await callAdapter(
+      kimiPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, KIMI_BINARY: kimiGenericFailScript },
+      [["agenthub/probe", {}]],
+    );
+    const kProbeExit2Serialized = JSON.stringify(kProbeExit2);
+    assert.equal(kProbeExit2.available, false);
+    assert.equal(kProbeExit2.binary_path, kimiGenericFailScript);
+    assert.equal(kProbeExit2.version, null);
+    assert.ok((kProbeExit2.error || "").includes("code 2"));
+    assert.ok((kProbeExit2.error || "").includes("process exit error"));
+    assert.ok(!kProbeExit2Serialized.includes(syntheticEmailCanary));
+    assert.ok(!kProbeExit2Serialized.includes(syntheticSecretCanary));
+
+    // SIGTERM probe failure without stderr canary leaks
+    const [kProbeSignal] = await callAdapter(
+      kimiPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, KIMI_BINARY: kimiSignalScript },
+      [["agenthub/probe", {}]],
+    );
+    const kProbeSignalSerialized = JSON.stringify(kProbeSignal);
+    assert.equal(kProbeSignal.available, false);
+    assert.equal(kProbeSignal.binary_path, kimiSignalScript);
+    assert.equal(kProbeSignal.version, null);
+    assert.ok((kProbeSignal.error || "").includes("SIGTERM"));
+    assert.ok((kProbeSignal.error || "").includes("signal termination"));
+    assert.ok(!kProbeSignalSerialized.includes(syntheticEmailCanary));
+    assert.ok(!kProbeSignalSerialized.includes(syntheticSecretCanary));
+
+    // KIMI_PROBE_TIMEOUT_MS timeout probe failure
+    const [kProbeTimeout] = await callAdapter(
+      kimiPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, KIMI_BINARY: kimiHangScript, KIMI_PROBE_TIMEOUT_MS: "150" },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(kProbeTimeout.available, false);
+    assert.equal(kProbeTimeout.binary_path, kimiHangScript);
+    assert.equal(kProbeTimeout.version, null);
+    assert.match(kProbeTimeout.error || "", /probe timeout|timed out/i);
+
+    // Spawn EACCES handling: returns -32000 and adapter stays responsive
+    const [kSpawnEacces, kSpawnAlive] = await callAdapterRaw(
+      kimiPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, KIMI_BINARY: kimiNonExecFile },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.equal(kSpawnEacces.error?.code, -32000);
+    assert.match(kSpawnEacces.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(kSpawnEacces.error?.message?.includes(kimiNonExecFile));
+    assert.equal(kSpawnAlive.result?.protocolVersion, "1.0");
+
+    // Sanitized child exit diagnostics: auth vs generic, no stderr canary leaks, no kimi_acp_exited
+    const assertSanitizedKimiExit = (resp, expectedCodeText, expectedCategory) => {
+      assert.equal(resp.error?.code, -32000);
+      const msg = resp.error?.message || "";
+      const serialized = JSON.stringify(resp);
+      assert.ok(msg.includes(expectedCodeText), `Expected '${expectedCodeText}' in: ${msg}`);
+      assert.ok(msg.includes(expectedCategory), `Expected '${expectedCategory}' in: ${msg}`);
+      assert.ok(!msg.includes("kimi_acp_exited"), `Legacy kimi_acp_exited present in: ${msg}`);
+      assert.ok(!serialized.includes(syntheticEmailCanary), `Email canary leaked: ${serialized}`);
+      assert.ok(!serialized.includes(syntheticSecretCanary), `Secret canary leaked: ${serialized}`);
+    };
+
+    const [kAuthExitErr] = await callAdapterRaw(
+      kimiPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, KIMI_BINARY: kimiAuthFailScript },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assertSanitizedKimiExit(kAuthExitErr, "code 1", "authentication error");
+
+    const [kGenericExitErr] = await callAdapterRaw(
+      kimiPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, KIMI_BINARY: kimiGenericFailScript },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assertSanitizedKimiExit(kGenericExitErr, "code 2", "process exit error");
+    assert.notEqual(kAuthExitErr.error?.message, kGenericExitErr.error?.message);
+  }
+
+  // 4i. Control timeout (KIMI_ACP_REQUEST_TIMEOUT_MS) with uninitialized-child SIGTERM recovery
+  const controlTimeoutStatePath = path.join(tmpHome, "fake-kimi-control-timeout-state.json");
+  const hangInitOnceStatePath = path.join(tmpHome, "fake-kimi-hang-init-once.json");
+  const kimiControlTimeoutClient = startKimiInteractiveAdapter(kimiPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    KIMI_BINARY: fakeKimiBin,
+    FAKE_KIMI_STATE: controlTimeoutStatePath,
+    FAKE_KIMI_HANG_INIT_ONCE_STATE: hangInitOnceStatePath,
+    FAKE_KIMI_NEW_IDS: "recovered-01",
+    KIMI_ACP_REQUEST_TIMEOUT_MS: "150",
+  });
+  try {
+    const timedOutNew = await kimiControlTimeoutClient.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+    assert.equal(timedOutNew.error?.code, -32000);
+    assert.match(timedOutNew.error?.message || "", /timed out/i);
+    assert.match(timedOutNew.error?.message || "", /initialize/i);
+
+    const recoveredNew = await kimiControlTimeoutClient.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+    assert.equal(recoveredNew.result?.sessionId, "kimi_recovered-01");
+  } finally {
+    kimiControlTimeoutClient.close();
+  }
+
+  // 4j. Prompt timeout (KIMI_ACP_PROMPT_TIMEOUT_MS) with session/cancel forwarding and recovery
+  const promptTimeoutStatePath = path.join(tmpHome, "fake-kimi-prompt-timeout-state.json");
+  const kimiPromptTimeoutClient = startKimiInteractiveAdapter(kimiPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    KIMI_BINARY: fakeKimiBin,
+    FAKE_KIMI_STATE: promptTimeoutStatePath,
+    FAKE_KIMI_NEW_IDS: "prompt-timeout-01",
+    KIMI_ACP_PROMPT_TIMEOUT_MS: "150",
+  });
+  try {
+    const ptNew = await kimiPromptTimeoutClient.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+    assert.equal(ptNew.result?.sessionId, "kimi_prompt-timeout-01");
+
+    const ptTimedOut = await kimiPromptTimeoutClient.rpc("session/prompt", {
+      sessionId: "kimi_prompt-timeout-01",
+      prompt: [{ text: "trigger-hang" }],
+    });
+    assert.equal(ptTimedOut.error?.code, -32000);
+    assert.match(ptTimedOut.error?.message || "", /timed out/i);
+    assert.match(ptTimedOut.error?.message || "", /session\/prompt/i);
+
+    await new Promise((r) => setTimeout(r, 80));
+    const stateAfterPromptTimeout = JSON.parse(fs.readFileSync(promptTimeoutStatePath, "utf8"));
+    assert.deepEqual(stateAfterPromptTimeout.cancelled, ["prompt-timeout-01"]);
+
+    kimiPromptTimeoutClient.clearUpdates();
+    const ptRecovered = await kimiPromptTimeoutClient.rpc("session/prompt", {
+      sessionId: "kimi_prompt-timeout-01",
+      prompt: [{ text: "after-prompt-timeout" }],
+    });
+    assert.equal(ptRecovered.result?.stopReason, "end_turn");
+    assert.equal(kimiPromptTimeoutClient.updates.length, 2);
+    assert.equal(kimiPromptTimeoutClient.updates[0].update.content.text, "thought-1:after-prompt-timeout");
+    assert.equal(kimiPromptTimeoutClient.updates[1].update.content.text, "answer-1:after-prompt-timeout");
+  } finally {
+    kimiPromptTimeoutClient.close();
   }
   console.log("PASS: kimi_cli ACP plugin fixture test");
 }

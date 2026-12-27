@@ -828,7 +828,7 @@ try {
   await (await import("./validate-opencode.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
   await (await import("./validate-ccusage.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-pi-coding-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
-  await (await import("./validate-kimi-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-kimi-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-hermes-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
   await (await import("./validate-repomix.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-mistral-vibe.mjs")).default({ rootDir, tmpHome, callAdapter });
