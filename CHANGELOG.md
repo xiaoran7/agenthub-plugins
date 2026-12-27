@@ -16,6 +16,8 @@
 
 ### Fixed & Improved
 
+- **Gemini CLI async transcript scanning & caching (`gemini_cli`)**:
+  - Improved `gemini_cli` (`plugins/gemini-cli/adapter.mjs`) with bounded-concurrency async transcript scanning, a metadata-keyed (`mtimeMs`/`size`) transcript summary cache with deleted-file pruning, and a `sessionId -> path` index for `agenthub/discover` and `agenthub/history`; isolated corrupt or non-object transcript messages, avoided caching `null` summaries on read or parse failures so subsequent calls retry automatically, kept `loadHistory` index updates scoped to the target session with consistent latest-activity duplicate selection, and retained candidate paths for duplicate session IDs so `loadHistory` re-checks metadata and recovers after transient `stat`/`readFile` failures without an intervening `discover` while keeping the O(1) fast path for unique IDs.
 - Improved `grok_build` (`plugins/grok-build/adapter.mjs`) `agenthub/history` loading to read `updates.jsonl` asynchronously from the file tail for the last 600 non-empty lines instead of synchronously reading the entire file, added tail-reading regression tests in `scripts/validate-plugins.mjs`, and refreshed `registry.json`.
 - **Adapter child-process and probe diagnostics (`gemini_cli`, `zcode`, `grok_build`)**:
   - Captured child `stderr` in bounded 4 KiB buffers for safe local error classification, attached child `error` and `close` handlers to prevent uncaught `EACCES`/`EPIPE` crashes, and replaced raw internal snake_case error codes with plain-language diagnostics including exit codes/signals, error categories, and recovery steps without echoing raw `stderr` into JSON-RPC responses.
