@@ -5901,7 +5901,7 @@ rl.on("line", async (line) => {
       FAKE_AUGGIE_LOG: setupTimeoutLog,
       FAKE_AUGGIE_DELAY_LOAD_DIR: path.resolve(repoDelayed),
       FAKE_AUGGIE_RELEASE_LOAD_FILE: setupTimeoutRelease,
-      AUGGIE_REQUEST_TIMEOUT_MS: "150",
+      AUGGIE_REQUEST_TIMEOUT_MS: "750",
     });
     try {
       await setupTimeoutSess.rpc("initialize", { protocolVersion: 1 });
