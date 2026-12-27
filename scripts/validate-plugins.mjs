@@ -992,6 +992,214 @@ rl.on("line", (line) => {
       assert.ok(!JSON.stringify(sigResp).includes(syntheticNote));
     }
   }
+
+  // 4e. Delayed preparation cancellation regression test (cancel during session/set_config_option)
+  {
+    const delayedStatePath = path.join(tmpHome, "delayed-vibe-state.json");
+    const delayedScript = path.join(fakeVibeDir, "delayed-vibe-acp.mjs");
+    fs.writeFileSync(
+      delayedScript,
+      `import fs from "node:fs";
+import readline from "node:readline";
+
+const stateFile = process.env.DELAYED_VIBE_STATE;
+const state = {
+  setConfigReceived: false,
+  promptHeld: false,
+  promptCount: 0,
+  cancelledSessions: [],
+};
+const save = () => fs.writeFileSync(stateFile, JSON.stringify(state));
+save();
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let heldSetConfig = null;
+let heldPrompt = null;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "delayed_sess_1" } });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    state.setConfigReceived = true;
+    save();
+    heldSetConfig = msg;
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    state.cancelledSessions.push(msg.params?.sessionId || "");
+    save();
+    if (heldSetConfig) {
+      const pendingCfg = heldSetConfig;
+      heldSetConfig = null;
+      send({ jsonrpc: "2.0", id: pendingCfg.id, result: {} });
+    }
+    if (heldPrompt) {
+      const pendingPrompt = heldPrompt;
+      heldPrompt = null;
+      send({ jsonrpc: "2.0", id: pendingPrompt.id, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    state.promptCount += 1;
+    const text = msg.params?.prompt?.[0]?.text || "";
+    if (text === "hold_prompt") {
+      state.promptHeld = true;
+      save();
+      heldPrompt = msg;
+      return;
+    }
+    save();
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+    );
+    const delayedBin =
+      process.platform === "win32"
+        ? path.join(fakeVibeDir, "delayed-vibe-acp.cmd")
+        : path.join(fakeVibeDir, "delayed-vibe-acp");
+    if (process.platform === "win32") {
+      fs.writeFileSync(delayedBin, `@echo off\r\n"${process.execPath}" "${delayedScript}" %*\r\n`);
+    } else {
+      fs.writeFileSync(delayedBin, `#!/bin/sh\nexec "${process.execPath}" "${delayedScript}" "$@"\n`);
+      fs.chmodSync(delayedBin, 0o755);
+    }
+
+    const adapter = spawn(process.execPath, ["adapter.mjs"], {
+      cwd: path.join(rootDir, "plugins/mistral-vibe"),
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        VIBE_HOME: vibeHomeDir,
+        VIBE_ACP_BIN: delayedBin,
+        DELAYED_VIBE_STATE: delayedStatePath,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    let nextId = 1;
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+      }
+    });
+    const rpc = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Timeout waiting for ${method} (id=${id})`));
+        }, 5000);
+        pending.set(id, {
+          resolve: (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          },
+        });
+        adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+    const waitForState = async (predicate, label) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(delayedStatePath)) {
+          try {
+            const st = JSON.parse(fs.readFileSync(delayedStatePath, "utf8"));
+            if (predicate(st)) return st;
+          } catch {
+            // retry on partial write
+          }
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`Timed out waiting for delayed vibe state: ${label}`);
+    };
+
+    try {
+      const newResp = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+      assert.equal(newResp.result?.sessionId, "vibe_delayed_sess_1");
+
+      // Turn 1: switch model via _meta.model, cancel while session/set_config_option is held
+      const cancelledTurnPromise = rpc("session/prompt", {
+        sessionId: "vibe_delayed_sess_1",
+        prompt: [{ type: "text", text: "should not dispatch" }],
+        _meta: { model: "mistral-large-4-0" },
+      });
+      await waitForState((st) => st.setConfigReceived === true, "setConfigReceived");
+
+      adapter.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: "vibe_delayed_sess_1" },
+        }) + "\n",
+      );
+
+      const cancelledTurnResp = await cancelledTurnPromise;
+      assert.equal(cancelledTurnResp.result?.stopReason, "cancelled");
+      const stateAfterCancel = JSON.parse(fs.readFileSync(delayedStatePath, "utf8"));
+      assert.equal(stateAfterCancel.promptCount, 0);
+      assert.deepEqual(stateAfterCancel.cancelledSessions, ["delayed_sess_1"]);
+
+      // Turn 2: subsequent turn on the same session completes normally
+      const nextTurnResp = await rpc("session/prompt", {
+        sessionId: "vibe_delayed_sess_1",
+        prompt: [{ type: "text", text: "normal next turn" }],
+      });
+      assert.equal(nextTurnResp.result?.stopReason, "end_turn");
+      const stateAfterNext = JSON.parse(fs.readFileSync(delayedStatePath, "utf8"));
+      assert.equal(stateAfterNext.promptCount, 1);
+
+      // Turn 3: already-dispatched prompt still forwards session/cancel to child
+      const inflightPromptPromise = rpc("session/prompt", {
+        sessionId: "vibe_delayed_sess_1",
+        prompt: [{ type: "text", text: "hold_prompt" }],
+      });
+      await waitForState((st) => st.promptHeld === true, "promptHeld");
+      adapter.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: "vibe_delayed_sess_1" },
+        }) + "\n",
+      );
+      const inflightResp = await inflightPromptPromise;
+      assert.equal(inflightResp.result?.stopReason, "cancelled");
+      const finalState = JSON.parse(fs.readFileSync(delayedStatePath, "utf8"));
+      assert.equal(finalState.promptCount, 2);
+      assert.deepEqual(finalState.cancelledSessions, ["delayed_sess_1", "delayed_sess_1"]);
+    } finally {
+      adapter.stdin.end();
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          adapter.kill("SIGKILL");
+          resolve();
+        }, 3000);
+        adapter.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
   console.log("PASS: mistral_vibe ACP plugin fixture, security & reaping tests");
 
   // 5. Version bump and Windows npm .cmd shim resolution checks

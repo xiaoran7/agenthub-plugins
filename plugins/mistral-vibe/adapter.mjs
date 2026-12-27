@@ -631,6 +631,42 @@ let shuttingDown = false;
 const childPending = new Map();
 const hostPermissions = new Map();
 const sessionModels = new Map();
+const activePromptTurns = new Map();
+
+function registerPromptTurn(nativeId) {
+  const turn = { cancelled: false };
+  let turns = activePromptTurns.get(nativeId);
+  if (!turns) {
+    turns = new Set();
+    activePromptTurns.set(nativeId, turns);
+  }
+  turns.add(turn);
+  return turn;
+}
+
+function unregisterPromptTurn(nativeId, turn) {
+  const turns = activePromptTurns.get(nativeId);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    activePromptTurns.delete(nativeId);
+  }
+}
+
+function cancelSession(nativeId, params) {
+  const turns = activePromptTurns.get(nativeId);
+  if (turns) {
+    for (const turn of turns) {
+      turn.cancelled = true;
+    }
+  }
+  if (childProc && !childProc.killed && childProc.stdin && !childProc.stdin.destroyed) {
+    const nextParams = { ...(params && typeof params === "object" ? params : {}), sessionId: nativeId };
+    childProc.stdin.write(
+      JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
+    );
+  }
+}
 
 function resetChildState(proc, reason) {
   if (childProc !== proc) return;
@@ -994,14 +1030,27 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid sessionId");
           break;
         }
-        const cwd = resolveChildCwd(params?.cwd);
-        await ensureChildInit(cwd);
-        if (params?._meta?.model) {
-          await applySessionModelIfNeeded(nativeId, params._meta.model, cwd);
+        const turn = registerPromptTurn(nativeId);
+        try {
+          const cwd = resolveChildCwd(params?.cwd);
+          await ensureChildInit(cwd);
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          if (params?._meta?.model) {
+            await applySessionModelIfNeeded(nativeId, params._meta.model, cwd);
+          }
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          const childParams = { ...params, sessionId: nativeId };
+          const res = await childRequest("session/prompt", childParams, cwd);
+          sendResult(id, res);
+        } finally {
+          unregisterPromptTurn(nativeId, turn);
         }
-        const childParams = { ...params, sessionId: nativeId };
-        const res = await childRequest("session/prompt", childParams, cwd);
-        sendResult(id, res);
         break;
       }
       case "session/cancel": {
@@ -1010,12 +1059,7 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid sessionId");
           break;
         }
-        if (childProc && !childProc.killed && childProc.stdin && !childProc.stdin.destroyed) {
-          const nextParams = { ...params, sessionId: nativeId };
-          childProc.stdin.write(
-            JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
-          );
-        }
+        cancelSession(nativeId, params);
         sendResult(id, {});
         break;
       }
@@ -1071,12 +1115,7 @@ if (isMain) {
         typeof msg.params?.sessionId === "string" ? msg.params.sessionId : "",
       );
       if (!isValidNativeSessionId(nativeId)) return;
-      if (childProc && !childProc.killed && childProc.stdin && !childProc.stdin.destroyed) {
-        const nextParams = { ...(msg.params || {}), sessionId: nativeId };
-        childProc.stdin.write(
-          JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
-        );
-      }
+      cancelSession(nativeId, msg.params);
       return;
     }
 
