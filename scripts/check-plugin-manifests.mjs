@@ -355,8 +355,24 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
     }
   }
 
-  if (manifest.capabilities !== undefined && !isPlainObject(manifest.capabilities)) {
-    addError(errors, manifestDisplay, "capabilities", "capabilities must be a JSON object of boolean flags", 'Define "capabilities" as an object with boolean properties');
+  if (manifest.capabilities !== undefined) {
+    if (!isPlainObject(manifest.capabilities)) {
+      addError(errors, manifestDisplay, "capabilities", "capabilities must be a JSON object of boolean flags", 'Define "capabilities" as an object with boolean properties');
+    } else {
+      for (const key of CAPABILITY_KEYS) {
+        if (!Object.prototype.hasOwnProperty.call(manifest.capabilities, key)) continue;
+        const val = manifest.capabilities[key];
+        if (typeof val !== "boolean") {
+          addError(
+            errors,
+            manifestDisplay,
+            `capabilities.${key}`,
+            `Invalid capability value for "${key}" (${JSON.stringify(val)}, expected boolean)`,
+            `Set capabilities.${key} to true or false (or omit it to use the default)`
+          );
+        }
+      }
+    }
   }
 
   return { manifest, canProbeRpc };
@@ -893,6 +909,34 @@ async function runSelfTest() {
     expect("defect-4-forbidden-require", hasDiag(secRes.errors, "plugin.json:runtime.args[2]"), secRes.errors.join("; "));
     expect("defect-4-missing-entrypoint", hasDiag(secRes.errors, "plugin.json:runtime.args[0]"), secRes.errors.join("; "));
     expect("defect-4-missing-icon", hasDiag(secRes.errors, "plugin.json:icon"), secRes.errors.join("; "));
+
+    // 4b. Non-boolean standard capability declarations (string, number, null) vs omitted capabilities
+    const capBadDir = path.join(tmpRoot, "cap-type-bad-plugin");
+    const mCapBad = baseManifest({
+      id: "cap_bad",
+      session_prefix: "capbad_",
+      capabilities: { discover: true, models: 1, history: "true", approvals: null },
+    });
+    writeFixturePlugin(capBadDir, mCapBad);
+    const capBadRes = await auditSinglePluginDir(capBadDir, tmpRoot);
+    expect("cap-type-string", hasDiag(capBadRes.errors, "plugin.json:capabilities.history"), capBadRes.errors.join("; "));
+    expect("cap-type-number", hasDiag(capBadRes.errors, "plugin.json:capabilities.models"), capBadRes.errors.join("; "));
+    expect("cap-type-null", hasDiag(capBadRes.errors, "plugin.json:capabilities.approvals"), capBadRes.errors.join("; "));
+    expect(
+      "cap-type-omitted-not-flagged",
+      !capBadRes.errors.some((e) => e.includes("capabilities.launch") || e.includes("capabilities.resume") || e.includes("capabilities.discover")),
+      capBadRes.errors.join("; ")
+    );
+
+    const capOmittedDir = path.join(tmpRoot, "cap-omitted-ok-plugin");
+    const mCapOmitted = baseManifest({
+      id: "cap_omitted",
+      session_prefix: "capomit_",
+      capabilities: { discover: true },
+    });
+    writeFixturePlugin(capOmittedDir, mCapOmitted);
+    const capOmittedRes = await auditSinglePluginDir(capOmittedDir, tmpRoot);
+    expect("cap-omitted-allowed", capOmittedRes.errors.length === 0, capOmittedRes.errors.join("; "));
 
     // 5. Defect Class 5: Live stdio capability-to-RPC mismatch & -32601
     const rpcDir = path.join(tmpRoot, "rpc-bad-plugin");
