@@ -687,11 +687,37 @@ async function handleProbe() {
       error: `Failed to launch ccusage (${classifySpawnFailure(out.spawnError)})`,
     };
   }
+  if (out.timedOut) {
+    return {
+      available: false,
+      binary_path: null,
+      version: null,
+      error: `ccusage probe timed out after ${PROBE_TIMEOUT_MS} ms`,
+    };
+  }
+  if (out.truncated) {
+    return {
+      available: false,
+      binary_path: null,
+      version: null,
+      error: "ccusage probe output exceeded safety limit",
+    };
+  }
+  if (out.code !== 0) {
+    const statusLabel = out.code !== null && out.code !== undefined ? String(out.code) : "unknown";
+    const category = classifyExitFailure(out);
+    return {
+      available: false,
+      binary_path: null,
+      version: null,
+      error: `ccusage probe exited with status ${statusLabel} (${category})`,
+    };
+  }
   const firstLine = out.stdout
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find(Boolean);
-  const version = out.code === 0 && firstLine ? firstLine.slice(0, 80) : null;
+  const version = firstLine ? sanitizeText(firstLine).slice(0, 80) : null;
   return {
     available: true,
     binary_path: bin,

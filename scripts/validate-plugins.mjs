@@ -398,10 +398,29 @@ if (logPath) {
   }) + "\\n");
 }
 if (args.includes("--version")) {
-  process.stdout.write("20.1.4\\n");
-  process.exit(0);
-}
-if (mode === "empty") {
+  if (mode === "probe_exit_2") {
+    process.stdout.write("stdout-secret-leak " + process.env.HOME + "/probe-stdout-secret\\n");
+    process.stderr.write(
+      "stderr-secret-leak " +
+        process.env.HOME +
+        "/probe-stderr-secret/config.json /data/probe-secret/file.log 550e8400-e29b-41d4-a716-446655440000\\n",
+    );
+    process.exit(2);
+  } else if (mode === "probe_hang") {
+    if (process.env.FAKE_CCUSAGE_PID) {
+      fs.writeFileSync(process.env.FAKE_CCUSAGE_PID, String(process.pid));
+    }
+    process.stdout.write("hang-stdout-leak " + process.env.HOME + "/probe-hang-secret\\n");
+    process.stderr.write("hang-stderr-leak /data/probe-hang-dir/err.log\\n");
+    setTimeout(() => {
+      process.stdout.write("20.1.4\\n");
+      process.exit(0);
+    }, 15000);
+  } else {
+    process.stdout.write("20.1.4\\n");
+    process.exit(0);
+  }
+} else if (mode === "empty") {
   process.stdout.end(JSON.stringify({ daily: [], totals: { totalTokens: 0, totalCost: 0 } }));
 } else if (mode === "large") {
   const big = "x".repeat(320 * 1024);
@@ -596,7 +615,9 @@ if (mode === "empty") {
     ],
   );
   assert.equal(ccProbe.available, true);
+  assert.equal(ccProbe.binary_path, ccFakeBin);
   assert.equal(ccProbe.version, "20.1.4");
+  assert.equal(ccProbe.error, null);
   assert.match(ccDaily.items[0].text, /2026-12-26/);
   assert.match(ccDaily.items[0].text, /1,650/);
   assert.match(ccWeekly.items[0].text, /2026-W52/);
@@ -781,7 +802,69 @@ if (mode === "empty") {
     );
   }
 
-  // 4d. Missing binary & read-only method rejection
+  // 4d. Missing binary, probe failure modes (exit 2 & hang timeout), & read-only method rejection
+  const [ccProbeExit2] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "probe_exit_2" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ccProbeExit2.available, false);
+  assert.equal(ccProbeExit2.binary_path, null);
+  assert.equal(ccProbeExit2.version, null);
+  assert.match(ccProbeExit2.error || "", /exited with status 2 \(command execution failed\)/);
+  for (const forbidden of [
+    tmpHome,
+    "stdout-secret-leak",
+    "probe-stdout-secret",
+    "stderr-secret-leak",
+    "probe-stderr-secret",
+    "config.json",
+    "/data/probe-secret",
+    "550e8400-e29b-41d4-a716-446655440000",
+  ]) {
+    assert.ok(
+      !(ccProbeExit2.error || "").includes(forbidden),
+      `Probe exit-2 error must not echo raw output "${forbidden}": ${ccProbeExit2.error}`,
+    );
+  }
+
+  const probeHangPidPath = path.join(ccFakeDir, "probe-hang.pid");
+  const probeHangStartMs = Date.now();
+  const [ccProbeHang] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CCUSAGE_BINARY: ccFakeBin,
+      FAKE_CCUSAGE_MODE: "probe_hang",
+      FAKE_CCUSAGE_PID: probeHangPidPath,
+    },
+    [["agenthub/probe", {}]],
+  );
+  const probeHangElapsedMs = Date.now() - probeHangStartMs;
+  assert.ok(probeHangElapsedMs < 5000, `Expected hanging probe to time out promptly, took ${probeHangElapsedMs}ms`);
+  assert.equal(ccProbeHang.available, false);
+  assert.equal(ccProbeHang.binary_path, null);
+  assert.equal(ccProbeHang.version, null);
+  assert.match(ccProbeHang.error || "", /timed out after 2500 ms/);
+  for (const forbidden of [tmpHome, "hang-stdout-leak", "probe-hang-secret", "hang-stderr-leak", "/data/probe-hang-dir"]) {
+    assert.ok(
+      !(ccProbeHang.error || "").includes(forbidden),
+      `Probe timeout error must not echo raw output "${forbidden}": ${ccProbeHang.error}`,
+    );
+  }
+  if (fs.existsSync(probeHangPidPath)) {
+    const hangPid = Number(fs.readFileSync(probeHangPidPath, "utf8").trim());
+    let hangAlive = false;
+    try {
+      process.kill(hangPid, 0);
+      hangAlive = true;
+    } catch {
+      hangAlive = false;
+    }
+    assert.equal(hangAlive, false, `Expected timed-out probe process ${hangPid} to exit`);
+  }
+
   const ccMissingResps = await callAdapterRaw(
     path.join(rootDir, "plugins/ccusage"),
     {
