@@ -568,6 +568,8 @@ const initDelayMs = Number(process.env.FAKE_INIT_DELAY_MS || "0");
 const rejectDupInit = process.env.FAKE_REJECT_DUP_INIT === "1";
 const failFirstInit = process.env.FAKE_FAIL_FIRST_INIT === "1";
 const multiSession = process.env.FAKE_MULTI_SESSION === "1";
+const cancelMode = process.env.FAKE_CANCEL_MODE === "1";
+const logFile = process.env.FAKE_LOG_FILE || "";
 let initCount = 0;
 let initSucceeded = false;
 let initInFlight = false;
@@ -575,6 +577,12 @@ let sessionSeq = 0;
 let turnCount = 0;
 let pendingTurn2 = null;
 let pendingPerm = null;
+
+function logEvent(obj) {
+  if (logFile) {
+    fs.appendFileSync(logFile, JSON.stringify(obj) + "\\n", "utf8");
+  }
+}
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -675,6 +683,7 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/cancel") {
+    logEvent({ method: "session/cancel", sessionId: msg.params?.sessionId || null });
     if (pendingTurn2) {
       const reqId = pendingTurn2;
       pendingTurn2 = null;
@@ -684,6 +693,27 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/prompt") {
+    const promptText = String(msg.params?.prompt?.[0]?.text || "");
+    logEvent({ method: "session/prompt", sessionId: msg.params?.sessionId || null, text: promptText });
+    if (cancelMode) {
+      if (promptText.includes("HOLD")) {
+        pendingTurn2 = msg.id;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: msg.params.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "In-flight streaming..." },
+            },
+          },
+        });
+        return;
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
     turnCount += 1;
     if (turnCount === 1) {
       const resourceItem = (msg.params?.prompt || []).find((p) => p.type === "resource_link");
@@ -780,6 +810,23 @@ setInterval(() => {}, 1000);
     const notify = (method, params = {}) => {
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
     };
+    const rpcPromptWithImmediateCancel = (promptParams, cancelParams = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        const promptLine = JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "session/prompt",
+          params: promptParams,
+        });
+        const cancelLine = JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: promptParams.sessionId, ...cancelParams },
+        });
+        child.stdin.write(`${promptLine}\n${cancelLine}\n`);
+      });
     const waitForUpdate = (predicate) =>
       new Promise((resolve) => {
         const existing = updates.find(predicate);
@@ -795,7 +842,7 @@ setInterval(() => {}, 1000);
         };
       });
 
-    return { child, rpc, notify, updates, permRequests, waitForUpdate };
+    return { child, rpc, notify, rpcPromptWithImmediateCancel, updates, permRequests, waitForUpdate };
   }
 
   // Test full two-turn session + permission + path mapping + cancel + EOF reclamation
@@ -975,6 +1022,90 @@ setInterval(() => {}, 1000);
   retryable.child.stdin.end();
   await adapterExit4;
   assert.throws(() => process.kill(retryPid, 0), { code: "ESRCH" });
+
+  // Same-batch immediate cancel (session/prompt + session/cancel in single stdin.write),
+  // in-flight cancel, and subsequent normal turn regression
+  const fakeOhCancelLogFile = path.join(tmpHome, "fake-openhands-cancel.log");
+  if (fs.existsSync(fakeOhPidFile)) fs.unlinkSync(fakeOhPidFile);
+  if (fs.existsSync(fakeOhCancelLogFile)) fs.unlinkSync(fakeOhCancelLogFile);
+  const cancelSession = await runOpenHandsLiveSession({
+    FAKE_CANCEL_MODE: "1",
+    FAKE_LOG_FILE: fakeOhCancelLogFile,
+  });
+  const cancelNew = await cancelSession.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] });
+  assert.equal(cancelNew.result?.sessionId, "openhands_22222222-3333-4444-8555-666666666666");
+
+  // 1) Same-batch prompt + notification cancel: must resolve cancelled and NEVER dispatch to CLI
+  const immediateCancelRes = await cancelSession.rpcPromptWithImmediateCancel({
+    sessionId: cancelNew.result.sessionId,
+    prompt: [{ type: "text", text: "Should never reach CLI" }],
+  });
+  assert.equal(immediateCancelRes.result?.stopReason, "cancelled");
+  const readCancelLog = () =>
+    fs.existsSync(fakeOhCancelLogFile)
+      ? fs
+          .readFileSync(fakeOhCancelLogFile, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      : [];
+  assert.deepEqual(
+    readCancelLog().filter((e) => e.method === "session/prompt"),
+    [],
+    "Same-batch cancelled prompt must not be dispatched to CLI",
+  );
+
+  // 2) Next turn after same-batch cancel must dispatch and finish normally
+  const afterImmediateRes = await cancelSession.rpc("session/prompt", {
+    sessionId: cancelNew.result.sessionId,
+    prompt: [{ type: "text", text: "Normal turn after immediate cancel" }],
+  });
+  assert.equal(afterImmediateRes.result?.stopReason, "end_turn");
+  assert.deepEqual(
+    readCancelLog()
+      .filter((e) => e.method === "session/prompt")
+      .map((e) => e.text),
+    ["Normal turn after immediate cancel"],
+  );
+
+  // 3) In-flight cancel: once dispatched to CLI, cancel notification must still be forwarded
+  const inFlightPromise = cancelSession.rpc("session/prompt", {
+    sessionId: cancelNew.result.sessionId,
+    prompt: [{ type: "text", text: "HOLD in-flight task" }],
+  });
+  await cancelSession.waitForUpdate(
+    (u) => u.update?.sessionUpdate === "agent_message_chunk" && u.update?.content?.text === "In-flight streaming...",
+  );
+  cancelSession.notify("session/cancel", { sessionId: cancelNew.result.sessionId });
+  const inFlightRes = await inFlightPromise;
+  assert.equal(inFlightRes.result?.stopReason, "cancelled");
+
+  // 4) Next turn after in-flight cancel must still succeed
+  const afterInFlightRes = await cancelSession.rpc("session/prompt", {
+    sessionId: cancelNew.result.sessionId,
+    prompt: [{ type: "text", text: "Normal turn after in-flight cancel" }],
+  });
+  assert.equal(afterInFlightRes.result?.stopReason, "end_turn");
+  const finalCancelLog = readCancelLog();
+  assert.deepEqual(
+    finalCancelLog.filter((e) => e.method === "session/prompt").map((e) => e.text),
+    [
+      "Normal turn after immediate cancel",
+      "HOLD in-flight task",
+      "Normal turn after in-flight cancel",
+    ],
+  );
+  assert.equal(
+    finalCancelLog.filter((e) => e.method === "session/cancel").length,
+    1,
+    "Only the in-flight cancel should be forwarded to CLI",
+  );
+
+  const cancelPid = Number(fs.readFileSync(fakeOhPidFile, "utf8").trim());
+  const adapterExit5 = new Promise((resolve) => cancelSession.child.once("exit", resolve));
+  cancelSession.child.stdin.end();
+  await adapterExit5;
+  assert.throws(() => process.kill(cancelPid, 0), { code: "ESRCH" });
   console.log("PASS: openhands ACP plugin fixture, path-mapping, streaming, cancel, concurrent init & cleanup tests");
 
   // 5. Version bump and Windows npm .cmd shim resolution checks

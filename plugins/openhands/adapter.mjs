@@ -709,6 +709,45 @@ const sessionHostRoots = new Map();
 const activeTurns = new Map();
 const cleanupTimers = new Set();
 
+function registerTurn(nativeId) {
+  const turn = { startedAt: Date.now(), cancelled: false, dispatched: false };
+  let turns = activeTurns.get(nativeId);
+  if (!turns) {
+    turns = new Set();
+    activeTurns.set(nativeId, turns);
+  }
+  turns.add(turn);
+  return turn;
+}
+
+function unregisterTurn(nativeId, turn) {
+  const turns = activeTurns.get(nativeId);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    activeTurns.delete(nativeId);
+  }
+}
+
+function cancelSessionTurns(nativeId, cancelParams = {}) {
+  const turns = activeTurns.get(nativeId);
+  let hasDispatched = false;
+  let hasUndispatched = false;
+  if (turns && turns.size > 0) {
+    for (const turn of turns) {
+      turn.cancelled = true;
+      if (turn.dispatched) {
+        hasDispatched = true;
+      } else {
+        hasUndispatched = true;
+      }
+    }
+  }
+  if (hasDispatched || !hasUndispatched) {
+    childNotify("session/cancel", { ...(cancelParams || {}), sessionId: nativeId });
+  }
+}
+
 function rejectAllPending(reason) {
   const err = new Error(reason);
   for (const [, pending] of childPending.entries()) {
@@ -1134,9 +1173,22 @@ async function handleRequest(msg) {
             throw err;
           }
         }
-        await ensureChildInit();
-        activeTurns.set(nativeId, { startedAt: Date.now() });
+        const turn = registerTurn(nativeId);
         try {
+          try {
+            await ensureChildInit();
+          } catch (initErr) {
+            if (turn.cancelled) {
+              sendResult(id, { stopReason: "cancelled" });
+              break;
+            }
+            throw initErr;
+          }
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          turn.dispatched = true;
           const res = await childRequest("session/prompt", {
             ...params,
             sessionId: nativeId,
@@ -1144,7 +1196,7 @@ async function handleRequest(msg) {
           });
           sendResult(id, res);
         } finally {
-          activeTurns.delete(nativeId);
+          unregisterTurn(nativeId, turn);
         }
         break;
       }
@@ -1160,8 +1212,7 @@ async function handleRequest(msg) {
       }
       case "session/cancel": {
         const nativeId = requireValidUuid(params.sessionId);
-        activeTurns.delete(nativeId);
-        childNotify("session/cancel", { ...params, sessionId: nativeId });
+        cancelSessionTurns(nativeId, params);
         sendResult(id, { cancelled: true });
         break;
       }
@@ -1204,8 +1255,7 @@ if (isMain) {
     if (msg.method === "session/cancel" && msg.id === undefined) {
       const nativeId = toNativeId(String(msg.params?.sessionId || ""));
       if (isValidSessionUuid(nativeId)) {
-        activeTurns.delete(nativeId);
-        childNotify("session/cancel", { ...(msg.params || {}), sessionId: nativeId });
+        cancelSessionTurns(nativeId, msg.params);
       }
       return;
     }
