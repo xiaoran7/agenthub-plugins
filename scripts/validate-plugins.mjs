@@ -1094,6 +1094,194 @@ process.stdin.on("data", (chunk) => {
   } finally {
     retryHarness.child.kill();
   }
+
+  // 4c. Cancel during delayed _meta.model preparation must not dispatch session/prompt and must allow next turn
+  const prepCancelLogPath = path.join(tmpHome, "qwen-prep-cancel.log");
+  const prepCancelBin = path.join(tmpHome, "fake-qwen-prep-cancel.mjs");
+  const prepCancelScript = `#!${process.execPath}
+import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+const args = process.argv.slice(2);
+if (!args.includes("--acp")) process.exit(2);
+
+const logPath = ${JSON.stringify(prepCancelLogPath)};
+let heldSetModel = null;
+let promptCount = 0;
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+function record(entry) {
+  fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n", "utf8");
+}
+
+const decoder = new StringDecoder("utf8");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += decoder.write(chunk);
+  let idx = buf.indexOf("\\n");
+  while (idx !== -1) {
+    let line = buf.slice(0, idx);
+    if (line.endsWith("\\r")) line = line.slice(0, -1);
+    buf = buf.slice(idx + 1);
+    const t = line.trim();
+    if (t.startsWith("{")) {
+      const msg = JSON.parse(t);
+      const { id, method, params = {} } = msg;
+      record({ method, sessionId: params.sessionId || null });
+      if (method === "initialize") {
+        send({ jsonrpc: "2.0", id, result: { protocolVersion: "1.0", agentInfo: { name: "fake-qwen-prep", version: "0.32.0" } } });
+      } else if (method === "session/new") {
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            sessionId: "prep_cancel_1",
+            models: { currentModelId: "qwen3-coder-plus" },
+          },
+        });
+      } else if (method === "session/set_model") {
+        heldSetModel = { id, sessionId: params.sessionId, modelId: params.modelId };
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "set_model_held" } },
+          },
+        });
+      } else if (method === "session/cancel") {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "cancel_received" } },
+          },
+        });
+        if (heldSetModel && heldSetModel.sessionId === params.sessionId) {
+          const released = heldSetModel;
+          heldSetModel = null;
+          send({ jsonrpc: "2.0", id: released.id, result: { modelId: released.modelId } });
+        }
+      } else if (method === "session/prompt") {
+        promptCount += 1;
+        const text = params.prompt?.[0]?.text || "";
+        record({ method: "session/prompt:detail", promptCount, text });
+        send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", promptCount, text } });
+      }
+    }
+    idx = buf.indexOf("\\n");
+  }
+});
+`;
+  fs.writeFileSync(prepCancelBin, prepCancelScript, { mode: 0o755 });
+
+  const prepChild = spawn(process.execPath, qwenManifest.runtime.args, {
+    cwd: qwenPluginDir,
+    env: {
+      ...process.env,
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      QWEN_BINARY: prepCancelBin,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const prepPending = new Map();
+  let prepNextId = 1;
+  let onSetModelHeld = null;
+  let onCancelReceived = null;
+  const prepDec = new StringDecoder("utf8");
+  let prepOutBuf = "";
+  prepChild.stdout.on("data", (chunk) => {
+    prepOutBuf += prepDec.write(chunk);
+    let nl = prepOutBuf.indexOf("\n");
+    while (nl !== -1) {
+      let line = prepOutBuf.slice(0, nl);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      prepOutBuf = prepOutBuf.slice(nl + 1);
+      const t = line.trim();
+      if (t.startsWith("{")) {
+        const msg = JSON.parse(t);
+        if (msg.id !== undefined && msg.method === undefined && prepPending.has(msg.id)) {
+          const p = prepPending.get(msg.id);
+          prepPending.delete(msg.id);
+          p.resolve(msg);
+        } else if (msg.method === "session/update") {
+          const txt = msg.params?.update?.content?.text;
+          if (txt === "set_model_held" && onSetModelHeld) {
+            const cb = onSetModelHeld;
+            onSetModelHeld = null;
+            cb();
+          } else if (txt === "cancel_received" && onCancelReceived) {
+            const cb = onCancelReceived;
+            onCancelReceived = null;
+            cb();
+          }
+        }
+      }
+      nl = prepOutBuf.indexOf("\n");
+    }
+  });
+  const prepRpc = (method, params = {}) =>
+    new Promise((resolve) => {
+      const id = prepNextId++;
+      prepPending.set(id, { resolve });
+      prepChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+
+  try {
+    const prepNewRes = await prepRpc("session/new", { cwd: "/tmp/qwen-prep-cancel", mcpServers: [] });
+    assert.equal(prepNewRes.result?.sessionId, "qwen_prep_cancel_1");
+
+    const setModelHeldReady = new Promise((resolve) => {
+      onSetModelHeld = resolve;
+    });
+    const cancelReceivedReady = new Promise((resolve) => {
+      onCancelReceived = resolve;
+    });
+
+    const cancelledTurnPromise = prepRpc("session/prompt", {
+      sessionId: "qwen_prep_cancel_1",
+      prompt: [{ type: "text", text: "should_not_dispatch" }],
+      _meta: { model: "qwen3-max-delayed" },
+    });
+
+    await setModelHeldReady;
+    prepChild.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: "qwen_prep_cancel_1" },
+      }) + "\n",
+    );
+    await cancelReceivedReady;
+
+    const cancelledTurnRes = await cancelledTurnPromise;
+    assert.equal(cancelledTurnRes.error, undefined);
+    assert.equal(cancelledTurnRes.result?.stopReason, "cancelled");
+
+    const logAfterCancel = fs
+      .readFileSync(prepCancelLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    const promptsAfterCancel = logAfterCancel.filter((e) => e.method === "session/prompt");
+    assert.equal(promptsAfterCancel.length, 0, "Expected 0 child session/prompt dispatches after preparation cancel");
+
+    // Next turn on the same session should complete normally
+    const nextTurnRes = await prepRpc("session/prompt", {
+      sessionId: "qwen_prep_cancel_1",
+      prompt: [{ type: "text", text: "turn_after_cancel" }],
+    });
+    assert.equal(nextTurnRes.error, undefined);
+    assert.equal(nextTurnRes.result?.stopReason, "end_turn");
+    assert.equal(nextTurnRes.result?.promptCount, 1);
+    assert.equal(nextTurnRes.result?.text, "turn_after_cancel");
+  } finally {
+    prepChild.kill();
+  }
   console.log("PASS: qwen_code ACP plugin fixture & fake-CLI tests");
 
   // 5. Version bump and Windows npm .cmd shim resolution checks

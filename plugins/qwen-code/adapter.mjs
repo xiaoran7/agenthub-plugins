@@ -631,6 +631,45 @@ const childPending = new Map();
 const childInitPromises = new WeakMap();
 const hostPermissions = new Map();
 const sessionModels = new Map();
+const activePrompts = new Map();
+
+function registerPromptTurn(nativeId) {
+  const turn = { cancelled: false };
+  let turns = activePrompts.get(nativeId);
+  if (!turns) {
+    turns = new Set();
+    activePrompts.set(nativeId, turns);
+  }
+  turns.add(turn);
+  return turn;
+}
+
+function unregisterPromptTurn(nativeId, turn) {
+  const turns = activePrompts.get(nativeId);
+  if (!turns) return;
+  turns.delete(turn);
+  if (turns.size === 0) {
+    activePrompts.delete(nativeId);
+  }
+}
+
+function cancelSession(nativeId, params = {}) {
+  const turns = activePrompts.get(nativeId);
+  if (turns) {
+    for (const turn of turns) {
+      turn.cancelled = true;
+    }
+  }
+  if (childProc && !childProc.killed) {
+    childProc.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { ...params, sessionId: nativeId },
+      }) + "\n",
+    );
+  }
+}
 
 function createMissingCliError() {
   const err = new Error("qwen CLI not found in PATH or ~/.local/bin (install @qwen-code/qwen-code)");
@@ -751,7 +790,7 @@ async function ensureChildInit() {
   await initPromise;
 }
 
-async function applySessionModel(nativeId, modelId, extraParams = {}) {
+async function applySessionModel(nativeId, modelId, extraParams = {}, isCancelled = null) {
   const cleanModel = String(modelId || "").trim();
   if (!cleanModel) return null;
   try {
@@ -763,6 +802,7 @@ async function applySessionModel(nativeId, modelId, extraParams = {}) {
     sessionModels.set(nativeId, cleanModel);
     return res;
   } catch (err) {
+    if (isCancelled?.()) return null;
     const fallbackRes = await childRequest("session/set_config_option", {
       sessionId: nativeId,
       configId: "model",
@@ -878,14 +918,27 @@ async function handleRequest(msg) {
       }
       case "session/prompt": {
         const nativeId = requireValidNativeId(params.sessionId);
-        await ensureChildInit();
-        const metaModel = typeof params?._meta?.model === "string" ? params._meta.model.trim() : "";
-        if (metaModel && sessionModels.get(nativeId) !== metaModel) {
-          await applySessionModel(nativeId, metaModel);
+        const turn = registerPromptTurn(nativeId);
+        try {
+          await ensureChildInit();
+          if (turn.cancelled) {
+            sendResult(id, { stopReason: "cancelled" });
+            break;
+          }
+          const metaModel = typeof params?._meta?.model === "string" ? params._meta.model.trim() : "";
+          if (metaModel && sessionModels.get(nativeId) !== metaModel) {
+            await applySessionModel(nativeId, metaModel, {}, () => turn.cancelled);
+            if (turn.cancelled) {
+              sendResult(id, { stopReason: "cancelled" });
+              break;
+            }
+          }
+          const nextParams = { ...params, sessionId: nativeId };
+          const res = await childRequest("session/prompt", nextParams);
+          sendResult(id, res);
+        } finally {
+          unregisterPromptTurn(nativeId, turn);
         }
-        const nextParams = { ...params, sessionId: nativeId };
-        const res = await childRequest("session/prompt", nextParams);
-        sendResult(id, res);
         break;
       }
       case "session/set_model": {
@@ -926,15 +979,7 @@ async function handleRequest(msg) {
       }
       case "session/cancel": {
         const nativeId = requireValidNativeId(params.sessionId);
-        if (childProc && !childProc.killed) {
-          childProc.stdin.write(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              method: "session/cancel",
-              params: { ...params, sessionId: nativeId },
-            }) + "\n",
-          );
-        }
+        cancelSession(nativeId, params);
         sendResult(id, { cancelled: true });
         break;
       }
@@ -980,14 +1025,8 @@ if (isMain) {
 
       if (msg.method === "session/cancel" && msg.id === undefined) {
         const nativeId = toNativeId(String(msg.params?.sessionId || ""));
-        if (isValidNativeSessionId(nativeId) && childProc && !childProc.killed) {
-          childProc.stdin.write(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              method: "session/cancel",
-              params: { ...(msg.params || {}), sessionId: nativeId },
-            }) + "\n",
-          );
+        if (isValidNativeSessionId(nativeId)) {
+          cancelSession(nativeId, msg.params || {});
         }
         return;
       }

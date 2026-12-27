@@ -161,8 +161,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/qwen-code/adapter.mjs",
-          "sha256": "5a39b5d6d32e99cf71fb582a4352443f0b786c15b63103bb05a46de4887933c3",
-          "size": 33488
+          "sha256": "1ec6a7ecae5850dc264cfa749568e6079aa4636c9794f1effd3be882027f0bfe",
+          "size": 34408
         },
         {
           "path": "icon.svg",
