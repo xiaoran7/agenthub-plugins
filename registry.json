@@ -43,8 +43,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/augment-code/adapter.mjs",
-          "sha256": "18ec4ede5bd62a8c00d2f8ad1ac12b68430ec3519f6bd32b17dd98dfb9195271",
-          "size": 32607
+          "sha256": "05a961edfffc956409e345d0b99f823d66e4efee95fba30ce57cd39d59c271f2",
+          "size": 43693
         },
         {
           "path": "icon.svg",
