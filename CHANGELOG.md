@@ -6,6 +6,10 @@
 
 - **`pi_coding_agent` (`plugins/pi-coding-agent`)**：新增 [Pi Coding Agent (`earendil-works/pi`)](https://github.com/earendil-works/pi) 零依赖 ACP 适配插件（`session_prefix: "pi_"`，`approvals: false`），支持严格 LF-only `StringDecoder("utf8")` JSONL 帧解析、v1.12.0 `prompt`/`agent_settled` 自动重试与 `abort` 取消状态机、持久 `pi --mode rpc` 子进程优雅回收、`get_available_models` / `set_model` 模型选择与本地配置回退、离线 JSONL v3 树形会话扫描与历史重建、路径遍历/符号链接逃逸防护及完整伪 CLI 端到端校验。
 
+### Changed
+
+- Extracted shared CLI argument parsing, file discovery, and staged Git blob reading helpers from `scripts/check-syntax.mjs` and `scripts/check-hygiene.mjs` into zero-dependency `scripts/check-utils.mjs`, preserving full compatibility for `--staged` index checks (including empty staged files and `git show` blob reads) and `--root <dir>` custom-root scans (including non-Git directory-walk fallback, symlink skipping, excluded directories, exit codes, and CLI error handling).
+
 ### Added & Improved (2026-12-26 PR Review Integration: `#7`)
 
 - **仓库工程卫生与预提交门禁 (`#7`)**：新增零依赖 `scripts/check-syntax.mjs`、`scripts/check-hygiene.mjs`、`.githooks/pre-commit`、`.editorconfig`、`.gitattributes`，并在 `.github/workflows/ci.yml` 与 `AGENTS.md` 接入语法与纯 LF / UTF-8 校验门禁。
