@@ -54,6 +54,7 @@
   - Added bounded request and prompt timeouts across `gemini_cli`, `zcode`, and `grok_build` so hung CLI handshakes or prompts fail cleanly with actionable guidance.
   - Updated `agenthub/probe` and binary/script discovery in all three adapters to report invalid `GEMINI_BINARY`, `GROK_BINARY`, and `ZCODE_APP_SERVER_PATH` overrides explicitly, and hardened `gemini_cli`/`grok_build` version probes to mark spawn errors (`EACCES`, timeouts, etc.), signal terminations, and non-zero exits as `available: false` with sanitized diagnostics.
   - Gated `grok_build` discovered session `resumable` status on `Boolean(discoverGrokBinary())` computed once per `discoverSessions` call, and added diagnostic regression fixtures in `scripts/validate-plugins.mjs`.
+- **`cc_switch` (`plugins/cc-switch`, `1.0.1`)**: Added read-only support for upstream `farion1231/cc-switch` `v4.0.64` (schema `v32`): allowlisted and sanitized `managedApps` and `disabledFeatures` in `settings.json` (`^[a-z0-9_-]{1,32}$`, capped at 64 items with backward-compatible defaults), skipped loopback proxy probes with `reason: "routing_disabled"` when `disabledFeatures` includes `routing`, surfaced `routing disabled` and unmanaged app scope notes in `agenthub/discover` and `agenthub/history` reports, expanded `scripts/validate-cc-switch.mjs` with schema `v32` (`enabled_stepcode`) and scope/routing fixtures, and refreshed `registry.json`.
 
 ### Added & Improved (Registry Contract, Builder Hardening & Category Fixtures)
 
