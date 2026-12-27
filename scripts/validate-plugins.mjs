@@ -7409,12 +7409,23 @@ rl.on("line", async (line) => {
   const fakeCcsBody = [
     `#!${process.execPath}`,
     'const fs = require("node:fs");',
+    'const path = require("node:path");',
     'const args = process.argv.slice(2);',
     'const logPath = process.env.CCS_TEST_LOG;',
+    'const isVersion = args.includes("--version");',
     'if (logPath) {',
-    '  fs.appendFileSync(logPath, JSON.stringify({ args, noPreDispatch: process.env.CCS_NO_PRE_DISPATCH || null }) + "\\n");',
+    '  const entry = { args, noPreDispatch: process.env.CCS_NO_PRE_DISPATCH || null };',
+    '  if (isVersion) entry.ccsDir = process.env.CCS_DIR || null;',
+    '  fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n");',
     '}',
-    'if (args.includes("--version")) {',
+    'if (isVersion) {',
+    '  if (process.env.CCS_NO_PRE_DISPATCH === "1") {',
+    '    process.stderr.write("pre-dispatch disabled: --version skipped\\n");',
+    '    process.exit(1);',
+    '  }',
+    '  if (process.env.CCS_DIR) {',
+    '    fs.writeFileSync(path.join(process.env.CCS_DIR, "probe-touch.tmp"), "ok", "utf8");',
+    '  }',
     '  process.stdout.write("ccs 8.11.1-fake\\n");',
     '  process.exit(0);',
     '}',
@@ -7423,6 +7434,12 @@ rl.on("line", async (line) => {
     'const prompt = pIdx >= 0 ? (args[pIdx + 1] || "") : "";',
     'const rIdx = args.indexOf("--resume");',
     'const resumeId = rIdx >= 0 ? (args[rIdx + 1] || "") : null;',
+    'if (prompt === "IGNORE_TERM") {',
+    '  process.on("SIGTERM", () => process.stdout.write(JSON.stringify({ type: "text", text: "late-timeout-output" }) + "\\n"));',
+    '  fs.writeFileSync(process.env.CCS_PID_FILE, String(process.pid));',
+    '  setTimeout(() => process.exit(1), 6000);',
+    '  return;',
+    '}',
     'if (prompt.includes("SLEEP_FOR_CANCEL")) {',
     '  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "cancel_sess_1" }) + "\\n");',
     '  const timer = setInterval(() => {}, 1000);',
@@ -7496,6 +7513,7 @@ rl.on("line", async (line) => {
       HOME: ccsEmptyHome,
       USERPROFILE: ccsEmptyHome,
       PATH: ccsPathEnv,
+      CCS_NO_PRE_DISPATCH: "1",
       CCS_TEST_LOG: ccsInvocationLog,
     },
     [
@@ -7510,11 +7528,14 @@ rl.on("line", async (line) => {
   assert.equal(ccsEmptyNewRaw.error?.code, -32602);
   assert.equal(fs.existsSync(path.join(ccsEmptyHome, ".ccs")), false);
 
-  // Verify probe set CCS_NO_PRE_DISPATCH=1 and discover did NOT spawn ccs
+  // Verify probe deleted CCS_NO_PRE_DISPATCH, used and cleaned up a temporary CCS_DIR, and discover did NOT spawn ccs
   const probeLogs = fs.readFileSync(ccsInvocationLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(probeLogs.length, 1);
   assert.deepEqual(probeLogs[0].args, ["--version"]);
-  assert.equal(probeLogs[0].noPreDispatch, "1");
+  assert.equal(probeLogs[0].noPreDispatch, null);
+  assert.ok(typeof probeLogs[0].ccsDir === "string" && probeLogs[0].ccsDir.length > 0);
+  assert.notEqual(probeLogs[0].ccsDir, path.join(ccsEmptyHome, ".ccs"));
+  assert.equal(fs.existsSync(probeLogs[0].ccsDir), false, "Temporary probe CCS_DIR must be removed after probe");
 
   // 5c. Populated config: account discovery (non-secret, non-mutating), dual-profile isolation, resume, rejection, cancel
   const ccsHome = path.join(tmpHome, "ccs-full-home");
@@ -7860,6 +7881,281 @@ rl.on("line", async (line) => {
   } finally {
     ccsDiagClient.close();
   }
+
+  // 5e. Invalid CCS_BINARY overrides and hardened probe failure diagnostics (with canary leak checks)
+  const missingCcsBin = path.join(ccsDiagBinDir, "does-not-exist-ccs");
+  const [ccsProbeMissingOverride] = await callAdapter(
+    ccsPluginDir,
+    { HOME: ccsHome, USERPROFILE: ccsHome, PATH: ccsPathEnv, CCS_BINARY: missingCcsBin },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ccsProbeMissingOverride.available, false);
+  assert.equal(ccsProbeMissingOverride.binary_path, null);
+  assert.equal(ccsProbeMissingOverride.version, null);
+  assert.ok((ccsProbeMissingOverride.error || "").includes("CCS_BINARY"));
+  assert.ok((ccsProbeMissingOverride.error || "").includes(missingCcsBin));
+
+  const [ccsProbeDirOverride] = await callAdapter(
+    ccsPluginDir,
+    { HOME: ccsHome, USERPROFILE: ccsHome, PATH: ccsPathEnv, CCS_BINARY: ccsDiagBinDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ccsProbeDirOverride.available, false);
+  assert.equal(ccsProbeDirOverride.binary_path, null);
+  assert.equal(ccsProbeDirOverride.version, null);
+  assert.ok((ccsProbeDirOverride.error || "").includes("CCS_BINARY"));
+  assert.ok((ccsProbeDirOverride.error || "").includes(ccsDiagBinDir));
+
+  // Empty CCS_BINARY="" preserves missing-CLI behavior without crashing even when PATH has ccs
+  const [ccsProbeEmptyOverride] = await callAdapter(
+    ccsPluginDir,
+    { HOME: ccsHome, USERPROFILE: ccsHome, PATH: ccsPathEnv, CCS_BINARY: "" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ccsProbeEmptyOverride.available, false);
+  assert.equal(ccsProbeEmptyOverride.binary_path, null);
+  assert.equal(ccsProbeEmptyOverride.version, null);
+  assert.ok(typeof ccsProbeEmptyOverride.error === "string" && ccsProbeEmptyOverride.error.length > 0);
+
+  // Invalid CCS_PROBE_TIMEOUT_MS falls back safely to default on healthy binary
+  const [ccsProbeInvalidTimeoutFallback] = await callAdapter(
+    ccsPluginDir,
+    {
+      HOME: ccsEmptyHome,
+      USERPROFILE: ccsEmptyHome,
+      PATH: ccsPathEnv,
+      CCS_PROBE_TIMEOUT_MS: "not-a-number",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ccsProbeInvalidTimeoutFallback.available, true);
+  assert.equal(ccsProbeInvalidTimeoutFallback.version, "ccs 8.11.1-fake");
+
+  const assertNoCcsCanaries = (payload) => {
+    const serialized = JSON.stringify(payload);
+    for (const marker of [ccsSyntheticEmail, ccsSyntheticPath, ccsSyntheticMarker]) {
+      assert.ok(!serialized.includes(marker), `Synthetic canary '${marker}' leaked into payload: ${serialized}`);
+    }
+  };
+
+  if (process.platform !== "win32") {
+    // 0644 non-executable probe
+    const ccsNonExecFile = path.join(ccsDiagBinDir, "ccs-non-exec");
+    fs.writeFileSync(ccsNonExecFile, "#!/bin/sh\necho ccs 8.11.1\n", "utf8");
+    fs.chmodSync(ccsNonExecFile, 0o644);
+    const [ccsProbeEacces] = await callAdapter(
+      ccsPluginDir,
+      { HOME: ccsHome, USERPROFILE: ccsHome, PATH: "", CCS_BINARY: ccsNonExecFile },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ccsProbeEacces.available, false);
+    assert.equal(ccsProbeEacces.binary_path, ccsNonExecFile);
+    assert.equal(ccsProbeEacces.version, null);
+    assert.match(ccsProbeEacces.error || "", /permission error.*EACCES/i);
+
+    // Non-zero exit on --version with stderr canaries
+    const ccsProbeFailScript = path.join(ccsDiagBinDir, "ccs-probe-exit2");
+    fs.writeFileSync(
+      ccsProbeFailScript,
+      `#!${process.execPath}\nprocess.stderr.write("Unexpected failure\\nAccount: ${ccsSyntheticEmail}\\nPath: ${ccsSyntheticPath}\\nCanary: ${ccsSyntheticMarker}\\n");\nprocess.exit(2);\n`,
+      "utf8",
+    );
+    fs.chmodSync(ccsProbeFailScript, 0o755);
+    const [ccsProbeExit2] = await callAdapter(
+      ccsPluginDir,
+      { HOME: ccsHome, USERPROFILE: ccsHome, PATH: "", CCS_BINARY: ccsProbeFailScript },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ccsProbeExit2.available, false);
+    assert.equal(ccsProbeExit2.binary_path, ccsProbeFailScript);
+    assert.equal(ccsProbeExit2.version, null);
+    assert.ok((ccsProbeExit2.error || "").includes("code 2"));
+    assert.ok((ccsProbeExit2.error || "").includes("process exit error"));
+    assertNoCcsCanaries(ccsProbeExit2);
+
+    // Signal termination on --version with stderr canaries
+    const ccsProbeSignalScript = path.join(ccsDiagBinDir, "ccs-probe-signal");
+    fs.writeFileSync(
+      ccsProbeSignalScript,
+      `#!${process.execPath}\nprocess.stderr.write("Account: ${ccsSyntheticEmail}\\nPath: ${ccsSyntheticPath}\\nCanary: ${ccsSyntheticMarker}\\n");\nprocess.kill(process.pid, "SIGTERM");\nsetInterval(() => {}, 1000);\n`,
+      "utf8",
+    );
+    fs.chmodSync(ccsProbeSignalScript, 0o755);
+    const [ccsProbeSignal] = await callAdapter(
+      ccsPluginDir,
+      { HOME: ccsHome, USERPROFILE: ccsHome, PATH: "", CCS_BINARY: ccsProbeSignalScript },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ccsProbeSignal.available, false);
+    assert.equal(ccsProbeSignal.binary_path, ccsProbeSignalScript);
+    assert.equal(ccsProbeSignal.version, null);
+    assert.ok((ccsProbeSignal.error || "").includes("SIGTERM"));
+    assert.ok((ccsProbeSignal.error || "").includes("signal termination"));
+    assertNoCcsCanaries(ccsProbeSignal);
+
+    // Probe timeout on --version (verifies temp CCS_DIR is still cleaned up on timeout)
+    const ccsProbeTimeoutLog = path.join(tmpHome, "ccs-probe-timeout-dir.txt");
+    const ccsProbeHangScript = path.join(ccsDiagBinDir, "ccs-probe-hang");
+    fs.writeFileSync(
+      ccsProbeHangScript,
+      `#!${process.execPath}\nconst fs = require("node:fs");\nif (process.env.CCS_TIMEOUT_LOG) fs.writeFileSync(process.env.CCS_TIMEOUT_LOG, process.env.CCS_DIR || "", "utf8");\nprocess.stderr.write("Canary: ${ccsSyntheticMarker}\\n");\nsetInterval(() => {}, 60000);\n`,
+      "utf8",
+    );
+    fs.chmodSync(ccsProbeHangScript, 0o755);
+    const [ccsProbeTimeout] = await callAdapter(
+      ccsPluginDir,
+      {
+        HOME: ccsHome,
+        USERPROFILE: ccsHome,
+        PATH: "",
+        CCS_BINARY: ccsProbeHangScript,
+        CCS_PROBE_TIMEOUT_MS: "150",
+        CCS_TIMEOUT_LOG: ccsProbeTimeoutLog,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ccsProbeTimeout.available, false);
+    assert.equal(ccsProbeTimeout.binary_path, ccsProbeHangScript);
+    assert.equal(ccsProbeTimeout.version, null);
+    assert.match(ccsProbeTimeout.error || "", /probe timeout|timed out/i);
+    assertNoCcsCanaries(ccsProbeTimeout);
+    if (fs.existsSync(ccsProbeTimeoutLog)) {
+      const timedOutTempDir = fs.readFileSync(ccsProbeTimeoutLog, "utf8").trim();
+      if (timedOutTempDir) {
+        assert.equal(fs.existsSync(timedOutTempDir), false, "Temporary probe CCS_DIR must be cleaned up after timeout");
+      }
+    }
+  }
+
+  // 5f. Config directory precedence: CCS_DIR (direct) > CCS_HOME (parent + .ccs) > ~/.ccs (read-only, non-secret)
+  const ccsHomeParent = path.join(tmpHome, "ccs-home-parent");
+  const ccsHomeParentDotCcs = path.join(ccsHomeParent, ".ccs");
+  fs.mkdirSync(ccsHomeParentDotCcs, { recursive: true });
+  const ccsHomeYaml = [
+    "version: 2",
+    "default: parent_acct",
+    "accounts:",
+    "  parent_acct:",
+    '    created: "2026-11-01T00:00:00Z"',
+    `    oauth_token: "${ccsSyntheticMarker}"`,
+  ].join("\n") + "\n";
+  fs.writeFileSync(path.join(ccsHomeParentDotCcs, "config.yaml"), ccsHomeYaml, "utf8");
+
+  const ccsDirectDir = path.join(tmpHome, "ccs-direct-config-dir");
+  fs.mkdirSync(ccsDirectDir, { recursive: true });
+  const ccsDirectYaml = [
+    "version: 2",
+    "default: direct_acct",
+    "accounts:",
+    "  direct_acct:",
+    '    created: "2026-11-02T00:00:00Z"',
+    `    oauth_token: "${ccsSyntheticMarker}"`,
+  ].join("\n") + "\n";
+  fs.writeFileSync(path.join(ccsDirectDir, "config.yaml"), ccsDirectYaml, "utf8");
+
+  const [ccsHomeDisc] = await callAdapter(
+    ccsPluginDir,
+    {
+      HOME: ccsHome,
+      USERPROFILE: ccsHome,
+      CCS_HOME: ccsHomeParent,
+      CCS_DIR: "",
+      PATH: "",
+      CCS_BINARY: "",
+    },
+    [["agenthub/discover", {}]],
+  );
+  assert.deepEqual(
+    ccsHomeDisc.profiles.map((p) => p.name),
+    ["parent_acct"],
+  );
+  assertNoCcsCanaries(ccsHomeDisc);
+  assert.deepEqual(fs.readdirSync(ccsHomeParentDotCcs), ["config.yaml"]);
+
+  const [ccsDirDisc] = await callAdapter(
+    ccsPluginDir,
+    {
+      HOME: ccsHome,
+      USERPROFILE: ccsHome,
+      CCS_HOME: ccsHomeParent,
+      CCS_DIR: ccsDirectDir,
+      PATH: "",
+      CCS_BINARY: "",
+    },
+    [["agenthub/discover", {}]],
+  );
+  assert.deepEqual(
+    ccsDirDisc.profiles.map((p) => p.name),
+    ["direct_acct"],
+  );
+  assertNoCcsCanaries(ccsDirDisc);
+  assert.deepEqual(fs.readdirSync(ccsDirectDir), ["config.yaml"]);
+
+  // 5g. Bounded CCS_PROMPT_TIMEOUT_MS on hung prompt turns + invalid timeout fallback
+  const ccsPidFile = path.join(tmpHome, "ccs-timeout.pid");
+  const ccsTimeoutClient = createAdapterClient(ccsPluginDir, {
+    HOME: ccsHome,
+    USERPROFILE: ccsHome,
+    PATH: ccsPathEnv,
+    CCS_PROMPT_TIMEOUT_MS: "750",
+    CCS_PID_FILE: ccsPidFile,
+  });
+  try {
+    const toNew = await ccsTimeoutClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    assert.ok(toNew.result?.sessionId?.startsWith("ccs_work__"));
+    const toPrompt = await ccsTimeoutClient.rpc("session/prompt", {
+      sessionId: toNew.result.sessionId,
+      prompt: [{ text: process.platform === "win32" ? "SLEEP_FOR_CANCEL" : "IGNORE_TERM" }],
+    });
+    assert.equal(toPrompt.error?.code, -32000);
+    assert.match(toPrompt.error?.message || "", /timed out/i);
+    assert.match(toPrompt.error?.message || "", /ccs/i);
+    assertNoCcsCanaries(toPrompt);
+
+    // Adapter remains responsive and session is unlocked after timeout
+    const afterTimeoutInit = await ccsTimeoutClient.rpc("initialize", { protocolVersion: "1.0" });
+    assert.equal(afterTimeoutInit.result?.protocolVersion, "1.0");
+    const afterTimeoutPrompt = await ccsTimeoutClient.rpc("session/prompt", {
+      sessionId: toNew.result.sessionId,
+      prompt: [{ text: "recovered after timeout" }],
+    });
+    assert.equal(afterTimeoutPrompt.result?.stopReason, "end_turn");
+    if (process.platform !== "win32") {
+      const timedOutPid = Number(fs.readFileSync(ccsPidFile, "utf8"));
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(timedOutPid, 0);
+        } catch (err) {
+          if (err.code === "ESRCH") break;
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.throws(() => process.kill(timedOutPid, 0), { code: "ESRCH" });
+      assert.doesNotMatch(JSON.stringify(ccsTimeoutClient.notifications), /late-timeout-output/);
+    }
+  } finally {
+    ccsTimeoutClient.close();
+  }
+
+  // Invalid CCS_PROMPT_TIMEOUT_MS falls back to default without failing normal turns
+  const [ccsFallbackNew, ccsFallbackPrompt] = await callAdapter(
+    ccsPluginDir,
+    {
+      HOME: ccsHome,
+      USERPROFILE: ccsHome,
+      PATH: ccsPathEnv,
+      CCS_PROMPT_TIMEOUT_MS: "-5",
+    },
+    [
+      ["session/new", { cwd: ccsHome, _meta: { profile: "work" } }],
+      ["session/prompt", { sessionId: "ccs_work__fallback_timeout_1", prompt: [{ text: "hello fallback" }] }],
+    ],
+  );
+  assert.ok(ccsFallbackNew.sessionId?.startsWith("ccs_work__"));
+  assert.equal(ccsFallbackPrompt.stopReason, "end_turn");
+
   console.log("PASS: ccs ACP plugin isolated fake-CLI tests");
   await (await import("./validate-cc-switch.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-fast-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });

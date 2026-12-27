@@ -7,9 +7,29 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-ccs-acp";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 const SESSION_PREFIX = "ccs_";
 const PROFILE_SEPARATOR = "__";
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_PROMPT_TIMEOUT_MS = 120_000;
+const KILL_GRACE_MS = 2000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallbackMs;
+  const floored = Math.floor(parsed);
+  if (floored <= 0) return fallbackMs;
+  return Math.min(floored, MAX_TIMEOUT_MS);
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
 
 const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -43,8 +63,11 @@ function homeDir() {
 }
 
 function discoverCcsHome() {
-  const override = (process.env.CCS_HOME || "").trim();
-  return override || path.join(homeDir(), ".ccs");
+  const ccsDir = (process.env.CCS_DIR || "").trim();
+  if (ccsDir) return ccsDir;
+  const ccsHome = (process.env.CCS_HOME || "").trim();
+  if (ccsHome) return path.join(ccsHome, ".ccs");
+  return path.join(homeDir(), ".ccs");
 }
 
 export function isValidProfileName(profile) {
@@ -145,11 +168,38 @@ function isRegularFile(filePath) {
   }
 }
 
-function discoverCcsBinary() {
+const MISSING_CCS_BINARY_ERROR =
+  "ccs CLI not found in PATH or ~/.local/bin. Install kaitranntt/ccs externally (e.g. npm i -g @kaitranntt/ccs) or set CCS_BINARY to its executable path.";
+
+function inspectCcsBinary() {
   if (process.env.CCS_BINARY !== undefined) {
     const override = String(process.env.CCS_BINARY || "").trim();
-    if (!override) return null;
-    return isRegularFile(override) ? override : null;
+    if (!override) {
+      return {
+        binary: null,
+        error: MISSING_CCS_BINARY_ERROR,
+      };
+    }
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `CCS_BINARY points to a path that does not exist: ${override}. Update or unset CCS_BINARY to use default CCS CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `CCS_BINARY must point to a file, not a directory: ${override}. Update or unset CCS_BINARY to use default CCS CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `CCS_BINARY cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset CCS_BINARY and try again.`,
+      };
+    }
   }
 
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
@@ -157,7 +207,7 @@ function discoverCcsBinary() {
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `ccs${ext}`);
-      if (isRegularFile(full)) return full;
+      if (isRegularFile(full)) return { binary: full, error: null };
     }
   }
 
@@ -169,10 +219,13 @@ function discoverCcsBinary() {
     path.join(home, "AppData", "Roaming", "npm", "ccs.cmd"),
   ];
   for (const c of candidates) {
-    if (isRegularFile(c)) return c;
+    if (isRegularFile(c)) return { binary: c, error: null };
   }
 
-  return null;
+  return {
+    binary: null,
+    error: MISSING_CCS_BINARY_ERROR,
+  };
 }
 
 function stripYamlComment(line) {
@@ -526,6 +579,16 @@ function sendUpdate(sessionId, update) {
 
 const sessionState = new Map();
 
+function stopChild(child) {
+  if (child.killed || child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
+  const timer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }, KILL_GRACE_MS);
+  timer.unref();
+  child.once("close", () => clearTimeout(timer));
+}
+
 function cancelSession(sessionId) {
   const parsed = parseCompositeSessionId(sessionId);
   if (!parsed) return { valid: false, cancelled: false };
@@ -534,22 +597,7 @@ function cancelSession(sessionId) {
     return { valid: true, cancelled: false };
   }
   st.cancelled = true;
-  const child = st.child;
-  try {
-    child.kill("SIGTERM");
-  } catch {
-    // ignore
-  }
-  if (!st.killTimer) {
-    st.killTimer = setTimeout(() => {
-      try {
-        if (!child.killed) child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }, 2000);
-    st.killTimer.unref();
-  }
+  stopChild(st.child);
   return { valid: true, cancelled: true };
 }
 
@@ -661,16 +709,113 @@ function formatCcsExitError(code, signal, diagnosticText) {
   return new Error(`CCS CLI ${status} (${category}). ${hint}`);
 }
 
+function classifyCcsProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `CCS CLI version probe timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'ccs --version' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `CCS CLI version probe failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update CCS_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "CCS CLI version probe failed (missing binary or dependency: ENOENT). Verify that CCS CLI is installed properly or update CCS_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "CCS CLI version probe failed (invalid executable: ENOEXEC). Verify that CCS_BINARY points to a runnable executable.";
+  }
+  return `CCS CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that CCS CLI is installed and CCS_BINARY points to a valid executable.`;
+}
+
+function probeCcsBinary(binary) {
+  const probeTimeoutMs = resolveTimeoutMs("CCS_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+  let probeSpec;
+  try {
+    probeSpec = resolveSpawnSpec(binary, ["--version"]);
+  } catch {
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: "CCS CLI version probe failed (invalid executable specification). Verify CCS_BINARY points to a valid executable.",
+    };
+  }
+
+  let tempCcsDir = null;
+  let out;
+  try {
+    tempCcsDir = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-ccs-probe-"));
+    const probeEnv = { ...process.env, CCS_DIR: tempCcsDir };
+    delete probeEnv.CCS_NO_PRE_DISPATCH;
+    out = spawnSync(probeSpec.command, probeSpec.args, {
+      encoding: "utf8",
+      timeout: probeTimeoutMs,
+      killSignal: "SIGKILL",
+      maxBuffer: 1024 * 1024,
+      env: probeEnv,
+      ...probeSpec.options,
+    });
+  } catch (err) {
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: classifyCcsProbeSpawnError(err, probeTimeoutMs),
+    };
+  } finally {
+    if (tempCcsDir) {
+      try {
+        fs.rmSync(tempCcsDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+
+  if (out.error) {
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: classifyCcsProbeSpawnError(out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyCcsExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: `CCS CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyCcsExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: `CCS CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  return {
+    available: true,
+    binary_path: binary,
+    version: (out.stdout || "").trim().slice(0, 80) || null,
+    error: null,
+  };
+}
+
 function runCcsPrompt(parsedSession, text) {
   const { sessionId, profile, nativeId } = parsedSession;
-  const binary = discoverCcsBinary();
+  const { binary, error: binaryError } = inspectCcsBinary();
   if (!binary) {
-    const err = new Error(
-      "ccs CLI not found in PATH or ~/.local/bin. Install kaitranntt/ccs externally before launching a session.",
-    );
+    const err = new Error(binaryError || MISSING_CCS_BINARY_ERROR);
     err.rpcCode = -32000;
     return Promise.reject(err);
   }
+  const promptTimeoutMs = resolveTimeoutMs("CCS_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS);
 
   let st = sessionState.get(sessionId);
   if (st && st.profile !== profile) {
@@ -680,7 +825,7 @@ function runCcsPrompt(parsedSession, text) {
     err.rpcCode = -32602;
     return Promise.reject(err);
   }
-  if (st?.child && !st.child.killed) {
+  if (st?.child) {
     const err = new Error(`Session "${sessionId}" already has an active prompt in flight.`);
     err.rpcCode = -32000;
     return Promise.reject(err);
@@ -695,7 +840,6 @@ function runCcsPrompt(parsedSession, text) {
       isNew: false,
       child: null,
       cancelled: false,
-      killTimer: null,
     };
     sessionState.set(sessionId, st);
   }
@@ -731,7 +875,7 @@ function runCcsPrompt(parsedSession, text) {
 
     st.child = child;
     st.cancelled = false;
-    st.killTimer = null;
+    let settled = false;
 
     const stderrCollector = createStderrCollector();
     let lastResultError = "";
@@ -743,6 +887,7 @@ function runCcsPrompt(parsedSession, text) {
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
+      if (settled || st.cancelled) return;
       const trimmed = line.trim();
       if (!trimmed.startsWith("{")) return;
       let val;
@@ -819,20 +964,37 @@ function runCcsPrompt(parsedSession, text) {
     });
 
     const cleanup = () => {
-      if (st.killTimer) {
-        clearTimeout(st.killTimer);
-        st.killTimer = null;
-      }
+      clearTimeout(promptTimer);
       if (st.child === child) st.child = null;
     };
 
+    const promptTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      stopChild(child);
+      if (st.cancelled) {
+        resolve({ stopReason: "cancelled" });
+        return;
+      }
+      const err = new Error(
+        `CCS CLI prompt timed out after ${formatDuration(promptTimeoutMs)}. Run 'ccs' in a terminal to verify your account profile authentication and CLI responsiveness.`,
+      );
+      err.rpcCode = -32000;
+      reject(err);
+    }, promptTimeoutMs);
+
     child.on("error", (err) => {
       cleanup();
+      if (settled) return;
+      settled = true;
       reject(formatCcsSpawnError(err));
     });
 
     child.on("close", (code, signal) => {
       cleanup();
+      if (settled) return;
+      settled = true;
       if (st.cancelled) {
         resolve({ stopReason: "cancelled" });
       } else if (code === 0) {
@@ -873,28 +1035,17 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const binary = discoverCcsBinary();
-        let version = null;
-        if (binary) {
-          const probeSpec = resolveSpawnSpec(binary, ["--version"]);
-          const out = spawnSync(probeSpec.command, probeSpec.args, {
-            encoding: "utf8",
-            timeout: 2500,
-            env: { ...process.env, CCS_NO_PRE_DISPATCH: "1" },
-            ...probeSpec.options,
+        const { binary, error } = inspectCcsBinary();
+        if (!binary) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error,
           });
-          if (out.status === 0) {
-            version = (out.stdout || "").trim().slice(0, 80) || null;
-          }
+          break;
         }
-        sendResult(id, {
-          available: Boolean(binary),
-          binary_path: binary,
-          version,
-          error: binary
-            ? null
-            : "ccs CLI not found in PATH or ~/.local/bin. Install kaitranntt/ccs externally (e.g. npm i -g @kaitranntt/ccs).",
-        });
+        sendResult(id, probeCcsBinary(binary));
         break;
       }
       case "agenthub/discover": {
@@ -942,7 +1093,6 @@ async function handleRequest(msg) {
           isNew: true,
           child: null,
           cancelled: false,
-          killTimer: null,
         });
         sendResult(id, { sessionId, profile, cwd });
         break;
@@ -989,7 +1139,6 @@ async function handleRequest(msg) {
             isNew: false,
             child: null,
             cancelled: false,
-            killTimer: null,
           });
         }
         sendResult(id, { sessionId: parsed.sessionId, profile: parsed.profile, cwd });
