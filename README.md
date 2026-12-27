@@ -10,12 +10,44 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 
 | Plugin ID | Name | Session Prefix | Capabilities |
 | --- | --- | --- | --- |
+| `copilot_cli` | [GitHub Copilot CLI](plugins/copilot-cli) | `copilot_` | launch, approvals |
+| `dsh_acp` | [DeepSeek Harness (DSH ACP)](plugins/dsh-acp) | `dshacp_` | discover, launch, resume, models, approvals |
 | `zcode` | [ZCode](plugins/zcode) | `zcode_` | discover, launch, resume, models, history, approvals |
 | `grok_build` | [xAI Grok Build](plugins/grok-build) | `grok_` | discover, launch, resume, models, history |
 | `gemini_cli` | [Google Gemini CLI](plugins/gemini-cli) | `gemini_` | discover, launch, resume, models, history, approvals |
 | `jetbrains_junie` | [JetBrains Junie](plugins/jetbrains-junie) | `junie_` | launch, models, approvals |
+| `openclaw` | [OpenClaw](plugins/openclaw) | `openclaw_` | discover, launch, resume, approvals |
+| `qoder_cli` | [Qoder CLI](plugins/qoder-cli) | `qoder_` | discover, launch, resume, history, approvals |
+| `magpie` | [Magpie Gateway](plugins/magpie) | — *(read-only gateway)* | models (read-only) |
 
 > **JetBrains Junie**: Targets upstream JetBrains Junie CLI `4327.12` (`26.12.2`) via standalone stdio ACP (`junie --acp true`) without requiring a running JetBrains IDE. See [plugins/jetbrains-junie/README.md](plugins/jetbrains-junie/README.md) for binary discovery, Windows shim handling, trust boundaries, and model listing details.
+
+### Magpie Gateway (`magpie`) Notes
+
+- **Read-only capabilities**: `category: "gateway"` with `models: true` and all session capabilities (`discover`, `launch`, `resume`, `history`, `approvals`) set to `false`. Supports `initialize`, `agenthub/probe`, and `agenthub/models`, and explicitly rejects `session/new`, `session/load`, and `session/prompt` with JSON-RPC `-32601`.
+- **Endpoints & transport**: configured via `MAGPIE_BASE_URL` / `MAGPIE_ENDPOINT` (defaulting health to `<base>/health` and models to `<base>/v1/models`) or explicit `MAGPIE_HEALTH_URL` / `MAGPIE_MODELS_URL`. Sends `GET`-only requests over `https://` (or `http://` only for loopback, RFC1918 private LAN, link-local, or Tailnet hosts), rejects HTTP `3xx` redirects, enforces request timeout (default `1800ms`) and response size cap (default `512 KiB`), and fails closed without caching on HTTP `401`/`403`.
+- **Credential scoping**: `MAGPIE_API_KEY` / `MAGPIE_AUTH_TOKEN` is sent (`Authorization: Bearer ...` and `x-api-key`) only when the request origin matches `MAGPIE_CREDENTIAL_ORIGIN`. When `MAGPIE_CREDENTIAL_ORIGIN` is omitted or empty, it inherits the `MAGPIE_BASE_URL` origin; requests to any other origin strip credentials automatically.
+- **Configuration error behavior**: when `MAGPIE_ENABLED=false` or no endpoint is configured, `agenthub/probe` and `agenthub/models` return `disabled` or `not_configured` with zero outbound HTTP requests. When `MAGPIE_CREDENTIAL_ORIGIN` is explicitly set to an invalid non-empty value, it never falls back to the base origin: credentials are suppressed (`credentialOrigin: ""`) and RPCs fail closed with `code: "invalid_config"` and zero outbound HTTP requests.
+
+### DeepSeek Harness (`dsh_acp`) Setup & Capability Gaps
+
+`dsh_acp` targets upstream `@deepseek-ai/dsh` (`dsh-v0.4.0-rc.1`) and runs in an isolated ACP profile so your default `dsh` profile remains untouched:
+
+```bash
+npm install -g @deepseek-ai/dsh@0.4.0-rc.1
+# Adapter spawns:
+dsh --profile agenthub-acp --from-default-profile acp
+```
+
+Optional environment overrides: `DSH_BINARY` (executable or Windows `.cmd` shim path), `DSH_PROFILE` (default `agenthub-acp`), `DSH_PATCH` (`--patch <path>`), and `DSH_HOME` (state directory isolation).
+
+| Capability | AgentHub ACP Expectation | `@deepseek-ai/dsh` `dsh-v0.4.0-rc.1` | `dsh_acp` Plugin Bridge |
+| --- | --- | --- | --- |
+| Session resume | `session/load` | Omitted; provides `session/resume` | Translates `session/load` -> `session/resume` with active-session check and absolute `cwd` validation |
+| Session discovery | `agenthub/discover` | Paginated `session/list` | Paginates `session/list` and prefixes IDs with `dshacp_` |
+| Model / effort | `agenthub/models` + `_meta.model` / `_meta.effort` | `configOptions` + `session/set_config_option` | Lists models and translates `_meta.model` / `_meta.effort` to `session/set_config_option` |
+| Tool approvals | Enriched `toolCall` (`title`, `kind`, `rawInput`) | Minimal `toolCall.toolCallId`, one-shot `allow-once` / `reject-once` | Caches `tool_call` metadata to enrich prompts; enforces fail-closed one-shot handling |
+| History replay | `agenthub/history` | Not exposed in `dsh-v0.4.0-rc.1` | Honestly declares `history: false` (no synthetic history) |
 
 ## Plugin Manifest v1 (`plugin.json`)
 
