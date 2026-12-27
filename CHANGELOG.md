@@ -6,6 +6,7 @@
 
 - `magpie`: compile override prices once per JSONL or row batch. Exact model keys precede wildcards, and edits to a plain price table take effect on the next batch.
 - Validate all published manifest capabilities against the six Runner v1 keys. Keep adapter-specific features in RPC negotiation. Run each new adapter's isolated fixtures from the existing validation entry point.
+- `qoder_cli`: scan transcripts asynchronously with bounded concurrency, cache unchanged summaries, and verify session identity when reading a replaced transcript.
 
 - **Minimal ACP starter, reusable contract test harness, and authoring guide**:
   - Added runnable zero-dependency starter under `examples/minimal-acp/` (`plugin.json`, `adapter.mjs`, `icon.svg`, `fixtures/fake-cli.mjs`) outside `plugins/` so `registry.json` stays unchanged.
