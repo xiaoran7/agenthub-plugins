@@ -989,6 +989,196 @@ rl.on("line", (line) => {
     retryAdapter.proc.kill();
   }
 
+  // 5f. Immediate same-batch session/prompt + session/cancel, in-flight cancel, and next-turn recovery
+  const cancelRaceFixtureScript = path.join(junieHome, "fake-junie-cancel-race.mjs");
+  fs.writeFileSync(
+    cancelRaceFixtureScript,
+    `#!${process.execPath}
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args[0] !== "--acp" || args[1] !== "true") {
+  process.exit(1);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const receivedEvents = [];
+const receivedPrompts = [];
+let activePrompt = null;
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return;
+  const msg = JSON.parse(trimmed);
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "1.0", agentInfo: { name: "fake-junie-cancel", version: "4327.12" } },
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "cancel_native_1" },
+    });
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    receivedPrompts.push(text);
+    receivedEvents.push("prompt:" + text);
+    if (text === "inflight-cancel") {
+      const timer = setTimeout(() => {
+        if (activePrompt && activePrompt.id === msg.id) {
+          activePrompt = null;
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", text } });
+        }
+      }, 500);
+      activePrompt = { id: msg.id, sessionId: msg.params?.sessionId, timer };
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        stopReason: "end_turn",
+        text,
+        receivedPrompts: [...receivedPrompts],
+        receivedEvents: [...receivedEvents],
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    const sid = msg.params?.sessionId || "";
+    receivedEvents.push("cancel:" + sid);
+    if (activePrompt && activePrompt.sessionId === sid) {
+      clearTimeout(activePrompt.timer);
+      const pid = activePrompt.id;
+      activePrompt = null;
+      send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled", cancelledNativeId: sid } });
+    }
+    return;
+  }
+});
+`,
+    "utf8",
+  );
+  fs.chmodSync(cancelRaceFixtureScript, 0o755);
+
+  let cancelRaceFixtureBin = cancelRaceFixtureScript;
+  if (process.platform === "win32") {
+    cancelRaceFixtureBin = path.join(junieHome, "fake-junie-cancel-race.cmd");
+    fs.writeFileSync(
+      cancelRaceFixtureBin,
+      `@ECHO off\r\n"${process.execPath}" "${cancelRaceFixtureScript}" %*\r\n`,
+    );
+  }
+
+  const cancelRaceChild = spawn(process.execPath, junieManifest.runtime.args, {
+    cwd: path.join(rootDir, "plugins/jetbrains-junie"),
+    env: {
+      ...process.env,
+      HOME: junieHome,
+      USERPROFILE: junieHome,
+      PATH: "",
+      JUNIE_BINARY: cancelRaceFixtureBin,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    const crRl = readline.createInterface({ input: cancelRaceChild.stdout, crlfDelay: Infinity });
+    const crPending = new Map();
+    let crNextId = 1;
+    crRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && crPending.has(msg.id)) {
+        const p = crPending.get(msg.id);
+        crPending.delete(msg.id);
+        if (msg.error) p.reject(new Error(msg.error.message));
+        else p.resolve(msg.result);
+      }
+    });
+    const crRpc = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = crNextId++;
+        crPending.set(id, { resolve, reject });
+        cancelRaceChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const crSession = await crRpc("session/new", { cwd: junieHome, mcpServers: [] });
+    assert.equal(crSession.sessionId, "junie_cancel_native_1");
+
+    // 5f-1: Same-batch two lines (session/prompt + notification session/cancel) in one stdin.write
+    const batchPromptId = crNextId++;
+    const batchPromptPromise = new Promise((resolve, reject) => {
+      crPending.set(batchPromptId, { resolve, reject });
+    });
+    cancelRaceChild.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: batchPromptId,
+        method: "session/prompt",
+        params: {
+          sessionId: crSession.sessionId,
+          prompt: [{ type: "text", text: "same-batch-cancel" }],
+        },
+      }) +
+        "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: crSession.sessionId },
+        }) +
+        "\n",
+    );
+    const batchCancelRes = await batchPromptPromise;
+    assert.equal(batchCancelRes.stopReason, "cancelled");
+
+    // 5f-2: In-flight cancel (75ms after prompt) forwards session/cancel to CLI and settles cancelled
+    const inflightPromise = crRpc("session/prompt", {
+      sessionId: crSession.sessionId,
+      prompt: [{ type: "text", text: "inflight-cancel" }],
+    });
+    await new Promise((r) => setTimeout(r, 75));
+    cancelRaceChild.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: crSession.sessionId },
+      }) + "\n",
+    );
+    const inflightCancelRes = await inflightPromise;
+    assert.equal(inflightCancelRes.stopReason, "cancelled");
+    assert.equal(inflightCancelRes.cancelledNativeId, "cancel_native_1");
+
+    // 5f-3: Subsequent turn runs normally and confirms same-batch cancelled prompt was never dispatched
+    const nextTurnRes = await crRpc("session/prompt", {
+      sessionId: crSession.sessionId,
+      prompt: [{ type: "text", text: "after-cancel-turn" }],
+    });
+    assert.equal(nextTurnRes.stopReason, "end_turn");
+    assert.equal(nextTurnRes.text, "after-cancel-turn");
+    assert.deepEqual(nextTurnRes.receivedPrompts, ["inflight-cancel", "after-cancel-turn"]);
+    assert.deepEqual(nextTurnRes.receivedEvents, [
+      "prompt:inflight-cancel",
+      "cancel:cancel_native_1",
+      "prompt:after-cancel-turn",
+    ]);
+  } finally {
+    cancelRaceChild.kill();
+  }
+
   console.log("PASS: jetbrains_junie ACP plugin fixture & Windows shim tests");
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
