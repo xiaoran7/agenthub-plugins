@@ -4,6 +4,64 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "augment_code",
+      "name": "Augment Code",
+      "display_name": "Augment Code",
+      "version": "0.1.0",
+      "category": "agent",
+      "description": "Augment Code (Auggie CLI) ACP 适配插件，支持本地会话发现、历史读取、工作区进程隔离与自动索引上传拦截",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/augment-code",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "augment_",
+      "icon": "icon.svg",
+      "aliases": [
+        "augment",
+        "auggie"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": true,
+        "approvals": true,
+        "slash_commands": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "auggie"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/augment-code/adapter.mjs",
+          "sha256": "18ec4ede5bd62a8c00d2f8ad1ac12b68430ec3519f6bd32b17dd98dfb9195271",
+          "size": 32607
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/augment-code/icon.svg",
+          "sha256": "0b2f788a690737518f65840d4cf9fe9027e7412f9b7164847b28487fb9d5573c",
+          "size": 317
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/augment-code/plugin.json",
+          "sha256": "a2aba23fa8929054a6a518bf6e133e6bdae56b4c39d7605852079074c1be473c",
+          "size": 925
+        }
+      ]
+    },
+    {
       "id": "copilot_cli",
       "name": "Copilot CLI",
       "display_name": "GitHub Copilot CLI",
@@ -217,8 +275,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/gemini-cli/adapter.mjs",
-          "sha256": "dcb8ab3c46770206520195a42a1d5787fac6aea3b7ac11bacf0b680a4cbcb36e",
-          "size": 27654
+          "sha256": "ec462f7a3a7a6b4ec445ff2f880db4999599d38572f7281c667544221a0015df",
+          "size": 41803
         },
         {
           "path": "icon.svg",
@@ -288,6 +346,137 @@
           "url": "plugins/grok-build/plugin.json",
           "sha256": "e3eb81d88292851c2241faa0e1eb0808db29a2732e879dcce676d9d08ea8532a",
           "size": 841
+        }
+      ]
+    },
+    {
+      "id": "magpie",
+      "name": "Magpie",
+      "display_name": "Magpie Gateway",
+      "version": "1.0.0",
+      "category": "gateway",
+      "description": "Official read-only Magpie gateway ACP plugin for health probing, model catalog discovery, capability tiering, and route metadata.",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/magpie",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "magpie_",
+      "icon": "icon.svg",
+      "aliases": [
+        "magpie_gateway",
+        "magpie-gateway"
+      ],
+      "capabilities": {
+        "discover": false,
+        "launch": false,
+        "resume": false,
+        "models": true,
+        "history": false,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "node"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/magpie/adapter.mjs",
+          "sha256": "a286ac1d334bc0501ef4d1793af67ac308b8c72468a4f96e9625ccf9f99cc3f1",
+          "size": 16081
+        },
+        {
+          "path": "http-client.mjs",
+          "url": "plugins/magpie/http-client.mjs",
+          "sha256": "3caebda74608e0b68972c33fda614d3a0802a257cc319e32cf02effa97e72eb0",
+          "size": 10763
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/magpie/icon.svg",
+          "sha256": "6b620920abb76f2feb5d47b9a1bcae5f9efdd927b2f993de13edb76a5cc0e6b2",
+          "size": 457
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/magpie/plugin.json",
+          "sha256": "153668530a6e57b631060728a8d80fb674f19adf8244a1843a9764e462e468d0",
+          "size": 862
+        },
+        {
+          "path": "pricing.mjs",
+          "url": "plugins/magpie/pricing.mjs",
+          "sha256": "263e290b81ccc26b0b2ad42f85e361edbc585a6b21cb515bee445b458fff6619",
+          "size": 11686
+        },
+        {
+          "path": "usage.mjs",
+          "url": "plugins/magpie/usage.mjs",
+          "sha256": "d2abfed4ddf028d56a031a24f0eda4653a2218c9898321c7f2c5b7552137b35d",
+          "size": 25008
+        }
+      ]
+    },
+    {
+      "id": "openclaw",
+      "name": "OpenClaw",
+      "display_name": "OpenClaw",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "OpenClaw local Gateway ACP bridge plugin supporting session discovery, launch, resume, streaming, cancellation, and tool approvals",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/openclaw",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "openclaw_",
+      "icon": "icon.svg",
+      "aliases": [
+        "open_claw"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": false,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "openclaw"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/openclaw/adapter.mjs",
+          "sha256": "7b63bf3b6dc48002e0ff0d13964fe7cad6f9d52afb9baf7f1fa24b09aa0b39ea",
+          "size": 18403
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/openclaw/icon.svg",
+          "sha256": "3d2098e9d2d1da99a798efc40182c046d7c59dda29fbd43f3ba194f55d561f65",
+          "size": 570
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/openclaw/plugin.json",
+          "sha256": "9da28477ad3fe2352f645cf7952d62022c4728dadceabc621f69ab657471f070",
+          "size": 868
         }
       ]
     },
