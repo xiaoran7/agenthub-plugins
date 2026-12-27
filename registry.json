@@ -48,8 +48,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/ccs/adapter.mjs",
-          "sha256": "80a38c29f46349b82d35b47c4d7f2cb104ff33dae0e8df5dfdee6133de915868",
-          "size": 30568
+          "sha256": "5b8fc8d263e4fa4af57df28e56a1e09952f8fb9008e1a09ea189fb0bce46c457",
+          "size": 34166
         },
         {
           "path": "icon.svg",
@@ -62,6 +62,63 @@
           "url": "plugins/ccs/plugin.json",
           "sha256": "0abb75af195af59048f3a9b66b14e349ed69fa2997eebd8bf9cffd5dbf6d87e7",
           "size": 887
+        }
+      ]
+    },
+    {
+      "id": "dsh_acp",
+      "name": "DSH ACP",
+      "display_name": "DeepSeek Harness (DSH ACP)",
+      "version": "1.0.0",
+      "category": "agent",
+      "description": "DeepSeek Harness (@deepseek-ai/dsh v0.4.0-rc.1) 独立 ACP Profile 适配插件，支持隔离 Profile 启动、会话发现与恢复、模型/推理强度配置、流式输出与一次一审权限桥接",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/dsh-acp",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "dshacp_",
+      "icon": "icon.svg",
+      "aliases": [
+        "dsh_acp",
+        "deepseek_dsh"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": true,
+        "resume": true,
+        "models": true,
+        "history": false,
+        "approvals": true
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "dsh"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/dsh-acp/adapter.mjs",
+          "sha256": "1e289b59c62f960b3348f876a60ce0e2ff07173c288840925c61f48d71140d8d",
+          "size": 28657
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/dsh-acp/icon.svg",
+          "sha256": "11a0811a836ce0b86f4c916dd249a8293bc0c6a303997fec36bd57194520987d",
+          "size": 446
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/dsh-acp/plugin.json",
+          "sha256": "3786e3a229fd42122ddbef132e348f4c2362f82fd8238ee96308fa8996b6c2f0",
+          "size": 966
         }
       ]
     },

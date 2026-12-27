@@ -562,6 +562,105 @@ function extractPromptText(promptParam) {
     .join("\n");
 }
 
+const STDERR_CAPTURE_LIMIT = 4096;
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
+
+function formatCcsSpawnError(err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES" || code === "EPERM") {
+    return new Error(
+      `Failed to launch CCS CLI (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update CCS_BINARY.`,
+    );
+  }
+  if (code === "ENOENT") {
+    return new Error(
+      "Failed to launch CCS CLI (missing binary or dependency: ENOENT). Verify that CCS CLI is installed properly or update CCS_BINARY.",
+    );
+  }
+  if (code === "ENOEXEC") {
+    return new Error(
+      "Failed to launch CCS CLI (invalid executable: ENOEXEC). Verify that CCS_BINARY points to a runnable executable.",
+    );
+  }
+  return new Error(
+    `Failed to launch CCS CLI (spawn error${code ? `: ${code}` : ""}). Verify that CCS CLI is installed and CCS_BINARY points to a valid executable.`,
+  );
+}
+
+function classifyCcsExitDiagnostics(code, signal, diagnosticText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'ccs' in a terminal to check your installation.",
+    };
+  }
+  const text = String(diagnosticText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run 'ccs auth' in a terminal to verify your account profile authentication.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'ccs' in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that CCS CLI is installed properly or update CCS_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'ccs' in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'ccs' in a terminal to inspect local diagnostics and check your installation or authentication.",
+  };
+}
+
+function formatCcsExitError(code, signal, diagnosticText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyCcsExitDiagnostics(code, signal, diagnosticText);
+  return new Error(`CCS CLI ${status} (${category}). ${hint}`);
+}
+
 function runCcsPrompt(parsedSession, text) {
   const { sessionId, profile, nativeId } = parsedSession;
   const binary = discoverCcsBinary();
@@ -634,12 +733,12 @@ function runCcsPrompt(parsedSession, text) {
     st.cancelled = false;
     st.killTimer = null;
 
-    let stderrBuf = "";
+    const stderrCollector = createStderrCollector();
     let lastResultError = "";
     let emittedAssistantText = false;
 
     child.stderr.on("data", (chunk) => {
-      if (stderrBuf.length < 4096) stderrBuf += chunk.toString("utf8");
+      stderrCollector.append(chunk);
     });
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -729,10 +828,10 @@ function runCcsPrompt(parsedSession, text) {
 
     child.on("error", (err) => {
       cleanup();
-      reject(err);
+      reject(formatCcsSpawnError(err));
     });
 
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       cleanup();
       if (st.cancelled) {
         resolve({ stopReason: "cancelled" });
@@ -740,7 +839,8 @@ function runCcsPrompt(parsedSession, text) {
         st.isNew = false;
         resolve({ stopReason: "end_turn" });
       } else {
-        reject(new Error(lastResultError || stderrBuf.trim() || `ccs exited with code ${code}`));
+        const diagnosticText = [lastResultError, stderrCollector.getText()].filter(Boolean).join("\n");
+        reject(formatCcsExitError(code, signal, diagnosticText));
       }
     });
   });

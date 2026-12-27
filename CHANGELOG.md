@@ -4,7 +4,8 @@
 
 ### Added
 
-- **`ccs` (`plugins/ccs`)**：新增零依赖 CCS (`kaitranntt/ccs` v8.11.1) `account` profile ACP stdio 适配插件（`id: "ccs"`，`session_prefix: "ccs_"`，`aliases: ["ccs_account"]`），支持只读非密钥账号配置发现、`CCS_NO_PRE_DISPATCH=1` 子进程隔离、`ccs_<profile>__<nativeId>` 复合会话绑定防跨账号恢复串扰、`settings`/`cliproxy` 配置显式拒绝引导、`session/cancel` 取消以及 Windows `.cmd` shim 解析，并在 `scripts/validate-plugins.mjs` 中补齐隔离伪 CLI 回归测试。
+- **`ccs` (`plugins/ccs`)**：新增零依赖 CCS (`kaitranntt/ccs` v8.11.1) `account` profile ACP stdio 适配插件（`id: "ccs"`，`session_prefix: "ccs_"`，`aliases: ["ccs_account"]`），支持只读非密钥账号配置发现、`CCS_NO_PRE_DISPATCH=1` 子进程隔离、`ccs_<profile>__<nativeId>` 复合会话绑定防跨账号恢复串扰、`settings`/`cliproxy` 配置显式拒绝引导、`session/cancel` 取消、脱敏分类的 CLI 失败诊断以及 Windows `.cmd` shim 解析，并在 `scripts/validate-plugins.mjs` 中补齐隔离伪 CLI 回归测试。
+- **`dsh_acp` (`plugins/dsh-acp`)**：新增独立 DeepSeek Harness (`@deepseek-ai/dsh` `dsh-v0.4.0-rc.1`) ACP Profile 插件（`id: "dsh_acp"`、`session_prefix: "dshacp_"`、`aliases: ["dsh_acp", "deepseek_dsh"]`、`history: false`），支持隔离 Profile 启动（`--profile` / `--from-default-profile acp` / `--patch` / `DSH_HOME`）、Windows `.cmd` npm shim 解析、`session/load` 到 `session/resume` 协议桥接、分页 `session/list` 会话发现、`_meta.model`/`_meta.effort` 到 `session/set_config_option` 翻译、多轮流式与 `session/cancel` 取消、`tool_call` 元数据缓存补全 `session/request_permission` 及 fail-closed 一次一审处理，并在 `scripts/validate-plugins.mjs` 补齐隔离 Fake CLI 回归测试。
 
 ### Fixed & Improved
 

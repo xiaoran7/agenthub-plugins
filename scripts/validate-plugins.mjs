@@ -476,7 +476,10 @@ try {
   const { resolveSpawnSpec: resolveCcsSpawn } = await import(
     pathToFileURL(path.join(rootDir, "plugins/ccs/adapter.mjs")).href
   );
-  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveCcsSpawn]) {
+  const { resolveSpawnSpec: resolveDshSpawn } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/dsh-acp/adapter.mjs")).href
+  );
+  for (const resolver of [resolveGemSpawn, resolveGrokSpawn, resolveCcsSpawn, resolveDshSpawn]) {
     const resolved = resolver(cmdShim, ["--version"], "win32");
     assert.equal(resolved.command, process.execPath);
     assert.deepEqual(resolved.args, [jsTarget, "--version"]);
@@ -490,6 +493,629 @@ try {
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
   console.log("PASS: Windows .cmd npm shim resolver tests");
+
+  // 5. DSH ACP (dsh_acp) isolated fake-CLI tests
+  const dshEntry = registry.plugins.find((p) => p.id === "dsh_acp");
+  assert.ok(dshEntry, "Missing dsh_acp entry in registry.json");
+  assert.equal(dshEntry.session_prefix, "dshacp_");
+  assert.deepEqual(dshEntry.aliases, ["dsh_acp", "deepseek_dsh"]);
+  assert.deepEqual(dshEntry.capabilities, {
+    discover: true,
+    launch: true,
+    resume: true,
+    models: true,
+    history: false,
+    approvals: true,
+  });
+
+  function createInteractiveAdapter(pluginDir, envOverrides, onServerRequest) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: { ...process.env, ...envOverrides },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const notifications = [];
+    const notificationWaiters = [];
+    let nextId = 1;
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+        return;
+      }
+      if (msg.id !== undefined && msg.method) {
+        if (onServerRequest) {
+          onServerRequest(msg, (responsePayload) => {
+            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...responsePayload }) + "\n");
+          });
+        }
+        return;
+      }
+      if (msg.method) {
+        notifications.push(msg);
+        for (let i = notificationWaiters.length - 1; i >= 0; i -= 1) {
+          const waiter = notificationWaiters[i];
+          if (waiter.predicate(msg)) {
+            notificationWaiters.splice(i, 1);
+            waiter.resolve(msg);
+          }
+        }
+      }
+    });
+    return {
+      notifications,
+      rpc(method, params = {}) {
+        return new Promise((resolve) => {
+          const id = nextId++;
+          pending.set(id, { resolve });
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+      },
+      notify(method, params = {}) {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+      },
+      waitForNotification(predicate, timeoutMs = 5000) {
+        const existing = notifications.find(predicate);
+        if (existing) return Promise.resolve(existing);
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            const idx = notificationWaiters.findIndex((w) => w.resolve === onMatch);
+            if (idx >= 0) notificationWaiters.splice(idx, 1);
+            reject(new Error("Timed out waiting for notification"));
+          }, timeoutMs);
+          const onMatch = (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          };
+          notificationWaiters.push({ predicate, resolve: onMatch });
+        });
+      },
+      close() {
+        child.kill();
+      },
+    };
+  }
+
+  const fakeDshDir = path.join(tmpHome, "fake-dsh");
+  const fakeDshHome = path.join(tmpHome, "dsh-home");
+  const fakeDshPatch = path.join(fakeDshDir, "patch.json");
+  const fakeDshLog = path.join(fakeDshDir, "events.jsonl");
+  fs.mkdirSync(fakeDshDir, { recursive: true });
+  fs.mkdirSync(fakeDshHome, { recursive: true });
+  fs.writeFileSync(fakeDshPatch, JSON.stringify({ permissions: "ask" }) + "\n");
+
+  const fakeDshScript = path.join(fakeDshDir, "fake-dsh.mjs");
+  fs.writeFileSync(
+    fakeDshScript,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'const argv = process.argv.slice(2);',
+      'if (argv.includes("--version")) {',
+      '  process.stdout.write("dsh 0.4.0-rc.1\\n");',
+      '  process.exit(0);',
+      '}',
+      'const logFile = process.env.FAKE_DSH_LOG;',
+      'function logEvent(evt) {',
+      '  if (logFile) fs.appendFileSync(logFile, JSON.stringify(evt) + "\\n");',
+      '}',
+      'logEvent({ type: "spawn", argv, dshHome: process.env.DSH_HOME || null });',
+      'const configOptions = [',
+      '  { id: "model", category: "model", currentValue: "deepseek-chat", options: [',
+      '    { value: "deepseek-chat", name: "DeepSeek Chat" },',
+      '    { value: "deepseek-reasoner", name: "DeepSeek Reasoner" }',
+      '  ] },',
+      '  { id: "reasoning_effort", category: "thought_level", currentValue: "medium", options: [',
+      '    { value: "low", name: "Low" },',
+      '    { value: "medium", name: "Medium" },',
+      '    { value: "high", name: "High" }',
+      '  ] }',
+      '];',
+      'function write(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }',
+      'const pendingCancel = new Map();',
+      'const pendingPerms = new Map();',
+      'let srvReqId = 100;',
+      'const initDelayMs = Number(process.env.FAKE_DSH_INIT_DELAY_MS || "0");',
+      'const rejectDupInit = process.env.FAKE_DSH_REJECT_DUPLICATE_INIT === "1";',
+      'const failFirstInit = process.env.FAKE_DSH_FAIL_FIRST_INIT === "1";',
+      'const holdConfigUntilCancel = process.env.FAKE_DSH_HOLD_CONFIG_UNTIL_CANCEL === "1";',
+      'const heldConfigReplies = [];',
+      'let heldConfigReleased = false;',
+      'let initAttempt = 0;',
+      'let initAccepted = 0;',
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed.startsWith("{")) return;',
+      '  const msg = JSON.parse(trimmed);',
+      '  if (msg.id !== undefined && msg.method === undefined) {',
+      '    const cb = pendingPerms.get(String(msg.id));',
+      '    if (cb) { pendingPerms.delete(String(msg.id)); cb(msg.result); }',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/cancel") {',
+      '    const sid = msg.params?.sessionId;',
+      '    logEvent({ type: "cancel", sessionId: sid });',
+      '    if (heldConfigReplies.length > 0) {',
+      '      heldConfigReleased = true;',
+      '      while (heldConfigReplies.length > 0) {',
+      '        const reply = heldConfigReplies.shift();',
+      '        reply();',
+      '      }',
+      '    }',
+      '    const waiter = pendingCancel.get(sid);',
+      '    if (waiter) {',
+      '      pendingCancel.delete(sid);',
+      '      write({ jsonrpc: "2.0", id: waiter.id, result: { stopReason: "cancelled" } });',
+      '    }',
+      '    return;',
+      '  }',
+      '  const { id, method, params = {} } = msg;',
+      '  if (method === "initialize") {',
+      '    initAttempt += 1;',
+      '    logEvent({ type: "initialize", attempt: initAttempt });',
+      '    if (failFirstInit && initAttempt === 1) {',
+      '      const failInit = () => write({ jsonrpc: "2.0", id, error: { code: -32000, message: "transient initialize failure" } });',
+      '      if (initDelayMs > 0) setTimeout(failInit, initDelayMs); else failInit();',
+      '    } else if (rejectDupInit && initAccepted >= 1) {',
+      '      write({ jsonrpc: "2.0", id, error: { code: -32000, message: "duplicate initialize" } });',
+      '    } else {',
+      '      initAccepted += 1;',
+      '      const okInit = () => write({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentInfo: { name: "dsh-acp", version: "0.4.0-rc.1" }, configOptions } });',
+      '      if (initDelayMs > 0) setTimeout(okInit, initDelayMs); else okInit();',
+      '    }',
+      '  } else if (method === "session/list") {',
+      '    if (!params.cursor) {',
+      '      write({ jsonrpc: "2.0", id, result: { sessions: [{ sessionId: "sess_dsh_1", cwd: "/tmp/dsh-proj-1", title: "First DSH", updatedAt: "2026-12-20T10:00:00Z" }], nextCursor: "page2" } });',
+      '    } else if (params.cursor === "page2") {',
+      '      write({ jsonrpc: "2.0", id, result: { sessions: [{ sessionId: "sess_dsh_2", cwd: "/tmp/dsh-proj-2", title: "Second DSH", updatedAt: "2026-12-21T10:00:00Z" }], nextCursor: null } });',
+      '    } else {',
+      '      write({ jsonrpc: "2.0", id, result: { sessions: [], nextCursor: null } });',
+      '    }',
+      '  } else if (method === "session/new") {',
+      '    logEvent({ type: "new", params });',
+      '    write({ jsonrpc: "2.0", id, result: { sessionId: "sess_new_1", configOptions } });',
+      '  } else if (method === "session/load") {',
+      '    write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found: session/load" } });',
+      '  } else if (method === "session/resume") {',
+      '    logEvent({ type: "resume", params });',
+      '    write({ jsonrpc: "2.0", id, result: { sessionId: params.sessionId, configOptions } });',
+      '  } else if (method === "session/set_config_option") {',
+      '    logEvent({ type: "set_config_option", params });',
+      '    const sendReply = () => write({ jsonrpc: "2.0", id, result: { configOptions } });',
+      '    if (holdConfigUntilCancel && !heldConfigReleased) {',
+      '      heldConfigReplies.push(sendReply);',
+      '    } else {',
+      '      sendReply();',
+      '    }',
+      '  } else if (method === "session/prompt") {',
+      '    const sid = params.sessionId;',
+      '    const text = Array.isArray(params.prompt) ? (params.prompt[0]?.text || "") : "";',
+      '    logEvent({ type: "prompt", sessionId: sid, text });',
+      '    if (text === "cancel-me") {',
+      '      pendingCancel.set(sid, { id });',
+      '      write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working..." } } } });',
+      '      return;',
+      '    }',
+      '    if (text.startsWith("need-permission:")) {',
+      '      const tcId = `tc_${text.slice(16)}`;',
+      '      write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: tcId, title: "Run shell command", kind: "execute", rawInput: { command: "echo hello-dsh" } } } });',
+      '      const reqId = srvReqId++;',
+      '      pendingPerms.set(String(reqId), (permResult) => {',
+      '        logEvent({ type: "permission_result", tcId, permResult });',
+      '        write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", permissionResult: permResult } });',
+      '      });',
+      '      write({ jsonrpc: "2.0", id: reqId, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: tcId }, options: [{ optionId: "allow-once", kind: "allow_once", name: "Allow once" }, { optionId: "reject-once", kind: "reject_once", name: "Reject once" }] } });',
+      '      return;',
+      '    }',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `thinking:${text}` } } } });',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "tc_1", title: "Read file", kind: "read", rawInput: { path: "README.md" } } } });',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "tc_1", status: "completed" } } });',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `reply:${text}` } } } });',
+      '    write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 256, size: 128000 } } });',
+      '    write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });',
+      '  } else {',
+      '    write({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown method: ${method}` } });',
+      '  }',
+      '});',
+      '',
+    ].join("\n"),
+  );
+
+  let fakeDshBin;
+  if (process.platform === "win32") {
+    fakeDshBin = path.join(fakeDshDir, "dsh.cmd");
+    fs.writeFileSync(fakeDshBin, `@ECHO off\r\n"${process.execPath}" "${fakeDshScript}" %*\r\n`);
+  } else {
+    fakeDshBin = path.join(fakeDshDir, "dsh");
+    fs.writeFileSync(fakeDshBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeDshScript}" "$@"\n`);
+    fs.chmodSync(fakeDshBin, 0o755);
+  }
+
+  const dshPluginDir = path.join(rootDir, "plugins/dsh-acp");
+  const dshBaseEnv = {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    DSH_BINARY: fakeDshBin,
+    DSH_PROFILE: "custom-acp-profile",
+    DSH_PATCH: fakeDshPatch,
+    DSH_HOME: fakeDshHome,
+    FAKE_DSH_LOG: fakeDshLog,
+  };
+
+  // 5a. Probe, launch, multi-turn streaming, discover, models, session/load -> session/resume
+  const dshClient1 = createInteractiveAdapter(dshPluginDir, dshBaseEnv);
+  try {
+    const initResp = await dshClient1.rpc("initialize", { protocolVersion: 1 });
+    assert.equal(initResp.result.capabilities.history, false);
+    assert.equal(initResp.result.capabilities.approvals, true);
+    assert.equal(initResp.result.capabilities.discover, true);
+    assert.equal(initResp.result.capabilities.resume, true);
+
+    const probeResp = await dshClient1.rpc("agenthub/probe", {});
+    assert.equal(probeResp.result.available, true);
+    assert.equal(probeResp.result.binary_path, fakeDshBin);
+    assert.equal(probeResp.result.version, "dsh 0.4.0-rc.1");
+
+    const discResp = await dshClient1.rpc("agenthub/discover", {});
+    assert.equal(discResp.result.sessions.length, 2);
+    assert.deepEqual(
+      discResp.result.sessions.map((s) => s.id),
+      ["dshacp_sess_dsh_2", "dshacp_sess_dsh_1"],
+    );
+
+    const modelsResp = await dshClient1.rpc("agenthub/models", {});
+    assert.ok(modelsResp.result.models.some((m) => m.id === "deepseek-chat"));
+    assert.ok(modelsResp.result.models.some((m) => m.id === "deepseek-reasoner"));
+
+    const histResp = await dshClient1.rpc("agenthub/history", { sessionId: "dshacp_sess_dsh_1" });
+    assert.deepEqual(histResp.result.items, []);
+
+    const newResp = await dshClient1.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+      _meta: { model: "deepseek-reasoner", effort: "high" },
+    });
+    assert.equal(newResp.result.sessionId, "dshacp_sess_new_1");
+
+    const turn1 = await dshClient1.rpc("session/prompt", {
+      sessionId: "dshacp_sess_new_1",
+      prompt: [{ type: "text", text: "turn 1" }],
+    });
+    assert.equal(turn1.result.stopReason, "end_turn");
+
+    const turn2 = await dshClient1.rpc("session/prompt", {
+      sessionId: "dshacp_sess_new_1",
+      prompt: [{ type: "text", text: "turn 2" }],
+      _meta: { model: "deepseek-chat", effort: "low" },
+    });
+    assert.equal(turn2.result.stopReason, "end_turn");
+
+    const updateTypes = new Set(
+      dshClient1.notifications
+        .filter((n) => n.method === "session/update")
+        .map((n) => n.params?.update?.sessionUpdate),
+    );
+    for (const expectedType of [
+      "agent_thought_chunk",
+      "tool_call",
+      "tool_call_update",
+      "agent_message_chunk",
+      "usage_update",
+    ]) {
+      assert.ok(updateTypes.has(expectedType), `Missing update type: ${expectedType}`);
+    }
+    for (const n of dshClient1.notifications.filter((x) => x.method === "session/update")) {
+      assert.equal(n.params.sessionId, "dshacp_sess_new_1");
+    }
+
+    // Active session load should succeed without calling upstream session/resume
+    const activeLoad = await dshClient1.rpc("session/load", {
+      sessionId: "dshacp_sess_new_1",
+      cwd: "/tmp/dsh-workspace",
+    });
+    assert.equal(activeLoad.result.sessionId, "dshacp_sess_new_1");
+
+    // Validation checks: invalid session ID and non-absolute cwd
+    const badIdLoad = await dshClient1.rpc("session/load", {
+      sessionId: "dshacp_../escape",
+      cwd: "/tmp/dsh-workspace",
+    });
+    assert.equal(badIdLoad.error?.code, -32602);
+    const badCwdLoad = await dshClient1.rpc("session/load", {
+      sessionId: "dshacp_sess_dsh_1",
+      cwd: "relative/path",
+    });
+    assert.equal(badCwdLoad.error?.code, -32602);
+  } finally {
+    dshClient1.close();
+  }
+
+  // Fresh adapter instance translating session/load -> upstream session/resume
+  const dshClientResume = createInteractiveAdapter(dshPluginDir, dshBaseEnv);
+  try {
+    const resumed = await dshClientResume.rpc("session/load", {
+      sessionId: "dshacp_sess_dsh_2",
+      cwd: "/tmp/dsh-proj-2",
+      mcpServers: [],
+    });
+    assert.equal(resumed.result.sessionId, "dshacp_sess_dsh_2");
+  } finally {
+    dshClientResume.close();
+  }
+
+  const dshEvents = fs
+    .readFileSync(fakeDshLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const spawnEvt = dshEvents.find((e) => e.type === "spawn");
+  assert.deepEqual(spawnEvt.argv, [
+    "--profile",
+    "custom-acp-profile",
+    "--from-default-profile",
+    "acp",
+    "--patch",
+    fakeDshPatch,
+  ]);
+  assert.equal(spawnEvt.dshHome, fakeDshHome);
+  const configOpts = dshEvents.filter((e) => e.type === "set_config_option");
+  assert.ok(configOpts.some((e) => e.params.configId === "model" && e.params.value === "deepseek-reasoner"));
+  assert.ok(configOpts.some((e) => e.params.configId === "reasoning_effort" && e.params.value === "high"));
+  assert.ok(configOpts.some((e) => e.params.configId === "model" && e.params.value === "deepseek-chat"));
+  assert.ok(configOpts.some((e) => e.params.configId === "reasoning_effort" && e.params.value === "low"));
+  const resumeEvts = dshEvents.filter((e) => e.type === "resume");
+  assert.equal(resumeEvts.length, 1);
+  assert.equal(resumeEvts[0].params.sessionId, "sess_dsh_2");
+  assert.equal(resumeEvts[0].params.cwd, "/tmp/dsh-proj-2");
+  console.log("PASS: dsh_acp probe, multi-turn streaming, discover, models & session/load->resume test");
+
+  // 5b. Missing dsh binary handling
+  const [dshMissingProbe, dshMissingDisc, dshMissingNew] = await callAdapterRaw(
+    dshPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      DSH_BINARY: path.join(tmpHome, "does-not-exist", "dsh"),
+      PATH: "",
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+      ["session/new", { cwd: "/tmp/dsh-workspace", mcpServers: [] }],
+    ],
+  );
+  assert.equal(dshMissingProbe.result.available, false);
+  assert.equal(dshMissingProbe.result.binary_path, null);
+  assert.ok(dshMissingProbe.result.error);
+  assert.deepEqual(dshMissingDisc.result.sessions, []);
+  assert.ok(dshMissingNew.error);
+  console.log("PASS: dsh_acp missing binary test");
+
+  // 5c. session/cancel returning stopReason: "cancelled"
+  const dshCancelClient = createInteractiveAdapter(dshPluginDir, dshBaseEnv);
+  try {
+    const newSess = await dshCancelClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    const promptPromise = dshCancelClient.rpc("session/prompt", {
+      sessionId: newSess.result.sessionId,
+      prompt: [{ type: "text", text: "cancel-me" }],
+    });
+    await dshCancelClient.waitForNotification(
+      (n) => n.method === "session/update" && n.params?.update?.sessionUpdate === "agent_message_chunk",
+    );
+    dshCancelClient.notify("session/cancel", { sessionId: newSess.result.sessionId });
+    const cancelledResp = await promptPromise;
+    assert.equal(cancelledResp.result.stopReason, "cancelled");
+  } finally {
+    dshCancelClient.close();
+  }
+  console.log("PASS: dsh_acp session/cancel test");
+
+  // 5d. session/request_permission metadata enrichment + allow-once, reject-once, fail-closed cancel/invalid
+  const permDecisions = [
+    { result: { outcome: { outcome: "selected", optionId: "allow-once" } } },
+    { result: { outcome: { outcome: "selected", optionId: "reject-once" } } },
+    { result: { outcome: { outcome: "cancelled" } } },
+    { result: { outcome: { outcome: "selected", optionId: "allow-always-invalid" } } },
+  ];
+  const seenPermRequests = [];
+  let permIdx = 0;
+  const dshPermClient = createInteractiveAdapter(dshPluginDir, dshBaseEnv, (req, respond) => {
+    if (req.method === "session/request_permission") {
+      seenPermRequests.push(req);
+      const reply = permDecisions[permIdx++];
+      respond(reply);
+    }
+  });
+  try {
+    const newSess = await dshPermClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    const sid = newSess.result.sessionId;
+    const pAllow = await dshPermClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need-permission:allow" }],
+    });
+    const pReject = await dshPermClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need-permission:reject" }],
+    });
+    const pCancel = await dshPermClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need-permission:cancel" }],
+    });
+    const pInvalid = await dshPermClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "need-permission:invalid" }],
+    });
+
+    assert.equal(seenPermRequests.length, 4);
+    for (const req of seenPermRequests) {
+      assert.equal(req.params.sessionId, sid);
+      assert.equal(req.params.toolCall.title, "Run shell command");
+      assert.equal(req.params.toolCall.kind, "execute");
+      assert.deepEqual(req.params.toolCall.rawInput, { command: "echo hello-dsh" });
+    }
+    assert.deepEqual(pAllow.result.permissionResult, {
+      outcome: { outcome: "selected", optionId: "allow-once" },
+    });
+    assert.deepEqual(pReject.result.permissionResult, {
+      outcome: { outcome: "selected", optionId: "reject-once" },
+    });
+    assert.deepEqual(pCancel.result.permissionResult, {
+      outcome: { outcome: "cancelled" },
+    });
+    assert.deepEqual(pInvalid.result.permissionResult, {
+      outcome: { outcome: "selected", optionId: "reject-once" },
+    });
+  } finally {
+    dshPermClient.close();
+  }
+  console.log("PASS: dsh_acp session/request_permission enrichment & fail-closed test");
+
+  // 5e. Cold-start concurrent discover deduplicates initialize & failed initialize is retryable
+  const concurrentInitLog = path.join(fakeDshDir, "fake-dsh-concurrent.jsonl");
+  const dshConcurrentClient = createInteractiveAdapter(dshPluginDir, {
+    ...dshBaseEnv,
+    FAKE_DSH_LOG: concurrentInitLog,
+    FAKE_DSH_INIT_DELAY_MS: "100",
+    FAKE_DSH_REJECT_DUPLICATE_INIT: "1",
+  });
+  try {
+    const [disc1, disc2] = await Promise.all([
+      dshConcurrentClient.rpc("agenthub/discover", {}),
+      dshConcurrentClient.rpc("agenthub/discover", {}),
+    ]);
+    assert.equal(disc1.error, undefined);
+    assert.equal(disc2.error, undefined);
+    assert.equal(disc1.result.sessions.length, 2);
+    assert.equal(disc2.result.sessions.length, 2);
+  } finally {
+    dshConcurrentClient.close();
+  }
+  const concurrentEvents = fs
+    .readFileSync(concurrentInitLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(concurrentEvents.filter((e) => e.type === "spawn").length, 1);
+  assert.equal(concurrentEvents.filter((e) => e.type === "initialize").length, 1);
+
+  const retryInitLog = path.join(fakeDshDir, "fake-dsh-retry.jsonl");
+  const dshRetryClient = createInteractiveAdapter(dshPluginDir, {
+    ...dshBaseEnv,
+    FAKE_DSH_LOG: retryInitLog,
+    FAKE_DSH_INIT_DELAY_MS: "50",
+    FAKE_DSH_FAIL_FIRST_INIT: "1",
+    FAKE_DSH_REJECT_DUPLICATE_INIT: "1",
+  });
+  try {
+    const [fail1, fail2] = await Promise.all([
+      dshRetryClient.rpc("agenthub/discover", {}),
+      dshRetryClient.rpc("agenthub/discover", {}),
+    ]);
+    assert.equal(fail1.error?.code, -32000);
+    assert.match(fail1.error?.message || "", /transient initialize failure/);
+    assert.equal(fail2.error?.code, -32000);
+    assert.match(fail2.error?.message || "", /transient initialize failure/);
+
+    const [ok1, ok2] = await Promise.all([
+      dshRetryClient.rpc("agenthub/discover", {}),
+      dshRetryClient.rpc("agenthub/discover", {}),
+    ]);
+    assert.equal(ok1.error, undefined);
+    assert.equal(ok2.error, undefined);
+    assert.equal(ok1.result.sessions.length, 2);
+    assert.equal(ok2.result.sessions.length, 2);
+  } finally {
+    dshRetryClient.close();
+  }
+  const retryEvents = fs
+    .readFileSync(retryInitLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(retryEvents.filter((e) => e.type === "spawn").length, 1);
+  assert.equal(retryEvents.filter((e) => e.type === "initialize").length, 2);
+  console.log("PASS: dsh_acp concurrent cold-start initialize deduplication & retry test");
+
+  // 5f. Cancel during delayed prompt preparation prevents upstream session/prompt dispatch
+  const prepCancelLog = path.join(fakeDshDir, "fake-dsh-prep-cancel.jsonl");
+  const readJsonl = (filePath) =>
+    fs.existsSync(filePath)
+      ? fs
+          .readFileSync(filePath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : [];
+  const waitForLogEvent = async (filePath, predicate, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const events = readJsonl(filePath);
+      if (events.some(predicate)) return events;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("Timed out waiting for fake DSH log event");
+  };
+  const dshPrepCancelClient = createInteractiveAdapter(dshPluginDir, {
+    ...dshBaseEnv,
+    FAKE_DSH_LOG: prepCancelLog,
+    FAKE_DSH_HOLD_CONFIG_UNTIL_CANCEL: "1",
+  });
+  try {
+    const newSess = await dshPrepCancelClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    const sid = newSess.result.sessionId;
+
+    const cancelledPromptPromise = dshPrepCancelClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "cancelled-during-prep" }],
+      _meta: { model: "deepseek-reasoner", effort: "high" },
+    });
+    await waitForLogEvent(
+      prepCancelLog,
+      (e) => e.type === "set_config_option" && e.params?.value === "deepseek-reasoner",
+    );
+    dshPrepCancelClient.notify("session/cancel", { sessionId: sid });
+    const cancelledResp = await cancelledPromptPromise;
+    assert.equal(cancelledResp.error, undefined);
+    assert.equal(cancelledResp.result.stopReason, "cancelled");
+
+    const afterCancelEvents = readJsonl(prepCancelLog);
+    assert.equal(afterCancelEvents.filter((e) => e.type === "cancel").length, 1);
+    assert.equal(afterCancelEvents.filter((e) => e.type === "prompt").length, 0);
+    assert.equal(afterCancelEvents.filter((e) => e.type === "set_config_option").length, 1);
+
+    const nextTurnResp = await dshPrepCancelClient.rpc("session/prompt", {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "next-turn-after-prep-cancel" }],
+    });
+    assert.equal(nextTurnResp.error, undefined);
+    assert.equal(nextTurnResp.result.stopReason, "end_turn");
+
+    const finalEvents = readJsonl(prepCancelLog);
+    const prompts = finalEvents.filter((e) => e.type === "prompt");
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].text, "next-turn-after-prep-cancel");
+  } finally {
+    dshPrepCancelClient.close();
+  }
+  console.log("PASS: dsh_acp cancel during delayed prompt preparation test");
 
   // 5. Child process & probe diagnostics hardening tests
   const diagDir = path.join(tmpHome, "diag-fixtures");
@@ -1933,6 +2559,107 @@ try {
     assert.deepEqual(fs.readdirSync(ccsCfgDir).sort(), ["config.yaml", "profiles.json"]);
   } finally {
     ccsClient.close();
+  }
+
+  // 5d. Sanitized CLI failure diagnostics: never leak raw stderr / local paths / account info over JSON-RPC
+  const ccsDiagBinDir = path.join(tmpHome, "ccs-diag-bin");
+  fs.mkdirSync(ccsDiagBinDir, { recursive: true });
+  const ccsSyntheticEmail = "synthetic.ccs.user+diag@example.invalid";
+  const ccsSyntheticPath = "/home/synthetic-user/.ccs/accounts/work/credentials.json";
+  const ccsSyntheticMarker = "CCS_PRIVATE_DIAG_CANARY_42a9c1";
+  const ccsDiagScript = path.join(ccsDiagBinDir, "ccs-diag");
+  const ccsDiagBody = [
+    `#!${process.execPath}`,
+    "const args = process.argv.slice(2);",
+    'if (args.includes("--version")) {',
+    '  process.stdout.write("ccs 8.11.1-diag\\n");',
+    "  process.exit(0);",
+    "}",
+    'const pIdx = args.indexOf("-p");',
+    'const prompt = pIdx >= 0 ? (args[pIdx + 1] || "") : "";',
+    `const markers = "Account: ${ccsSyntheticEmail}\\nPath: ${ccsSyntheticPath}\\nCanary: ${ccsSyntheticMarker}\\n";`,
+    'if (prompt.includes("FAIL_AUTH_STDERR")) {',
+    '  process.stderr.write("Authentication required: please login\\n" + markers + "x".repeat(6000));',
+    "  process.exit(1);",
+    "}",
+    'if (prompt.includes("FAIL_SIGNAL_STDERR")) {',
+    '  process.stderr.write("Terminating abnormally\\n" + markers);',
+    '  process.kill(process.pid, "SIGTERM");',
+    "  setInterval(() => {}, 1000);",
+    "  return;",
+    "}",
+    'if (prompt.includes("FAIL_RESULT_ERROR")) {',
+    '  process.stdout.write(JSON.stringify({ type: "result", is_error: true, result: "Permission denied at " + markers }) + "\\n");',
+    "  process.exit(2);",
+    "}",
+    'process.stderr.write("Internal failure\\n" + markers);',
+    "process.exit(2);",
+  ].join("\n") + "\n";
+  fs.writeFileSync(ccsDiagScript, ccsDiagBody, "utf8");
+  fs.chmodSync(ccsDiagScript, 0o755);
+  let ccsDiagBinary = ccsDiagScript;
+  if (process.platform === "win32") {
+    ccsDiagBinary = path.join(ccsDiagBinDir, "ccs-diag.cmd");
+    fs.writeFileSync(
+      ccsDiagBinary,
+      `@echo off\r\n"${process.execPath}" "${ccsDiagScript}" %*\r\n`,
+      "utf8",
+    );
+  }
+
+  const assertCcsSanitizedError = (resp, expectedStatusText, expectedCategory) => {
+    assert.equal(resp.error?.code, -32000);
+    const msg = resp.error?.message || "";
+    const serialized = JSON.stringify(resp);
+    assert.ok(msg.includes(expectedStatusText), `Expected '${expectedStatusText}' in: ${msg}`);
+    assert.ok(msg.includes(expectedCategory), `Expected '${expectedCategory}' in: ${msg}`);
+    for (const marker of [ccsSyntheticEmail, ccsSyntheticPath, ccsSyntheticMarker]) {
+      assert.ok(!serialized.includes(marker), `Synthetic diagnostic marker '${marker}' leaked into response: ${serialized}`);
+    }
+  };
+
+  const ccsDiagClient = createAdapterClient(ccsPluginDir, {
+    HOME: ccsHome,
+    USERPROFILE: ccsHome,
+    PATH: "",
+    CCS_BINARY: ccsDiagBinary,
+  });
+  try {
+    const diagProbe = await ccsDiagClient.rpc("agenthub/probe", {});
+    assert.equal(diagProbe.result?.available, true);
+    assert.equal(diagProbe.result?.version, "ccs 8.11.1-diag");
+
+    const diagNew = await ccsDiagClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    assert.ok(diagNew.result?.sessionId?.startsWith("ccs_work__"));
+
+    const genericFail = await ccsDiagClient.rpc("session/prompt", {
+      sessionId: diagNew.result.sessionId,
+      prompt: [{ text: "FAIL_GENERIC_STDERR" }],
+    });
+    assertCcsSanitizedError(genericFail, "code 2", "process exit error");
+
+    const authFail = await ccsDiagClient.rpc("session/prompt", {
+      sessionId: diagNew.result.sessionId,
+      prompt: [{ text: "FAIL_AUTH_STDERR" }],
+    });
+    assertCcsSanitizedError(authFail, "code 1", "authentication error");
+    assert.notEqual(genericFail.error?.message, authFail.error?.message);
+
+    const resultFail = await ccsDiagClient.rpc("session/prompt", {
+      sessionId: diagNew.result.sessionId,
+      prompt: [{ text: "FAIL_RESULT_ERROR" }],
+    });
+    assertCcsSanitizedError(resultFail, "code 2", "permission error");
+
+    if (process.platform !== "win32") {
+      const signalFail = await ccsDiagClient.rpc("session/prompt", {
+        sessionId: diagNew.result.sessionId,
+        prompt: [{ text: "FAIL_SIGNAL_STDERR" }],
+      });
+      assertCcsSanitizedError(signalFail, "SIGTERM", "signal termination");
+    }
+  } finally {
+    ccsDiagClient.close();
   }
   console.log("PASS: ccs ACP plugin isolated fake-CLI tests");
 } finally {
