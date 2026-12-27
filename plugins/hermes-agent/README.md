@@ -1,0 +1,52 @@
+# Hermes Agent Plugin (`hermes_agent`)
+
+Official zero-dependency ACP stdio adapter for [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) (`v1.1.1`) in AgentHub (`>= 2.8.0`).
+
+## Features
+
+- **Availability probe (`agenthub/probe`)**: Runs `hermes acp --version` and `hermes acp --check` (or `hermes-acp --version` / `--check`) with tight timeouts well within AgentHub's 6-second RPC budget. Returns a clean `{ available: false }` result when the binary is absent.
+- **ACP stdio lifecycle**: Proxies `initialize`, `session/new`, `session/load`, `session/resume`, `session/prompt` streaming (`session/update`), `session/cancel`, `session/close`, and bidirectional `session/request_permission` with `hermes_` session ID prefixing.
+- **Profile isolation**: Isolates sessions, models, and state via explicit `HERMES_HOME` or `HERMES_PROFILE` (forwarded as `-p <profile>` to `hermes` and resolved to `<HERMES_ROOT>/profiles/<profile>`). Also accepts per-request `_meta.hermesHome` or `_meta.profile`.
+- **Read-only metadata (`agenthub/discover`, `agenthub/history`, `agenthub/models`)**: Reads `<HERMES_HOME>/state.db` (`readOnly: true` via `node:sqlite`), `<HERMES_HOME>/config.yaml`, and model keys from `<HERMES_HOME>/.env` without ever exposing API keys or mutating files. Degrades gracefully to empty arrays when files or tables are absent or changed.
+- **Windows shim safety**: Resolves Windows `.cmd`/`.bat` shims via `resolveSpawnSpec` and guards CLI entrypoint execution with `isMain`.
+
+## Configuration & Usage
+
+Install `NousResearch/hermes-agent` (`v1.1.1` or compatible) so `hermes` (or `hermes-acp`) is available on `PATH` or in `~/.local/bin`.
+
+Supported environment variables:
+
+| Variable | Description |
+| --- | --- |
+| `HERMES_HOME` | Explicit profile directory containing `config.yaml`, `.env`, `skills/`, and `state.db`. Takes precedence over `HERMES_PROFILE`. |
+| `HERMES_PROFILE` | Named profile passed via `-p <name>` and resolved to `<HERMES_ROOT>/profiles/<name>` (defaults to `~/.hermes/profiles/<name>`). |
+| `HERMES_ROOT` | Optional base directory for named profiles (defaults to `~/.hermes`). |
+| `HERMES_BINARY` | Optional explicit path to the `hermes` or `hermes-acp` executable. |
+| `HERMES_MODEL` | Optional default model hint surfaced by `agenthub/models`. |
+| `HERMES_INFERENCE_PROVIDER` | Optional inference provider hint paired with `HERMES_MODEL`. |
+
+## Gateway Boundary
+
+This adapter **never** starts, restarts, stops, or mutates any Hermes gateway daemon:
+
+- `agenthub/probe` only executes `hermes acp --version` and `hermes acp --check`.
+- `agenthub/discover`, `agenthub/history`, and `agenthub/models` perform strictly read-only inspection of the active profile directory.
+- Active chat sessions communicate exclusively with `hermes acp` over stdio and respect any externally managed gateway configuration in the active profile.
+
+## Verified vs. Untested Scope
+
+### Verified in Automated CI (`scripts/validate-plugins.mjs`)
+
+- Manifest v1 schema validation (`id: "hermes_agent"`, `session_prefix: "hermes_"`, zero forbidden env keys) and deterministic `registry.json` SHA-256 digests.
+- Syntax (`scripts/check-syntax.mjs`) and UTF-8 / LF hygiene (`scripts/check-hygiene.mjs`).
+- Missing binary probe and graceful read-only degradation when `state.db` or `config.yaml` is absent or unreadable.
+- Two-turn `session/prompt` streaming, `session/update` prefixing, bidirectional `session/request_permission`, and read-only `discover`/`history`/`models` against an isolated fake CLI + synthetic SQLite/YAML profile.
+- Two-profile isolation (`HERMES_HOME` vs. `HERMES_PROFILE` / `-p`) verifying zero cross-profile leakage.
+- Concurrent multi-session streaming plus `session/load`, `session/resume`, `session/close`, and invalid/traversal `sessionId` rejection (`-32602`).
+- `session/cancel` handling and invocation-log assertion that no gateway start/restart/mutate command is ever invoked.
+- Windows `.cmd`/`.bat` npm shim resolution (`resolveSpawnSpec`) and `isMain` import guard.
+
+### Not Tested in CI
+
+- Live Hermes gateway daemon inference or real LLM API calls (no real credentials or paid inference calls are used in CI).
+- Native Windows host execution (Windows `.cmd`/`.bat` resolution is unit-tested via `resolveSpawnSpec(..., "win32")` on Linux).

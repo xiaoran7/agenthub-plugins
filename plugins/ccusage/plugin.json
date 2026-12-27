@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "id": "ccusage",
+  "name": "ccusage",
+  "display_name": "ccusage",
+  "version": "1.0.0",
+  "category": "tool",
+  "description": "本地 AI CLI 用量与费用只读报告工具插件（基于 ccusage --json --offline），支持按日、按周、按月与会话维度查看统计",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/ccusage",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "ccusage_",
+  "icon": "icon.svg",
+  "aliases": [
+    "cc-usage",
+    "usage"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "ccusage"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": false,
+    "resume": false,
+    "models": false,
+    "history": true,
+    "approvals": false
+  }
+}

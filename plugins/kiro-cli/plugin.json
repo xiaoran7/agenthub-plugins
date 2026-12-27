@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "kiro_cli",
+  "name": "Kiro CLI",
+  "display_name": "Kiro CLI",
+  "version": "1.0.0",
+  "category": "agent",
+  "description": "Kiro CLI V3 ACP adapter supporting workspace trust controls, streaming sessions, bidirectional permissions, session discovery, models, and history replay.",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/kiro-cli",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "kiro_",
+  "icon": "icon.svg",
+  "aliases": [
+    "kiro",
+    "kiro-cli"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "transport": "stdio",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "kiro-cli"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "resume": true,
+    "models": true,
+    "history": true,
+    "approvals": true
+  }
+}

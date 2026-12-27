@@ -29,15 +29,11 @@
     "env": {}
   },
   "capabilities": {
-    "probe": true,
     "discover": true,
     "launch": true,
     "resume": true,
     "models": true,
-    "modes": true,
     "history": true,
-    "cancel": true,
-    "approvals": true,
-    "permissions": true
+    "approvals": true
   }
 }
