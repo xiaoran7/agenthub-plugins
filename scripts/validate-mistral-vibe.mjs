@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { pathToFileURL } from "node:url";
 
 export default async function validate({ rootDir, tmpHome, callAdapter }) {
   // 4. Mistral Vibe synthetic fixture, fake vibe-acp stdio tests, security & reaping checks
@@ -842,6 +843,495 @@ rl.on("line", (line) => {
           resolve();
         });
       });
+    }
+  }
+  // 4f. Hardening tests: inspectVibeBinary overrides, probe/RPC/prompt timeouts, stderr classification & recovery
+  {
+    const adapterMod = await import(
+      pathToFileURL(path.join(rootDir, "plugins/mistral-vibe/adapter.mjs")).href
+    );
+    assert.equal(typeof adapterMod.inspectVibeBinary, "function");
+
+    const missingPath = path.join(tmpHome, "nonexistent-vibe-acp-bin");
+    const missingCheck = adapterMod.inspectVibeBinary({ VIBE_ACP_BIN: missingPath, PATH: "" });
+    assert.equal(missingCheck.binary, null);
+    assert.match(missingCheck.error || "", /VIBE_ACP_BIN/);
+    assert.match(missingCheck.error || "", /does not exist/i);
+
+    const [missingOverrideProbe] = await callAdapter(
+      path.join(rootDir, "plugins/mistral-vibe"),
+      {
+        HOME: vibeEmptyHome,
+        USERPROFILE: vibeEmptyHome,
+        VIBE_HOME: path.join(vibeEmptyHome, ".vibe"),
+        VIBE_ACP_BIN: missingPath,
+        PATH: "",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(missingOverrideProbe.available, false);
+    assert.equal(missingOverrideProbe.binary_path, null);
+    assert.match(missingOverrideProbe.error || "", /VIBE_ACP_BIN/);
+    assert.match(missingOverrideProbe.error || "", /does not exist/i);
+
+    const dirOverride = path.join(tmpHome, "vibe-dir-override");
+    fs.mkdirSync(dirOverride, { recursive: true });
+    const dirCheck = adapterMod.inspectVibeBinary({ VIBE_ACP_BIN: dirOverride, PATH: "" });
+    assert.equal(dirCheck.binary, null);
+    assert.match(dirCheck.error || "", /VIBE_ACP_BIN/);
+    assert.match(dirCheck.error || "", /directory/i);
+
+    const [dirOverrideProbe] = await callAdapter(
+      path.join(rootDir, "plugins/mistral-vibe"),
+      {
+        HOME: vibeEmptyHome,
+        USERPROFILE: vibeEmptyHome,
+        VIBE_HOME: path.join(vibeEmptyHome, ".vibe"),
+        VIBE_ACP_BIN: dirOverride,
+        PATH: "",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(dirOverrideProbe.available, false);
+    assert.equal(dirOverrideProbe.binary_path, null);
+    assert.match(dirOverrideProbe.error || "", /VIBE_ACP_BIN/);
+    assert.match(dirOverrideProbe.error || "", /directory/i);
+
+    if (process.platform !== "win32") {
+      const nonExecFile = path.join(tmpHome, "vibe-acp-nonexec");
+      fs.writeFileSync(nonExecFile, "#!/bin/sh\necho 1.0.0\n");
+      fs.chmodSync(nonExecFile, 0o644);
+      const eaccesCheck = adapterMod.inspectVibeBinary({ VIBE_ACP_BIN: nonExecFile, PATH: "" });
+      assert.equal(eaccesCheck.binary, null);
+      assert.match(eaccesCheck.error || "", /VIBE_ACP_BIN/);
+      assert.match(eaccesCheck.error || "", /EACCES/);
+
+      const [eaccesProbe] = await callAdapter(
+        path.join(rootDir, "plugins/mistral-vibe"),
+        {
+          HOME: vibeEmptyHome,
+          USERPROFILE: vibeEmptyHome,
+          VIBE_HOME: path.join(vibeEmptyHome, ".vibe"),
+          VIBE_ACP_BIN: nonExecFile,
+          PATH: "",
+        },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(eaccesProbe.available, false);
+      assert.equal(eaccesProbe.binary_path, null);
+      assert.match(eaccesProbe.error || "", /VIBE_ACP_BIN/);
+      assert.match(eaccesProbe.error || "", /EACCES/);
+    }
+
+    // Probe timeout and invalid-timeout fallback
+    const slowProbeScript = path.join(fakeVibeDir, "slow-probe-vibe-acp.mjs");
+    fs.writeFileSync(
+      slowProbeScript,
+      `if (process.argv.includes("--version")) {
+  process.on("SIGTERM", () => {});
+  setTimeout(() => {
+    process.stdout.write("vibe-acp 3.2.9\\n");
+    process.exit(0);
+  }, 5000);
+}
+`,
+    );
+    const slowProbeBin =
+      process.platform === "win32"
+        ? path.join(fakeVibeDir, "slow-probe-vibe-acp.cmd")
+        : path.join(fakeVibeDir, "slow-probe-vibe-acp");
+    if (process.platform === "win32") {
+      fs.writeFileSync(slowProbeBin, `@echo off\r\n"${process.execPath}" "${slowProbeScript}" %*\r\n`);
+    } else {
+      fs.writeFileSync(slowProbeBin, `#!/bin/sh\nexec "${process.execPath}" "${slowProbeScript}" "$@"\n`);
+      fs.chmodSync(slowProbeBin, 0o755);
+    }
+
+    const probeStartedAt = Date.now();
+    const [probeTimeoutRes] = await callAdapter(
+      path.join(rootDir, "plugins/mistral-vibe"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        VIBE_HOME: vibeHomeDir,
+        VIBE_ACP_BIN: slowProbeBin,
+        VIBE_PROBE_TIMEOUT_MS: "150",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(probeTimeoutRes.available, false);
+    assert.equal(probeTimeoutRes.binary_path, slowProbeBin);
+    assert.match(probeTimeoutRes.error || "", /category=probe_timeout/);
+    assert.ok(Date.now() - probeStartedAt < 4500, "a probe ignoring SIGTERM must be killed before its 5s sleep completes");
+
+    for (const invalidVal of ["0", "-50", "not-a-number", "", "0.5", "2147483648"]) {
+      const [fallbackProbeRes] = await callAdapter(
+        path.join(rootDir, "plugins/mistral-vibe"),
+        {
+          HOME: tmpHome,
+          USERPROFILE: tmpHome,
+          VIBE_HOME: vibeHomeDir,
+          VIBE_ACP_BIN: fakeVibeBin,
+          VIBE_PROBE_TIMEOUT_MS: invalidVal,
+          VIBE_REQUEST_TIMEOUT_MS: invalidVal,
+          VIBE_PROMPT_TIMEOUT_MS: invalidVal,
+        },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(fallbackProbeRes.available, true);
+      assert.equal(fallbackProbeRes.version, "vibe-acp 3.2.9");
+    }
+
+    // 401 auth vs generic stderr exit classification with canary non-leak assertions
+    const authCanaryToken = "CANARY_MISTRAL_KEY_401_SECRET";
+    const genericCanaryNote = "CANARY_GENERIC_ERR_9B7C";
+    const classifyScript = path.join(fakeVibeDir, "classify-vibe-acp.mjs");
+    fs.writeFileSync(
+      classifyScript,
+      `import readline from "node:readline";
+const mode = process.env.CLASSIFY_MODE || "generic";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    if (mode === "auth_401") {
+      process.stderr.write("HTTP 401 Unauthorized: invalid MISTRAL_API_KEY token=${authCanaryToken}\\n");
+    } else {
+      process.stderr.write("unexpected internal failure detail=${genericCanaryNote}\\n");
+    }
+    process.exit(1);
+  }
+});
+`,
+    );
+    const classifyBin =
+      process.platform === "win32"
+        ? path.join(fakeVibeDir, "classify-vibe-acp.cmd")
+        : path.join(fakeVibeDir, "classify-vibe-acp");
+    if (process.platform === "win32") {
+      fs.writeFileSync(classifyBin, `@echo off\r\n"${process.execPath}" "${classifyScript}" %*\r\n`);
+    } else {
+      fs.writeFileSync(classifyBin, `#!/bin/sh\nexec "${process.execPath}" "${classifyScript}" "$@"\n`);
+      fs.chmodSync(classifyBin, 0o755);
+    }
+
+    const runSingleRpc = async (envExtra, method, params = {}) => {
+      const adapter = spawn(process.execPath, ["adapter.mjs"], {
+        cwd: path.join(rootDir, "plugins/mistral-vibe"),
+        env: {
+          ...process.env,
+          HOME: tmpHome,
+          USERPROFILE: tmpHome,
+          VIBE_HOME: vibeHomeDir,
+          ...envExtra,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
+      const waitResp = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}`)), 5000);
+        rl.on("line", (line) => {
+          const t = line.trim();
+          if (!t.startsWith("{")) return;
+          const msg = JSON.parse(t);
+          if (msg.id === 1) {
+            clearTimeout(timer);
+            resolve(msg);
+          }
+        });
+      });
+      try {
+        adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) + "\n");
+        return await waitResp;
+      } finally {
+        adapter.stdin.end();
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            adapter.kill("SIGKILL");
+            resolve();
+          }, 3000);
+          adapter.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    };
+
+    const authExitResp = await runSingleRpc(
+      { VIBE_ACP_BIN: classifyBin, CLASSIFY_MODE: "auth_401" },
+      "session/new",
+      { cwd: tmpHome },
+    );
+    assert.equal(authExitResp.error?.code, -32000);
+    assert.match(authExitResp.error?.message || "", /category=process_exit/);
+    assert.match(authExitResp.error?.message || "", /code=1/);
+    assert.match(authExitResp.error?.message || "", /authentication error/i);
+    assert.ok(!JSON.stringify(authExitResp).includes(authCanaryToken));
+
+    const genericExitResp = await runSingleRpc(
+      { VIBE_ACP_BIN: classifyBin, CLASSIFY_MODE: "generic" },
+      "session/new",
+      { cwd: tmpHome },
+    );
+    assert.equal(genericExitResp.error?.code, -32000);
+    assert.match(genericExitResp.error?.message || "", /category=process_exit/);
+    assert.match(genericExitResp.error?.message || "", /code=1/);
+    assert.match(genericExitResp.error?.message || "", /process exit error/i);
+    assert.notEqual(authExitResp.error?.message, genericExitResp.error?.message);
+    assert.ok(!JSON.stringify(genericExitResp).includes(genericCanaryNote));
+
+    // VIBE_REQUEST_TIMEOUT_MS with initialize timeout & recovery
+    const initTimeoutStatePath = path.join(tmpHome, "init-timeout-vibe-state.json");
+    const initTimeoutScript = path.join(fakeVibeDir, "init-timeout-vibe-acp.mjs");
+    fs.writeFileSync(
+      initTimeoutScript,
+      `import fs from "node:fs";
+import readline from "node:readline";
+
+const stateFile = process.env.INIT_TIMEOUT_STATE;
+let state = { spawns: 0 };
+try {
+  if (fs.existsSync(stateFile)) {
+    state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  }
+} catch {}
+state.spawns += 1;
+const mySpawn = state.spawns;
+if (mySpawn === 1) {
+  process.on("SIGTERM", () => {});
+  state.firstPid = process.pid;
+}
+fs.writeFileSync(stateFile, JSON.stringify(state));
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    if (mySpawn === 1) {
+      // Intentionally hang first initialize to trigger timeout and recovery
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "recovered_sess_1" } });
+  }
+});
+`,
+    );
+    const initTimeoutBin =
+      process.platform === "win32"
+        ? path.join(fakeVibeDir, "init-timeout-vibe-acp.cmd")
+        : path.join(fakeVibeDir, "init-timeout-vibe-acp");
+    if (process.platform === "win32") {
+      fs.writeFileSync(initTimeoutBin, `@echo off\r\n"${process.execPath}" "${initTimeoutScript}" %*\r\n`);
+    } else {
+      fs.writeFileSync(initTimeoutBin, `#!/bin/sh\nexec "${process.execPath}" "${initTimeoutScript}" "$@"\n`);
+      fs.chmodSync(initTimeoutBin, 0o755);
+    }
+
+    {
+      const adapter = spawn(process.execPath, ["adapter.mjs"], {
+        cwd: path.join(rootDir, "plugins/mistral-vibe"),
+        env: {
+          ...process.env,
+          HOME: tmpHome,
+          USERPROFILE: tmpHome,
+          VIBE_HOME: vibeHomeDir,
+          VIBE_ACP_BIN: initTimeoutBin,
+          INIT_TIMEOUT_STATE: initTimeoutStatePath,
+          VIBE_REQUEST_TIMEOUT_MS: "500",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
+      const pending = new Map();
+      let nextId = 1;
+      rl.on("line", (line) => {
+        const t = line.trim();
+        if (!t.startsWith("{")) return;
+        const msg = JSON.parse(t);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const p = pending.get(msg.id);
+          pending.delete(msg.id);
+          p.resolve(msg);
+        }
+      });
+      const rpc = (method, params = {}) =>
+        new Promise((resolve, reject) => {
+          const id = nextId++;
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            reject(new Error(`Timeout waiting for ${method} (id=${id})`));
+          }, 5000);
+          pending.set(id, {
+            resolve: (msg) => {
+              clearTimeout(timer);
+              resolve(msg);
+            },
+          });
+          adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+      try {
+        const firstTry = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+        assert.equal(firstTry.error?.code, -32000);
+        assert.match(firstTry.error?.message || "", /initialize/);
+        assert.match(firstTry.error?.message || "", /timed out/i);
+
+        const secondTry = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+        assert.equal(secondTry.result?.sessionId, "vibe_recovered_sess_1");
+
+        const st = JSON.parse(fs.readFileSync(initTimeoutStatePath, "utf8"));
+        assert.equal(st.spawns, 2);
+        assert.throws(() => process.kill(st.firstPid, 0), { code: "ESRCH" });
+      } finally {
+        adapter.stdin.end();
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            adapter.kill("SIGKILL");
+            resolve();
+          }, 3000);
+          adapter.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    }
+
+    // VIBE_PROMPT_TIMEOUT_MS with session/cancel forwarding
+    const promptTimeoutStatePath = path.join(tmpHome, "prompt-timeout-vibe-state.json");
+    const promptTimeoutScript = path.join(fakeVibeDir, "prompt-timeout-vibe-acp.mjs");
+    fs.writeFileSync(
+      promptTimeoutScript,
+      `import fs from "node:fs";
+import readline from "node:readline";
+
+const stateFile = process.env.PROMPT_TIMEOUT_STATE;
+const state = { cancelledSessions: [] };
+const save = () => fs.writeFileSync(stateFile, JSON.stringify(state));
+save();
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "prompt_timeout_sess_1" } });
+  } else if (msg.method === "session/cancel") {
+    state.cancelledSessions.push(msg.params?.sessionId || null);
+    save();
+  } else if (msg.method === "session/prompt") {
+    // Intentionally hang prompt to trigger VIBE_PROMPT_TIMEOUT_MS
+  }
+});
+`,
+    );
+    const promptTimeoutBin =
+      process.platform === "win32"
+        ? path.join(fakeVibeDir, "prompt-timeout-vibe-acp.cmd")
+        : path.join(fakeVibeDir, "prompt-timeout-vibe-acp");
+    if (process.platform === "win32") {
+      fs.writeFileSync(promptTimeoutBin, `@echo off\r\n"${process.execPath}" "${promptTimeoutScript}" %*\r\n`);
+    } else {
+      fs.writeFileSync(promptTimeoutBin, `#!/bin/sh\nexec "${process.execPath}" "${promptTimeoutScript}" "$@"\n`);
+      fs.chmodSync(promptTimeoutBin, 0o755);
+    }
+
+    {
+      const adapter = spawn(process.execPath, ["adapter.mjs"], {
+        cwd: path.join(rootDir, "plugins/mistral-vibe"),
+        env: {
+          ...process.env,
+          HOME: tmpHome,
+          USERPROFILE: tmpHome,
+          VIBE_HOME: vibeHomeDir,
+          VIBE_ACP_BIN: promptTimeoutBin,
+          PROMPT_TIMEOUT_STATE: promptTimeoutStatePath,
+          VIBE_PROMPT_TIMEOUT_MS: "150",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
+      const pending = new Map();
+      let nextId = 1;
+      rl.on("line", (line) => {
+        const t = line.trim();
+        if (!t.startsWith("{")) return;
+        const msg = JSON.parse(t);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const p = pending.get(msg.id);
+          pending.delete(msg.id);
+          p.resolve(msg);
+        }
+      });
+      const rpc = (method, params = {}) =>
+        new Promise((resolve, reject) => {
+          const id = nextId++;
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            reject(new Error(`Timeout waiting for ${method} (id=${id})`));
+          }, 5000);
+          pending.set(id, {
+            resolve: (msg) => {
+              clearTimeout(timer);
+              resolve(msg);
+            },
+          });
+          adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+      try {
+        const created = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+        assert.equal(created.result?.sessionId, "vibe_prompt_timeout_sess_1");
+
+        const timedOutPrompt = await rpc("session/prompt", {
+          sessionId: "vibe_prompt_timeout_sess_1",
+          prompt: [{ type: "text", text: "hang forever" }],
+        });
+        assert.equal(timedOutPrompt.error?.code, -32000);
+        assert.match(timedOutPrompt.error?.message || "", /session\/prompt/);
+        assert.match(timedOutPrompt.error?.message || "", /timed out/i);
+
+        const deadline = Date.now() + 2000;
+        let cancelled = [];
+        while (Date.now() < deadline) {
+          try {
+            const st = JSON.parse(fs.readFileSync(promptTimeoutStatePath, "utf8"));
+            if (Array.isArray(st.cancelledSessions) && st.cancelledSessions.length > 0) {
+              cancelled = st.cancelledSessions;
+              break;
+            }
+          } catch {}
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.deepEqual(cancelled, ["prompt_timeout_sess_1"]);
+      } finally {
+        adapter.stdin.end();
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            adapter.kill("SIGKILL");
+            resolve();
+          }, 3000);
+          adapter.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
     }
   }
   console.log("PASS: mistral_vibe ACP plugin fixture, security & reaping tests");

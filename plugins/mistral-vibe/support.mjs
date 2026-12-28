@@ -101,22 +101,60 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-function discoverVibeBinary() {
-  const override = (process.env.VIBE_ACP_BIN || "").trim();
+function inspectVibeBinary(env = process.env, platform = process.platform) {
+  const override = String(env?.VIBE_ACP_BIN || "").trim();
   if (override) {
-    return isExecutableFile(override) ? override : null;
-  }
-
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
-  const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  for (const dir of pathEnv) {
-    for (const ext of exts) {
-      const full = path.join(dir, `vibe-acp${ext}`);
-      if (isExecutableFile(full)) return full;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `VIBE_ACP_BIN points to a path that does not exist: ${override}. Update or unset VIBE_ACP_BIN to use default vibe-acp discovery.`,
+        };
+      }
+      const stat = fs.statSync(override);
+      if (!stat.isFile()) {
+        return {
+          binary: null,
+          error: `VIBE_ACP_BIN must point to a file, not a directory: ${override}. Update or unset VIBE_ACP_BIN to use default vibe-acp discovery.`,
+        };
+      }
+      if (platform !== "win32") {
+        try {
+          fs.accessSync(override, fs.constants.X_OK);
+        } catch (accessErr) {
+          const code =
+            accessErr && typeof accessErr === "object" && "code" in accessErr && accessErr.code
+              ? String(accessErr.code)
+              : "EACCES";
+          return {
+            binary: null,
+            error: `VIBE_ACP_BIN points to a non-executable file (${code}): ${override}. Ensure the binary is executable (for example, chmod +x) or update or unset VIBE_ACP_BIN.`,
+          };
+        }
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      const code =
+        err && typeof err === "object" && "code" in err && err.code
+          ? String(err.code)
+          : "unknown";
+      return {
+        binary: null,
+        error: `VIBE_ACP_BIN cannot be accessed (${code}): ${override}. Update or unset VIBE_ACP_BIN and try again.`,
+      };
     }
   }
 
-  const home = homeDir();
+  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  const pathEnv = String(env?.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const dir of pathEnv) {
+    for (const ext of exts) {
+      const full = path.join(dir, `vibe-acp${ext}`);
+      if (isExecutableFile(full, platform)) return { binary: full, error: null };
+    }
+  }
+
+  const home = env?.USERPROFILE || env?.HOME || os.homedir();
   const fallbackDirs = [
     path.join(home, ".local", "bin"),
     path.join(home, ".vibe", "bin"),
@@ -124,10 +162,17 @@ function discoverVibeBinary() {
   for (const dir of fallbackDirs) {
     for (const ext of exts) {
       const full = path.join(dir, `vibe-acp${ext}`);
-      if (isExecutableFile(full)) return full;
+      if (isExecutableFile(full, platform)) return { binary: full, error: null };
     }
   }
-  return null;
+  return {
+    binary: null,
+    error: "vibe-acp 未在 VIBE_ACP_BIN、PATH、~/.local/bin 或 ~/.vibe/bin 中找到",
+  };
+}
+
+function discoverVibeBinary(env = process.env, platform = process.platform) {
+  return inspectVibeBinary(env, platform).binary;
 }
 
 function stripTomlComment(line) {
@@ -642,4 +687,4 @@ function forceKillChild(proc) {
   }
 }
 
-export { toPrefixedId, toNativeId, discoverVibeBinary, listModels, discoverSessions, loadHistory, resolveChildCwd, activePromptTurns, registerPromptTurn, unregisterPromptTurn, forceKillChild };
+export { toPrefixedId, toNativeId, inspectVibeBinary, discoverVibeBinary, listModels, discoverSessions, loadHistory, resolveChildCwd, activePromptTurns, registerPromptTurn, unregisterPromptTurn, forceKillChild };
