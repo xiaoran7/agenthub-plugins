@@ -3,7 +3,7 @@
   "id": "dsh_acp",
   "name": "DSH ACP",
   "display_name": "DeepSeek Harness (DSH ACP)",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "DeepSeek Harness (@deepseek-ai/dsh v0.4.0-rc.1) 独立 ACP Profile 适配插件，支持隔离 Profile 启动、会话发现与恢复、模型/推理强度配置、流式输出与一次一审权限桥接",
   "author": "Tanner",
