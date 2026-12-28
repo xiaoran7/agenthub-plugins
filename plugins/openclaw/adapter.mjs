@@ -6,8 +6,24 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-openclaw-acp";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 const SESSION_PREFIX = "openclaw_";
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!/^\d+$/.test(raw)) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
 
 function toPrefixedId(id) {
   if (!id) return "";
@@ -73,20 +89,61 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-function isExecutableFile(filePath) {
+function isExecutableFile(filePath, platform = process.platform) {
   try {
-    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
 }
 
-function discoverOpenClawBinary() {
-  const override = (process.env.OPENCLAW_BINARY || "").trim();
+export function inspectOpenClawBinary(env = process.env, platform = process.platform) {
+  const override = String(env?.OPENCLAW_BINARY || "").trim();
   if (override) {
-    return isExecutableFile(override) ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error:
+            "OPENCLAW_BINARY points to a path that does not exist. Update or unset OPENCLAW_BINARY to use default openclaw discovery.",
+        };
+      }
+      const stat = fs.statSync(override);
+      if (!stat.isFile()) {
+        return {
+          binary: null,
+          error:
+            "OPENCLAW_BINARY must point to a file, not a directory. Update or unset OPENCLAW_BINARY to use default openclaw discovery.",
+        };
+      }
+      if (platform !== "win32") {
+        try {
+          fs.accessSync(override, fs.constants.X_OK);
+        } catch (accessErr) {
+          const code =
+            typeof accessErr?.code === "string" && /^[A-Z0-9_]+$/.test(accessErr.code)
+              ? accessErr.code
+              : "EACCES";
+          return {
+            binary: null,
+            error: `OPENCLAW_BINARY points to a non-executable file (${code}). Ensure the binary is executable (chmod +x) or update or unset OPENCLAW_BINARY.`,
+          };
+        }
+      }
+      return { binary: override, error: null };
+    } catch {
+      return {
+        binary: null,
+        error:
+          "OPENCLAW_BINARY could not be accessed. Verify permissions or update or unset OPENCLAW_BINARY.",
+      };
+    }
   }
-  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  const home = env?.USERPROFILE || env?.HOME || os.homedir();
   const candidates = [
     path.join(home, ".local", "bin", "openclaw"),
     path.join(home, ".local", "bin", "openclaw.exe"),
@@ -95,17 +152,22 @@ function discoverOpenClawBinary() {
     path.join(home, "AppData", "Roaming", "npm", "openclaw.cmd"),
   ];
   for (const c of candidates) {
-    if (isExecutableFile(c)) return c;
+    if (isExecutableFile(c, platform)) return { binary: c, error: null };
   }
-  const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  const pathEnv = String(env?.PATH || "")
+    .split(path.delimiter)
+    .filter(Boolean);
+  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `openclaw${ext}`);
-      if (isExecutableFile(full)) return full;
+      if (isExecutableFile(full, platform)) return { binary: full, error: null };
     }
   }
-  return null;
+  return {
+    binary: null,
+    error: "openclaw CLI not found in OPENCLAW_BINARY, standard user bin directories, or PATH",
+  };
 }
 
 function openClawEnv() {
@@ -210,26 +272,75 @@ function formatChildExitError(initialized, code, signal) {
   return `openclaw_acp_exited: openclaw acp exited unexpectedly with ${status} (check that the local OpenClaw Gateway is running)`;
 }
 
-function resetChildState(proc, err) {
-  if (childProc === proc) {
-    childProc = null;
-    childInitialized = false;
-    initPromise = null;
+function isChildWritable(proc) {
+  return Boolean(
+    proc &&
+      !proc.killed &&
+      proc.exitCode === null &&
+      proc.signalCode === null &&
+      proc.stdin &&
+      !proc.stdin.destroyed,
+  );
+}
+
+function forceKillChild(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    if (process.platform === "win32" && proc.pid) {
+      spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 2000,
+      });
+    } else {
+      proc.kill("SIGKILL");
+    }
+  } catch {
+    // ignore
   }
-  for (const [, pending] of childPending.entries()) {
+}
+
+function clearPendingPermissionsForSession(nativeSessionId) {
+  if (!nativeSessionId) return;
+  for (const [hostReqId, perm] of hostPermissions.entries()) {
+    if (perm.sessionId === nativeSessionId) {
+      hostPermissions.delete(hostReqId);
+    }
+  }
+}
+
+function sendChildCancel(proc, params) {
+  if (!isChildWritable(proc)) return;
+  try {
+    proc.stdin.write(
+      JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params }) + "\n",
+    );
+  } catch {
+    // ignore write failures if child stdin already closed
+  }
+}
+
+function resetChildState(proc, err) {
+  for (const [reqId, pending] of childPending.entries()) {
+    if (pending.proc !== proc) continue;
+    childPending.delete(reqId);
+    clearTimeout(pending.timer);
     pending.reject(err);
   }
-  childPending.clear();
+  if (childProc !== proc) return;
+  childProc = null;
+  childInitialized = false;
+  initPromise = null;
   hostPermissions.clear();
 }
 
 function ensureOpenClawChild() {
-  if (childProc && !childProc.killed && childProc.exitCode === null) {
+  if (isChildWritable(childProc)) {
     return childProc;
   }
-  const bin = discoverOpenClawBinary();
+  const { binary: bin, error: inspectError } = inspectOpenClawBinary();
   if (!bin) {
-    throw new Error("openclaw CLI not found in OPENCLAW_BINARY, standard user bin directories, or PATH");
+    throw new Error(inspectError);
   }
   const spec = resolveSpawnSpec(bin, ["acp"]);
   const proc = spawn(spec.command, spec.args, {
@@ -247,8 +358,11 @@ function ensureOpenClawChild() {
     });
   }
 
+  let closed = false;
+
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
+    if (childProc !== proc) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -259,8 +373,9 @@ function ensureOpenClawChild() {
     }
     if (msg.id !== undefined && msg.method === undefined) {
       const p = childPending.get(String(msg.id));
-      if (p) {
+      if (p && p.proc === proc) {
         childPending.delete(String(msg.id));
+        clearTimeout(p.timer);
         if (msg.error) {
           const err = new Error(msg.error.message || "openclaw_acp_error");
           if (typeof msg.error.code === "number") err.code = msg.error.code;
@@ -281,7 +396,12 @@ function ensureOpenClawChild() {
     }
     if (msg.method === "session/request_permission") {
       const hostReqId = `ocperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      hostPermissions.set(hostReqId, msg.id);
+      const nativeSessionId =
+        typeof msg.params?.sessionId === "string" ? msg.params.sessionId : "";
+      hostPermissions.set(hostReqId, {
+        childReqId: msg.id,
+        sessionId: nativeSessionId,
+      });
       if (msg.params?.sessionId) {
         msg.params.sessionId = toPrefixedId(String(msg.params.sessionId));
       }
@@ -290,25 +410,63 @@ function ensureOpenClawChild() {
   });
 
   proc.on("error", (spawnErr) => {
+    if (closed) return;
+    closed = true;
     resetChildState(proc, new Error(formatSpawnError(spawnErr)));
   });
 
   proc.on("exit", (code, signal) => {
-    resetChildState(proc, new Error(formatChildExitError(childInitialized, code, signal)));
+    if (closed) return;
+    closed = true;
+    const wasInitialized = childProc === proc && childInitialized;
+    resetChildState(proc, new Error(formatChildExitError(wasInitialized, code, signal)));
   });
 
   return proc;
 }
 
-function childRequest(method, params) {
-  const proc = ensureOpenClawChild();
+function childRequestOnProc(proc, method, params) {
   const id = childNextId++;
+  const timeoutMs =
+    method === "session/prompt"
+      ? resolveTimeoutMs("OPENCLAW_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS)
+      : resolveTimeoutMs("OPENCLAW_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
   return new Promise((resolve, reject) => {
-    childPending.set(String(id), { resolve, reject });
+    const timer = setTimeout(() => {
+      const pending = childPending.get(String(id));
+      if (!pending) return;
+      childPending.delete(String(id));
+      const timeoutErr = new Error(
+        `openclaw_acp_timeout: openclaw acp request '${method}' timed out after ${formatDuration(timeoutMs)} (check that the local OpenClaw Gateway is running)`,
+      );
+      if (method === "session/prompt") {
+        if (childProc === proc && params?.sessionId) {
+          const nativeSessionId = String(params.sessionId);
+          clearPendingPermissionsForSession(nativeSessionId);
+          sendChildCancel(proc, { sessionId: nativeSessionId });
+        }
+      } else {
+        forceKillChild(proc);
+        resetChildState(proc, timeoutErr);
+      }
+      reject(timeoutErr);
+    }, timeoutMs);
+    childPending.set(String(id), { resolve, reject, timer, proc });
+    if (!isChildWritable(proc)) {
+      childPending.delete(String(id));
+      clearTimeout(timer);
+      reject(
+        new Error(
+          "openclaw_acp_write_failed: failed to send request to openclaw acp (check that the local OpenClaw Gateway is running)",
+        ),
+      );
+      return;
+    }
     try {
       proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     } catch {
       childPending.delete(String(id));
+      clearTimeout(timer);
       reject(
         new Error(
           "openclaw_acp_write_failed: failed to send request to openclaw acp (check that the local OpenClaw Gateway is running)",
@@ -318,8 +476,13 @@ function childRequest(method, params) {
   });
 }
 
+function childRequest(method, params) {
+  const proc = ensureOpenClawChild();
+  return childRequestOnProc(proc, method, params);
+}
+
 async function ensureChildInit() {
-  ensureOpenClawChild();
+  const proc = ensureOpenClawChild();
   if (childInitialized) return;
   if (initPromise) {
     await initPromise;
@@ -327,14 +490,18 @@ async function ensureChildInit() {
   }
   initPromise = (async () => {
     try {
-      await childRequest("initialize", {
+      await childRequestOnProc(proc, "initialize", {
         protocolVersion: 1,
         clientInfo: { name: "AgentHub", version: "2.8.0" },
         clientCapabilities: {},
       });
-      childInitialized = true;
+      if (childProc === proc) {
+        childInitialized = true;
+      }
     } finally {
-      initPromise = null;
+      if (childProc === proc) {
+        initPromise = null;
+      }
     }
   })();
   await initPromise;
@@ -386,36 +553,74 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const bin = discoverOpenClawBinary();
+        const { binary: bin, error: inspectError } = inspectOpenClawBinary();
+        if (!bin) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error: inspectError,
+          });
+          break;
+        }
+        const probeTimeoutMs = resolveTimeoutMs(
+          "OPENCLAW_PROBE_TIMEOUT_MS",
+          DEFAULT_PROBE_TIMEOUT_MS,
+        );
+        let available = false;
         let version = null;
-        if (bin) {
+        let error = null;
+        try {
           const probeSpec = resolveSpawnSpec(bin, ["--version"]);
           const out = spawnSync(probeSpec.command, probeSpec.args, {
             encoding: "utf8",
-            timeout: 5000,
+            timeout: probeTimeoutMs,
+            killSignal: "SIGKILL",
+            maxBuffer: 1024 * 1024,
             env: openClawEnv(),
             ...probeSpec.options,
           });
-          if (out.status === 0) {
+          if (out.error) {
+            const errCode =
+              typeof out.error?.code === "string" && /^[A-Z0-9_]+$/.test(out.error.code)
+                ? out.error.code
+                : "";
+            if (errCode === "ETIMEDOUT") {
+              error = `openclaw_probe_timeout: openclaw --version timed out after ${formatDuration(probeTimeoutMs)} (verify openclaw CLI responsiveness locally)`;
+            } else {
+              const codeSuffix = errCode ? ` (${errCode})` : "";
+              error = `openclaw_probe_spawn_error${codeSuffix}: failed to execute openclaw --version (check that the openclaw CLI is executable and properly installed)`;
+            }
+          } else if (out.status === 0) {
+            available = true;
             const firstLine = (out.stdout || "")
               .split(/\r?\n/)
               .map((l) => l.trim())
               .find(Boolean);
             version = firstLine ? firstLine.slice(0, 120) : null;
+          } else if (out.signal) {
+            error = `openclaw_probe_failed: openclaw --version terminated by signal ${out.signal} (check your local openclaw CLI installation)`;
+          } else {
+            error = `openclaw_probe_failed: openclaw --version exited with code ${out.status ?? "unknown"} (check your local openclaw CLI installation)`;
           }
+        } catch (probeErr) {
+          const errCode =
+            typeof probeErr?.code === "string" && /^[A-Z0-9_]+$/.test(probeErr.code)
+              ? ` (${probeErr.code})`
+              : "";
+          error = `openclaw_probe_spawn_error${errCode}: failed to execute openclaw --version (check that the openclaw CLI is executable and properly installed)`;
         }
         sendResult(id, {
-          available: Boolean(bin),
+          available,
           binary_path: bin,
           version,
-          error: bin
-            ? null
-            : "openclaw CLI not found in OPENCLAW_BINARY, standard user bin directories, or PATH",
+          error,
         });
         break;
       }
       case "agenthub/discover": {
-        if (!discoverOpenClawBinary()) {
+        const { binary: bin } = inspectOpenClawBinary();
+        if (!bin) {
           sendResult(id, { sessions: [] });
           break;
         }
@@ -542,19 +747,27 @@ if (isMain) {
       return;
     }
     if (msg.id !== undefined && msg.method === undefined) {
-      const childReqId = hostPermissions.get(String(msg.id));
-      if (childReqId !== undefined && childProc && !childProc.killed && childProc.exitCode === null) {
-        hostPermissions.delete(String(msg.id));
-        const reply =
-          msg.error !== undefined
-            ? { jsonrpc: "2.0", id: childReqId, error: msg.error }
-            : { jsonrpc: "2.0", id: childReqId, result: msg.result };
-        childProc.stdin.write(JSON.stringify(reply) + "\n");
+      const key = String(msg.id);
+      const perm = hostPermissions.get(key);
+      if (perm !== undefined) {
+        hostPermissions.delete(key);
+        if (isChildWritable(childProc)) {
+          const reply =
+            msg.error !== undefined
+              ? { jsonrpc: "2.0", id: perm.childReqId, error: msg.error }
+              : { jsonrpc: "2.0", id: perm.childReqId, result: msg.result };
+          try {
+            childProc.stdin.write(JSON.stringify(reply) + "\n");
+          } catch {
+            // ignore write failures if child stdin already closed
+          }
+        }
       }
       return;
     }
     if (msg.method === "session/cancel") {
       const nativeSessionId = toNativeId(String(msg.params?.sessionId || ""));
+      clearPendingPermissionsForSession(nativeSessionId);
       const turns = nativeSessionId ? activePromptTurns.get(nativeSessionId) : undefined;
       let shouldForward = true;
       if (turns && turns.size > 0) {
@@ -566,18 +779,12 @@ if (isMain) {
           }
         }
       }
-      if (shouldForward && childProc && !childProc.killed && childProc.exitCode === null) {
+      if (shouldForward) {
         const nextParams = {
           ...(msg.params || {}),
           sessionId: nativeSessionId,
         };
-        try {
-          childProc.stdin.write(
-            JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
-          );
-        } catch {
-          // ignore write failures if child stdin already closed
-        }
+        sendChildCancel(childProc, nextParams);
       }
       if (msg.id !== undefined) {
         sendResult(msg.id, null);

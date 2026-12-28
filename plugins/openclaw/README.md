@@ -40,18 +40,26 @@ Optional environment defaults (applied only when not explicitly set in `_meta`):
 - `AGENTHUB_OPENCLAW_SESSION`: default `_meta.sessionKey`
 - `AGENTHUB_OPENCLAW_SESSION_LABEL`: default `_meta.sessionLabel`
 
+## Probe & Timeout Configuration
+
+- **Fail-closed probe (`agenthub/probe`)**: Verifies POSIX execute permissions (`X_OK`) and runs `openclaw --version` with `killSignal: "SIGKILL"` and a 1 MiB output cap. Missing, directory, or non-executable `OPENCLAW_BINARY` overrides, spawn errors, non-zero exit codes, signal terminations, and timeouts all return `available: false` with sanitized diagnostics (never leaking `OPENCLAW_BINARY` host paths or raw child stderr).
+- **Configurable timeouts** (positive integer milliseconds):
+  - `OPENCLAW_PROBE_TIMEOUT_MS`: `openclaw --version` probe timeout (default `2500` ms).
+  - `OPENCLAW_REQUEST_TIMEOUT_MS`: control RPC timeout (`initialize`, `session/list`, `session/new`, `session/load`, `session/resume`; default `30000` ms — well above OpenClaw's 5000 ms `ACP_GATEWAY_DISCONNECT_GRACE_MS` reconnect window). On timeout, the hung child is force-killed and state is reset so `agenthub/discover` degrades to `{ sessions: [] }` and subsequent calls respawn cleanly.
+  - `OPENCLAW_PROMPT_TIMEOUT_MS`: `session/prompt` timeout (default `600000` ms). On timeout, the adapter clears pending permissions for that session and sends `session/cancel` for the native session ID.
+
 ## Offline Diagnostics & Disconnect Recovery
 
 - **Gateway offline at startup**: When `openclaw acp` exits with code 1 before `initialize` (or fails to spawn), the adapter returns a sanitized JSON-RPC error with a fixed error category (`openclaw_acp_startup_failed` / `openclaw_acp_spawn_error`), exit/error code, and a local Gateway check hint — without leaking raw child stderr or local host paths. `agenthub/discover` degrades gracefully to `{ sessions: [] }`.
-- **Transient disconnects**: The adapter does not impose a premature RPC timeout, allowing upstream `openclaw acp` to buffer transient Gateway disconnects across its 5000 ms grace window (`ACP_GATEWAY_DISCONNECT_GRACE_MS`).
-- **Interruptions & respawn**: Upstream `[OpenClaw interruption]` updates and `Gateway disconnected:` errors are forwarded verbatim. If the `openclaw acp` child exits unexpectedly, the adapter returns a sanitized `openclaw_acp_exited` error (with exit code/signal and Gateway hint, without raw stderr), clears child state, and automatically respawns and re-initializes on the next request.
+- **Transient disconnects**: The 30 s default control RPC timeout (`OPENCLAW_REQUEST_TIMEOUT_MS`) stays well above upstream `openclaw acp`'s 5000 ms grace window (`ACP_GATEWAY_DISCONNECT_GRACE_MS`), allowing transient Gateway disconnects to buffer while preventing indefinite hangs.
+- **Interruptions & respawn**: Upstream `[OpenClaw interruption]` updates and `Gateway disconnected:` errors are forwarded verbatim. If the `openclaw acp` child exits unexpectedly, the adapter returns a sanitized `openclaw_acp_exited` error (with exit code/signal and Gateway hint, without raw stderr), isolates stale child exits from active child state, and automatically respawns and re-initializes on the next request.
 
 ## Verification Scope
 
 - **Verified automatically**:
   - `node scripts/check-syntax.mjs` and `node scripts/check-hygiene.mjs` (UTF-8, LF).
   - `node scripts/build-registry.mjs` deterministic SHA-256 and byte-size generation.
-  - `node scripts/validate-plugins.mjs` isolated fake-CLI fixture tests covering missing CLI probe, sanitized gateway-offline startup / mid-run exit / spawn-error diagnostics (asserting no raw stderr or host path leakage), graceful offline discovery, relative `cwd` normalization, forced `mcpServers: []`, online `agenthub/discover`, two-turn streaming, `session/cancel`, `session/request_permission` round-trip, Gateway disconnect and child respawn recovery, `_meta` and environment session routing, and Windows `.cmd` shim resolution.
+  - `node scripts/validate-plugins.mjs` isolated fake-CLI fixture tests covering missing/directory/non-executable/failing/signal/timed-out probes, sanitized gateway-offline startup / mid-run exit / spawn-error diagnostics (asserting no raw stderr or host path leakage), graceful offline discovery, control and prompt RPC timeouts with hung-child reaping and respawn recovery, stale-child exit isolation, session-scoped permission cleanup, relative `cwd` normalization, forced `mcpServers: []`, online `agenthub/discover`, two-turn streaming, `session/cancel`, `session/request_permission` round-trip, Gateway disconnect recovery, `_meta` and environment session routing, and Windows `.cmd` shim resolution.
 - **Manual / not verified in CI**:
   - Live end-to-end execution against a real running local OpenClaw `v2026.12.21` Gateway daemon.
   - Native Windows runtime execution (Windows `.cmd` shim resolution is unit-tested via `resolveSpawnSpec(..., "win32")`).

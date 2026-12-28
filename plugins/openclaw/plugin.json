@@ -3,7 +3,7 @@
   "id": "openclaw",
   "name": "OpenClaw",
   "display_name": "OpenClaw",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "OpenClaw local Gateway ACP bridge plugin supporting session discovery, launch, resume, streaming, cancellation, and tool approvals",
   "author": "Tanner",
