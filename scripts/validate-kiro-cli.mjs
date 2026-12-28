@@ -850,6 +850,21 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.match(kV2Probe.version, /2\.1\.0/);
   assert.match(kV2Probe.error, /V3/i);
 
+  const [noisyProbe] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      FAKE_KIRO_VERSION_MODE: "noisy",
+      FAKE_KIRO_STDERR_CANARY: probeCanary,
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(noisyProbe.available, false);
+  assert.equal(noisyProbe.version, null);
+  assert.ok(!JSON.stringify(noisyProbe).includes(probeCanary));
+
   // Invalid timeout env vars fall back to defaults without breaking normal probe
   const [kInvalidTimeoutProbe] = await callAdapter(
     path.join(rootDir, "plugins/kiro-cli"),
@@ -1026,8 +1041,11 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       assert.equal(timedOutPrompt.error?.code, -32001);
       assert.match(timedOutPrompt.error?.message || "", /timed out/i);
 
-      // Give child a brief moment to log the forwarded session/cancel
-      await new Promise((r) => setTimeout(r, 50));
+      const nextPrompt = await rpc("session/prompt", {
+        sessionId: prefixedSid,
+        prompt: [{ text: "continue after timeout" }],
+      });
+      assert.equal(nextPrompt.result?.stopReason, "end_turn");
       const events = fs
         .readFileSync(eventsLogPath, "utf8")
         .trim()
@@ -1036,6 +1054,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         .map((l) => JSON.parse(l));
       const cancelEvent = events.find((e) => e.method === "session/cancel");
       assert.ok(cancelEvent, "Expected session/cancel to be forwarded on prompt timeout");
+      assert.ok(events.some((event) => event.method === "approval_cancelled" && event.sessionId === nativeSid));
       assert.equal(
         cancelEvent.sessionId,
         nativeSid,

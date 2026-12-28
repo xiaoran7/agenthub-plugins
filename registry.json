@@ -419,7 +419,7 @@
       "id": "dsh_acp",
       "name": "DSH ACP",
       "display_name": "DeepSeek Harness (DSH ACP)",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "DeepSeek Harness (@deepseek-ai/dsh v0.4.0-rc.1) 独立 ACP Profile 适配插件，支持隔离 Profile 启动、会话发现与恢复、模型/推理强度配置、流式输出与一次一审权限桥接",
       "author": "Tanner",
@@ -455,8 +455,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/dsh-acp/adapter.mjs",
-          "sha256": "1e289b59c62f960b3348f876a60ce0e2ff07173c288840925c61f48d71140d8d",
-          "size": 28657
+          "sha256": "2c825302e52251e423beae7e4a8bcb67ce9df3d0272ee38eb0cb5dfcb0c5604b",
+          "size": 42060
         },
         {
           "path": "icon.svg",
@@ -467,7 +467,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/dsh-acp/plugin.json",
-          "sha256": "3786e3a229fd42122ddbef132e348f4c2362f82fd8238ee96308fa8996b6c2f0",
+          "sha256": "04b36d8a7561c4388c890afb8ee16a31b31321134282bd296501784dff1bb9df",
           "size": 966
         }
       ]
@@ -1002,8 +1002,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/kiro-cli/adapter.mjs",
-          "sha256": "b7319653f89232818d70f366c666a6724decf8b6fd2024658d71975b42c75012",
-          "size": 36034
+          "sha256": "3ffa352a8263c49bd0a48d2e9bdd40199216dde87f7ed4cec3d051b55d25d2d2",
+          "size": 36437
         },
         {
           "path": "icon.svg",

@@ -6,6 +6,10 @@ const cliArgs = process.argv.slice(2);
 if (cliArgs.includes("--version")) {
   const versionMode = process.env.FAKE_KIRO_VERSION_MODE || "v3";
   const canary = process.env.FAKE_KIRO_STDERR_CANARY || "";
+  if (versionMode === "noisy") {
+    process.stdout.write(`diagnostic ${canary}\n`);
+    process.exit(0);
+  }
   if (versionMode === "v2") {
     process.stdout.write("kiro-cli 2.1.0\n");
     process.exit(0);
@@ -351,6 +355,14 @@ rl.on("line", (line) => {
     }
 
     if (text === "TRIGGER_STALL_PROMPT") {
+      const permId = `stalled_${nextReqId++}`;
+      pendingClient.set(permId, (reply) => logEvent(`approval_${reply.result?.outcome?.outcome}`, sid));
+      send({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: { sessionId: sid, toolCall: { toolCallId: "stalled" }, options: [] },
+      });
       const timer = setTimeout(() => {
         activePrompts.delete(sid);
         send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });

@@ -21,10 +21,18 @@ dsh --profile agenthub-acp --from-default-profile acp
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DSH_BINARY` | auto-discovered | Explicit path to the `dsh` executable (or Windows `.cmd` npm shim). |
+| `DSH_BINARY` | auto-discovered | Explicit path to the `dsh` executable (or Windows `.cmd` npm shim). Missing, directory, or non-executable overrides report explicit diagnostics. |
 | `DSH_PROFILE` | `agenthub-acp` | Isolated DSH profile name passed to `--profile`. |
 | `DSH_PATCH` | *(unset)* | Optional JSON patch file path passed to `--patch <path>`. |
 | `DSH_HOME` | *(inherited)* | Optional DSH home directory override for full profile/state isolation. |
+| `DSH_PROBE_TIMEOUT_MS` | `2500` | Timeout in milliseconds for `agenthub/probe` (`dsh --version`, force-killed with `SIGKILL` on timeout, `1 MiB` buffer cap). |
+| `DSH_REQUEST_TIMEOUT_MS` | `30000` | Timeout in milliseconds for control RPCs (`initialize`, `session/list`, `session/new`, `session/resume`, `session/set_config_option`). Stalled control RPCs force-kill and reset the child so the next request recovers. |
+| `DSH_PROMPT_TIMEOUT_MS` | `600000` | Timeout in milliseconds for `session/prompt`. Cancels only the affected session and discards stale permission replies. Tool metadata is scoped to its native session, even when tool IDs are reused. |
+
+## Diagnostics & Failure Handling
+
+- **Sanitized probe & exit diagnostics**: `agenthub/probe` returns `available: false` on spawn errors, timeouts, signal terminations, and non-zero exits. Child `stderr` is captured in a bounded `4 KiB` buffer and mapped to fixed diagnostic categories (`authentication error`, `permission error`, `missing binary or dependency`, `network or rate-limit error`, `signal termination`, `process exit error`) with actionable hints without echoing raw `stderr` into JSON-RPC responses.
+- **Lifecycle & cancellation hygiene**: `session/cancel` clears pending permission prompts scoped to the cancelled session only. On EOF, `SIGINT`, or `SIGTERM`, the adapter escalates child termination from `SIGTERM` to `SIGKILL` (or `taskkill /T /F` on Windows).
 
 ## Protocol Bridge & Known Capability Gaps
 

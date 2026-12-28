@@ -26,7 +26,7 @@ Zero-dependency ACP (Agent Client Protocol) runtime adapter for **Kiro CLI V3** 
 | `KIRO_WORKSPACE_TRUST` | Optional workspace trust mode: `trusted` or `untrusted` (passes `--workspace-trust=<mode>`). |
 | `KIRO_PROBE_TIMEOUT_MS` | Optional positive integer timeout in ms (`1..2147483647`) for `agenthub/probe` `--version` checks (default `2500`). Invalid values fall back to default. |
 | `KIRO_REQUEST_TIMEOUT_MS` | Optional positive integer timeout in ms (`1..2147483647`) for control RPCs (`initialize`, `session/new`, `session/load`, `session/set_config_option`; default `30000`). Wedged children are force-killed (`SIGKILL`) and reset so subsequent requests recover. |
-| `KIRO_PROMPT_TIMEOUT_MS` | Optional positive integer timeout in ms (`1..2147483647`) for `session/prompt` turns (default `600000`). On timeout, forwards `session/cancel` with the native `sessionId` before rejecting with `-32001`. |
+| `KIRO_PROMPT_TIMEOUT_MS` | Optional positive integer timeout in ms (`1..2147483647`) for `session/prompt` turns (default `600000`). On timeout, cancels the dispatched prompt and its pending permission requests before returning `-32001`. Queued turns remain available. |
 | `KIRO_METADATA_TIMEOUT_MS` | Optional timeout in ms for `agenthub/discover`, `agenthub/models`, and `agenthub/history` (default `4000`, max `5000`, staying well within AgentHub's 6-second metadata RPC limit). |
 
 ## ACP V3 Protocol Behavior

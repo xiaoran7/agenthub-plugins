@@ -269,7 +269,19 @@ function probeKiroBinary() {
       error: `Kiro CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
     };
   }
-  const version = (out.stdout || "").trim().slice(0, 80) || null;
+  const firstLine = (out.stdout || "").trim().split(/\r?\n/, 1)[0].trim();
+  const version = /^(?:kiro(?:-cli)?\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine)
+    ? firstLine.slice(0, 80)
+    : null;
+  if (!version) {
+    return {
+      available: false,
+      installed: true,
+      binary_path: bin,
+      version: null,
+      error: "Unable to verify Kiro CLI V3. Run 'kiro-cli --version' locally to check the installation.",
+    };
+  }
   const major = parseMajorVersion(version);
   if (major !== null && major < 3) {
     return {
@@ -294,7 +306,7 @@ function isChildAlive(proc) {
 }
 
 function forceKillChild(proc) {
-  if (!isChildAlive(proc)) return;
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   try {
     proc.kill("SIGKILL");
   } catch {
@@ -522,20 +534,7 @@ function childRequest(method, params, explicitTimeoutMs = 0) {
       childPending.delete(key);
       const timeoutMsg = `Kiro CLI ACP request "${method}" timed out after ${formatDuration(timeoutMs)}. Run 'kiro-cli --version' locally to verify responsiveness.`;
       if (method === "session/prompt") {
-        if (params?.sessionId && isChildAlive(proc)) {
-          try {
-            writeChild(
-              {
-                jsonrpc: "2.0",
-                method: "session/cancel",
-                params: { sessionId: params.sessionId },
-              },
-              proc,
-            );
-          } catch {
-            // Ignore write errors if child is closing
-          }
-        }
+        if (params?.sessionId && proc === childProc) cancelDispatchedPrompt(params.sessionId);
       } else {
         forceKillChild(proc);
         cleanupChildState(proc, timeoutMsg);
@@ -1046,6 +1045,10 @@ function forwardCancel(nativeSid, params = {}) {
   if (cancelledUndispatched && !hasDispatched) {
     return;
   }
+  cancelDispatchedPrompt(nativeSid, params);
+}
+
+function cancelDispatchedPrompt(nativeSid, params = {}) {
   if (!isChildAlive(childProc)) return;
   try {
     writeChild({
@@ -1125,13 +1128,13 @@ if (isMainModule()) {
   });
 
   rl.on("close", () => {
-    if (childProc && !childProc.killed) {
-      try {
-        childProc.kill();
-      } catch {
-        // ignore
-      }
-    }
-    process.exit(0);
+    const proc = childProc;
+    if (!isChildAlive(proc)) return;
+    proc.stdin.end();
+    proc.kill("SIGTERM");
+    const timer = setTimeout(() => forceKillChild(proc), 500);
+    proc.once("exit", () => clearTimeout(timer));
   });
+  process.once("SIGTERM", () => rl.close());
+  process.once("SIGINT", () => rl.close());
 }
