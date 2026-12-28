@@ -517,7 +517,7 @@ async function ensureSessionClient(nativeId) {
   const cwd = st?.cwd || ".";
   let sessionFile = st?.sessionFile || null;
   if (!sessionFile) {
-    const found = findSessionRecord(nativeId);
+    const found = await findSessionRecord(nativeId);
     if (found) sessionFile = found.filePath;
   }
 
@@ -780,7 +780,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/discover": {
-        sendResult(id, { sessions: discoverSessions() });
+        sendResult(id, { sessions: await discoverSessions() });
         break;
       }
       case "agenthub/models": {
@@ -794,7 +794,7 @@ async function handleRequest(msg) {
           sendResult(id, { items: [] });
           break;
         }
-        sendResult(id, { items: loadHistory(nativeId) });
+        sendResult(id, { items: await loadHistory(nativeId) });
         break;
       }
       case "session/new": {
@@ -840,7 +840,7 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid sessionId");
           break;
         }
-        const found = findSessionRecord(nativeId);
+        const found = await findSessionRecord(nativeId);
         const foundCwd =
           (typeof found?.parsed?.header?.cwd === "string" && found.parsed.header.cwd.trim()) ||
           (found?.groupName ? decodeEncodedCwdDirName(found.groupName) : null) ||
