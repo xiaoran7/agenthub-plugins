@@ -5,6 +5,7 @@
 ### Added & Changed
 
 - `kimi_cli`: verify the timeout cancellation log after the next prompt completes instead of reading the fixture's JSON file during an in-progress write.
+- **`gitleaks` (`plugins/gitleaks`)**：为明确允许的本地目录提供只读工作树和暂存区扫描，只展示脱敏元数据。隔离外部 Git 路径，拒绝扫描模式错配、远端路径与符号链接；取消、超时和宿主关闭时回收扫描进程。
 
 - `cline_cli`: cap probe and RPC timeouts, force-stop probes and stalled control processes even when they ignore SIGTERM, and retry with a fresh process. Bound stderr diagnostics to 4 KiB and report categories, not raw stderr. A prompt timeout sends a native-session cancellation request.
 - Share Runner manifest checks across the registry, adapter contract and auditor. Reject unsafe environment overrides, malformed arguments and unknown v1 capabilities. Tools and gateways must explicitly disable launch and resume.

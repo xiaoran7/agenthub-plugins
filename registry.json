@@ -661,6 +661,68 @@
       ]
     },
     {
+      "id": "gitleaks",
+      "name": "Gitleaks",
+      "display_name": "Gitleaks Secret Scanner",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only Gitleaks tool plugin for bounded working-tree and staged Git secret scans per allowlisted local directory with redacted metadata-only summaries",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/gitleaks",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "gitleaks_",
+      "icon": "icon.svg",
+      "aliases": [
+        "gitleaks-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "gitleaks"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/gitleaks/adapter.mjs",
+          "sha256": "a5ded81cb3a264628ec42973494ca8ac40137e31a1c1834633754ad82ec8d1f3",
+          "size": 11300
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/gitleaks/icon.svg",
+          "sha256": "e5fd344feb405c00fbc3730c2bd09359273eadea1ce65a4d378eb45bc4cf314a",
+          "size": 564
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/gitleaks/plugin.json",
+          "sha256": "3c6a7d45dd2879955c01c30b35e6965273aa90f407c8639d350bcc1918c0d7ba",
+          "size": 910
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/gitleaks/support.mjs",
+          "sha256": "58c24a763277f5c111fa2e12513336cd2d10f176b3e9ba0a0afa16a022243b33",
+          "size": 24932
+        }
+      ]
+    },
+    {
       "id": "goose",
       "name": "Goose",
       "display_name": "Goose Agent",

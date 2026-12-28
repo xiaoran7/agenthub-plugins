@@ -9509,6 +9509,7 @@ rl.on("line", async (line) => {
   console.log("PASS: ccs ACP plugin isolated fake-CLI tests");
   await (await import("./validate-cc-switch.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-fast-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-gitleaks.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }
