@@ -7,7 +7,7 @@ import {
   toNativeId,
   isValidNativeSessionId,
   resolveSpawnSpec,
-  discoverVibeBinary,
+  inspectVibeBinary,
   listModels,
   discoverSessions,
   loadHistory,
@@ -17,13 +17,110 @@ import {
   unregisterPromptTurn,
   forceKillChild,
 } from "./support.mjs";
-export { isValidNativeSessionId, resolveSpawnSpec } from "./support.mjs";
+export { isValidNativeSessionId, resolveSpawnSpec, inspectVibeBinary } from "./support.mjs";
 
 
 const PLUGIN_NAME = "agenthub-mistral-vibe-acp";
 const PLUGIN_VERSION = "1.0.0";
 const REAP_TIMEOUT_MS = 1500;
-const PROBE_TIMEOUT_MS = 2500;
+const STDERR_CAPTURE_LIMIT = 4096;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!/^\d+$/.test(raw)) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
+
+function classifyVibeExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'vibe-acp --version' locally to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|mistral_api_key|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Check your MISTRAL_API_KEY or run 'vibe-acp' in a terminal to refresh your credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'vibe-acp --version' locally to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found|modulenotfounderror)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Mistral Vibe is installed properly or update VIBE_ACP_BIN.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'vibe-acp' locally to inspect diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'vibe-acp --version' locally to inspect diagnostics and check your installation or authentication.",
+  };
+}
+
+function formatVibeExitReason(code, signal, stderrText) {
+  if (signal) {
+    const { category, hint } = classifyVibeExitDiagnostics(code, signal, stderrText);
+    return `vibe-acp terminated unexpectedly (category=process_signal, signal=${signal}, ${category}). ${hint}`;
+  }
+  if (code !== null && code !== 0) {
+    const { category, hint } = classifyVibeExitDiagnostics(code, null, stderrText);
+    return `vibe-acp exited unexpectedly (category=process_exit, code=${code}, ${category}). ${hint}`;
+  }
+  return `vibe-acp closed unexpectedly (category=process_closed, code=${code ?? "null"}). Retry or check local vibe-acp configuration.`;
+}
 
 function writeOut(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
@@ -63,11 +160,13 @@ function cancelSession(nativeId, params) {
 }
 
 function resetChildState(proc, reason) {
-  if (childProc !== proc) return;
-  for (const [, p] of childPending.entries()) {
+  for (const [reqId, p] of childPending.entries()) {
+    if (p.proc !== proc) continue;
+    childPending.delete(reqId);
+    clearTimeout(p.timer);
     p.reject(new Error(reason));
   }
-  childPending.clear();
+  if (childProc !== proc) return;
   hostPermissions.clear();
   sessionModels.clear();
   childProc = null;
@@ -79,9 +178,9 @@ function ensureVibeChild(cwd) {
   if (childProc && !childProc.killed && childProc.exitCode === null && childProc.signalCode === null) {
     return childProc;
   }
-  const bin = discoverVibeBinary();
+  const { binary: bin, error: inspectError } = inspectVibeBinary();
   if (!bin) {
-    throw new Error("vibe-acp 未在 VIBE_ACP_BIN、PATH、~/.local/bin 或 ~/.vibe/bin 中找到");
+    throw new Error(inspectError);
   }
   const spec = resolveSpawnSpec(bin, []);
   const proc = spawn(spec.command, spec.args, {
@@ -93,8 +192,9 @@ function ensureVibeChild(cwd) {
   childInitialized = false;
   childInitPromise = null;
 
+  const stderrCollector = createStderrCollector();
   if (proc.stderr) {
-    proc.stderr.resume();
+    proc.stderr.on("data", (chunk) => stderrCollector.append(chunk));
   }
   if (proc.stdin) {
     proc.stdin.on("error", () => {
@@ -102,8 +202,11 @@ function ensureVibeChild(cwd) {
     });
   }
 
+  let closed = false;
+
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
+    if (childProc !== proc) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -117,6 +220,7 @@ function ensureVibeChild(cwd) {
       const pending = childPending.get(String(msg.id));
       if (pending) {
         childPending.delete(String(msg.id));
+        clearTimeout(pending.timer);
         if (msg.error) {
           const err = new Error(msg.error.message || "vibe_acp_error");
           if (typeof msg.error.code === "number") err.rpcCode = msg.error.code;
@@ -150,6 +254,8 @@ function ensureVibeChild(cwd) {
   });
 
   proc.on("error", (err) => {
+    if (closed) return;
+    closed = true;
     const errCode =
       err && typeof err === "object" && "code" in err && err.code
         ? String(err.code)
@@ -160,13 +266,10 @@ function ensureVibeChild(cwd) {
     );
   });
 
-  proc.on("exit", (code, signal) => {
-    const reason = signal
-      ? `vibe-acp terminated unexpectedly (category=process_signal, signal=${signal}). Check local vibe-acp health and retry.`
-      : code !== null && code !== 0
-        ? `vibe-acp exited unexpectedly (category=process_exit, code=${code}). Run 'vibe-acp --version' locally to inspect diagnostics.`
-        : `vibe-acp closed unexpectedly (category=process_closed, code=${code ?? "null"}). Retry or check local vibe-acp configuration.`;
-    resetChildState(proc, reason);
+  proc.on("close", (code, signal) => {
+    if (closed) return;
+    closed = true;
+    resetChildState(proc, formatVibeExitReason(code, signal, stderrCollector.getText()));
   });
 
   return proc;
@@ -175,12 +278,40 @@ function ensureVibeChild(cwd) {
 function childRequest(method, params, cwd) {
   const proc = ensureVibeChild(cwd);
   const id = childNextId++;
+  const timeoutMs =
+    method === "session/prompt"
+      ? resolveTimeoutMs("VIBE_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS)
+      : resolveTimeoutMs("VIBE_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
   return new Promise((resolve, reject) => {
-    childPending.set(String(id), { resolve, reject });
+    const timer = setTimeout(() => {
+      const pending = childPending.get(String(id));
+      if (!pending) return;
+      childPending.delete(String(id));
+      const timeoutMsg = `vibe-acp request '${method}' timed out after ${formatDuration(timeoutMs)}. Run 'vibe-acp --version' locally to verify responsiveness.`;
+      if (method === "session/prompt" && params?.sessionId && !proc.killed && proc.stdin && !proc.stdin.destroyed) {
+        try {
+          proc.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/cancel",
+              params: { sessionId: params.sessionId },
+            }) + "\n",
+          );
+        } catch {
+          // ignore
+        }
+      } else if (!childInitialized && childProc === proc) {
+        forceKillChild(proc);
+        resetChildState(proc, timeoutMsg);
+      }
+      reject(new Error(timeoutMsg));
+    }, timeoutMs);
+    childPending.set(String(id), { resolve, reject, timer, proc });
     try {
       proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     } catch (err) {
       childPending.delete(String(id));
+      clearTimeout(timer);
       reject(err);
     }
   });
@@ -297,16 +428,17 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const bin = discoverVibeBinary();
+        const { binary: bin, error: inspectError } = inspectVibeBinary();
         if (!bin) {
           sendResult(id, {
             available: false,
             binary_path: null,
             version: null,
-            error: "vibe-acp 未在 VIBE_ACP_BIN、PATH、~/.local/bin 或 ~/.vibe/bin 中找到",
+            error: inspectError,
           });
           break;
         }
+        const probeTimeoutMs = resolveTimeoutMs("VIBE_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
         let version = null;
         let error = null;
         let available = false;
@@ -314,7 +446,9 @@ async function handleRequest(msg) {
           const probeSpec = resolveSpawnSpec(bin, ["--version"]);
           const out = spawnSync(probeSpec.command, probeSpec.args, {
             encoding: "utf8",
-            timeout: PROBE_TIMEOUT_MS,
+            timeout: probeTimeoutMs,
+            killSignal: "SIGKILL",
+            maxBuffer: 1024 * 1024,
             ...probeSpec.options,
           });
           if (out.error) {
@@ -322,18 +456,29 @@ async function handleRequest(msg) {
               typeof out.error === "object" && "code" in out.error && out.error.code
                 ? String(out.error.code)
                 : "unknown";
-            error =
-              errCode === "ETIMEDOUT"
-                ? "vibe-acp --version timed out (category=probe_timeout). Verify vibe-acp responsiveness locally."
-                : `vibe-acp --version failed to execute (category=probe_spawn_error, code=${errCode}). Verify VIBE_ACP_BIN or PATH configuration.`;
+            if (errCode === "ETIMEDOUT") {
+              error = `vibe-acp --version timed out after ${formatDuration(probeTimeoutMs)} (category=probe_timeout). Verify vibe-acp responsiveness locally.`;
+            } else if (errCode === "EACCES" || errCode === "EPERM") {
+              error = `vibe-acp --version failed to execute (category=probe_spawn_error, code=${errCode}, permission error). Ensure the binary is executable (chmod +x) or update VIBE_ACP_BIN.`;
+            } else if (errCode === "ENOENT") {
+              error = "vibe-acp --version failed to execute (category=probe_spawn_error, code=ENOENT, missing binary or dependency). Verify VIBE_ACP_BIN or PATH configuration.";
+            } else if (errCode === "ENOEXEC") {
+              error = "vibe-acp --version failed to execute (category=probe_spawn_error, code=ENOEXEC, invalid executable). Verify VIBE_ACP_BIN points to a runnable executable.";
+            } else {
+              error = `vibe-acp --version failed to execute (category=probe_spawn_error, code=${errCode}). Verify VIBE_ACP_BIN or PATH configuration.`;
+            }
           } else if (out.status === 0) {
             available = true;
             const rawVer = (out.stdout || "").trim();
             version = rawVer ? rawVer.split(/\r?\n/)[0].trim().slice(0, 80) : null;
           } else if (out.signal) {
-            error = `vibe-acp --version terminated by signal (category=probe_signal, signal=${out.signal}). Run 'vibe-acp --version' locally to inspect diagnostics.`;
+            const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+            const { category, hint } = classifyVibeExitDiagnostics(out.status, out.signal, stderrText);
+            error = `vibe-acp --version terminated by signal (category=probe_signal, signal=${out.signal}, ${category}). ${hint}`;
           } else {
-            error = `vibe-acp --version failed (category=probe_exit, code=${out.status ?? "unknown"}). Run 'vibe-acp --version' locally to inspect diagnostics.`;
+            const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+            const { category, hint } = classifyVibeExitDiagnostics(out.status, null, stderrText);
+            error = `vibe-acp --version failed (category=probe_exit, code=${out.status ?? "unknown"}, ${category}). ${hint}`;
           }
         } catch (err) {
           const errCode =

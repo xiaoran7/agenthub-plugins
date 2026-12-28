@@ -39,7 +39,9 @@ Zero-dependency ACP (Agent Client Protocol) stdio adapter for [Pi Coding Agent (
 | `PI_CODING_AGENT_SESSION_DIR` | `<PI_CODING_AGENT_DIR>/sessions` | Override for the JSONL v3 session root directory; also passed to `pi --mode rpc` as `--session-dir` when set. |
 | `PI_PROBE_TIMEOUT_MS` | `2500` | Timeout in milliseconds for `pi --version` binary probing (`agenthub/probe`). Must be a positive integer (`<= 2147483647`); empty, non-numeric, zero, or negative values fall back to `2500`. |
 | `PI_RPC_REQUEST_TIMEOUT_MS` | `15000` | Timeout in milliseconds for individual Pi RPC control commands (`get_state`, `get_available_models`, `set_model`, `switch_session`, `prompt` ack, `abort_retry`, `abort`). Invalid values fall back to `15000`. |
-| `PI_PROMPT_TIMEOUT_MS` | `600000` | Overall turn timeout in milliseconds for `session/prompt`. When exceeded, the adapter sends `abort_retry` (if retrying) and `abort` to the child process and rejects the turn cleanly. Invalid values fall back to `600000`. |
+| `PI_PROMPT_TIMEOUT_MS` | `600000` | Overall turn timeout in milliseconds for `session/prompt`. The adapter aborts the turn, retires that client and ignores late output. The next turn reconnects to the saved Pi session file if available. Invalid values fall back to `600000`. |
+
+A timeout while reading `get_state` fails session creation instead of reporting a generated session ID for an unresponsive CLI.
 
 When neither `PI_BINARY` nor `PI_CODING_AGENT_BINARY` is set, binary discovery checks `~/.local/bin/pi` (and `.exe`/`.cmd`), `~/AppData/Roaming/npm/pi.cmd`, and `PATH`. On Windows, `.cmd`/`.bat` npm shims are resolved directly to `node <entrypoint>` via `resolveSpawnSpec` with metacharacter guards on shell fallback.
 

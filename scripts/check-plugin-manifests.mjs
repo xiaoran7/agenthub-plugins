@@ -5,36 +5,26 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import {
+  ALLOWED_CATEGORIES,
+  CAPABILITY_KEYS,
+  ENV_KEY_RE,
+  PLUGIN_ID_RE,
+  RESERVED_IDENTIFIER_PREFIXES,
+  RESERVED_NATIVE_AGENT_IDS,
+  SEMVER_RE,
+  isForbiddenNodeArg,
+  isForbiddenRuntimeEnvKey,
+  isReservedNativeAgent,
+} from "./registry-contract.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RPC_TIMEOUT_MS = 5000;
-const PLUGIN_ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
-
-const RESERVED_NATIVE_AGENTS = new Set([
-  "antigravity", "codex", "claude_desktop", "claude_code", "claude", "deepseek_harness", "acp",
-]);
-const RESERVED_TOKEN_PREFIXES = ["codex", "claude_", "antigravity_", "acp_", "deepseek_harness"];
-
-const FORBIDDEN_ENV_KEYS = new Set([
-  "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
-  "PATH", "PATHEXT", "COMSPEC", "SHELL", "IFS", "BASH_ENV", "ENV",
-  "PYTHONSTARTUP", "PYTHONPATH", "RUBYOPT", "PERL5OPT",
-]);
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ISOLATED_ENV_KEYS = new Set([
   "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
   "TMPDIR", "TMP", "TEMP", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
 ]);
 
-const FORBIDDEN_NODE_FLAGS = new Set([
-  "-e", "--eval", "-p", "--print", "-r", "--require",
-  "--import", "--loader", "--experimental-loader", "--experimental-vm-modules",
-]);
-const FORBIDDEN_NODE_FLAG_PREFIXES = [
-  "--eval=", "--print=", "--require=", "--import=", "--loader=", "--experimental-loader=",
-];
-
-const CAPABILITY_KEYS = ["discover", "launch", "resume", "models", "history", "approvals"];
 const CAPABILITY_RPC_MAP = [
   ["discover", "agenthub/discover", () => ({})],
   ["models", "agenthub/models", () => ({})],
@@ -42,7 +32,6 @@ const CAPABILITY_RPC_MAP = [
 ];
 
 const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-const isReservedNativeAgent = (v) => RESERVED_NATIVE_AGENTS.has(String(v || "").trim().toLowerCase());
 const addError = (errors, file, field, reason, hint) => {
   errors.push(`${file}:${field} - ${reason}. Fix: ${hint}`);
 };
@@ -74,12 +63,6 @@ function validateRelativePath(rel) {
   return null;
 }
 
-function isForbiddenNodeArg(arg) {
-  if (typeof arg !== "string") return false;
-  const trimmed = arg.trim();
-  return FORBIDDEN_NODE_FLAGS.has(trimmed) || FORBIDDEN_NODE_FLAG_PREFIXES.some((p) => trimmed.startsWith(p));
-}
-
 function isInsideDir(realBaseDir, realTargetPath) {
   const rel = path.relative(realBaseDir, realTargetPath);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -96,7 +79,7 @@ function validateIdentifierToken(value) {
   if (
     isReservedNativeAgent(lower) ||
     isReservedNativeAgent(bare) ||
-    RESERVED_TOKEN_PREFIXES.some((prefix) => lower.startsWith(prefix))
+    RESERVED_IDENTIFIER_PREFIXES.some((prefix) => lower.startsWith(prefix))
   ) {
     return `Reserved native agent token "${trimmed}"`;
   }
@@ -242,7 +225,7 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
       addError(errors, manifestDisplay, "id", `Invalid plugin id "${manifest.id}" (must match /^[a-z][a-z0-9_-]{1,63}$/)`, "Use 2-64 lowercase ASCII letters, digits, underscores, or hyphens starting with a letter");
     }
     if (isReservedNativeAgent(manifest.id)) {
-      addError(errors, manifestDisplay, "id", `Plugin id "${manifest.id}" is a reserved AgentHub native agent ID`, `Choose a non-reserved id (reserved: ${[...RESERVED_NATIVE_AGENTS].join(", ")})`);
+      addError(errors, manifestDisplay, "id", `Plugin id "${manifest.id}" is a reserved AgentHub native agent ID`, `Choose a non-reserved id (reserved: ${RESERVED_NATIVE_AGENT_IDS.join(", ")})`);
     }
   }
 
@@ -251,6 +234,30 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
   }
   if (typeof manifest.version !== "string" || !manifest.version.trim()) {
     addError(errors, manifestDisplay, "version", "Missing or empty plugin version", 'Provide a semantic version string such as "1.0.0"');
+  } else if (!SEMVER_RE.test(manifest.version)) {
+    addError(errors, manifestDisplay, "version", `Invalid SemVer plugin version "${manifest.version}"`, 'Provide a strict SemVer string such as "1.0.0"');
+  }
+  if (manifest.category !== undefined) {
+    if (typeof manifest.category !== "string" || !ALLOWED_CATEGORIES.includes(manifest.category)) {
+      addError(
+        errors,
+        manifestDisplay,
+        "category",
+        `Invalid category "${manifest.category}" (allowed: ${ALLOWED_CATEGORIES.join(", ")})`,
+        `Set "category" to one of: ${ALLOWED_CATEGORIES.map((c) => `"${c}"`).join(", ")}`
+      );
+    }
+  }
+  if (manifest.min_runner_version !== undefined) {
+    if (typeof manifest.min_runner_version !== "string" || !SEMVER_RE.test(manifest.min_runner_version)) {
+      addError(
+        errors,
+        manifestDisplay,
+        "min_runner_version",
+        `Invalid SemVer min_runner_version "${manifest.min_runner_version}"`,
+        'Provide a strict SemVer string such as "2.8.0" (or omit min_runner_version)'
+      );
+    }
   }
 
   if (manifest.session_prefix !== undefined && manifest.session_prefix !== null) {
@@ -319,7 +326,7 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
           if (!ENV_KEY_RE.test(key)) {
             addError(errors, manifestDisplay, `runtime.env.${key}`, `Invalid runtime.env key "${key}" (must match /^[A-Za-z_][A-Za-z0-9_]*$/)`, `Rename or remove "${key}" in runtime.env`);
             canProbeRpc = false;
-          } else if (FORBIDDEN_ENV_KEYS.has(key.toUpperCase())) {
+          } else if (isForbiddenRuntimeEnvKey(key)) {
             addError(errors, manifestDisplay, `runtime.env.${key}`, `Forbidden runtime.env key "${key}" rejected by AgentHub Runner`, `Remove "${key}" from runtime.env`);
             canProbeRpc = false;
           }
@@ -344,8 +351,8 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
       }
 
       rt.args.forEach((arg, idx) => {
-        if (typeof arg !== "string") {
-          addError(errors, manifestDisplay, `runtime.args[${idx}]`, "Runtime argument must be a string", "Ensure all elements in runtime.args are strings");
+        if (typeof arg !== "string" || arg.includes("\0")) {
+          addError(errors, manifestDisplay, `runtime.args[${idx}]`, "Runtime argument must be a NUL-free string", "Ensure runtime.args contains only NUL-free strings");
           canProbeRpc = false;
         } else if (isForbiddenNodeArg(arg)) {
           addError(errors, manifestDisplay, `runtime.args[${idx}]`, `Forbidden Node.js runtime flag "${arg}" rejected by AgentHub Runner`, `Remove "${arg}" from runtime.args`);
@@ -359,6 +366,17 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
     if (!isPlainObject(manifest.capabilities)) {
       addError(errors, manifestDisplay, "capabilities", "capabilities must be a JSON object of boolean flags", 'Define "capabilities" as an object with boolean properties');
     } else {
+      for (const key of Object.keys(manifest.capabilities)) {
+        if (!CAPABILITY_KEYS.includes(key)) {
+          addError(
+            errors,
+            manifestDisplay,
+            `capabilities.${key}`,
+            `Unknown capability key "${key}" rejected by AgentHub Runner`,
+            `Remove "${key}" from capabilities (allowed keys: ${CAPABILITY_KEYS.join(", ")})`
+          );
+        }
+      }
       for (const key of CAPABILITY_KEYS) {
         if (!Object.prototype.hasOwnProperty.call(manifest.capabilities, key)) continue;
         const val = manifest.capabilities[key];
@@ -375,6 +393,14 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
     }
   }
 
+  if (manifest.category === "tool" || manifest.category === "gateway") {
+    for (const key of ["launch", "resume"]) {
+      if (manifest.capabilities?.[key] !== false) {
+        addError(errors, manifestDisplay, `capabilities.${key}`, `Invalid ${manifest.category} capability`, `Set capabilities.${key} explicitly to false`);
+        canProbeRpc = false;
+      }
+    }
+  }
   return { manifest, canProbeRpc };
 }
 
@@ -396,7 +422,7 @@ function buildIsolatedAuditEnv(tmpHome, manifestEnv) {
     for (const [key, value] of Object.entries(manifestEnv)) {
       if (!ENV_KEY_RE.test(key)) continue;
       const upper = key.toUpperCase();
-      if (FORBIDDEN_ENV_KEYS.has(upper) || ISOLATED_ENV_KEYS.has(upper)) continue;
+      if (isForbiddenRuntimeEnvKey(key) || ISOLATED_ENV_KEYS.has(upper)) continue;
       if (typeof value !== "string" || value.includes("\0")) continue;
       env[key] = value;
     }
@@ -947,6 +973,67 @@ async function runSelfTest() {
     writeFixturePlugin(capOmittedDir, mCapOmitted);
     const capOmittedRes = await auditSinglePluginDir(capOmittedDir, tmpRoot);
     expect("cap-omitted-allowed", capOmittedRes.errors.length === 0, capOmittedRes.errors.join("; "));
+
+    for (const category of ["tool", "gateway"]) {
+      const dir = path.join(tmpRoot, `bad-${category}`);
+      writeFixturePlugin(dir, baseManifest({ category, capabilities: { launch: true } }));
+      const { errors } = await auditSinglePluginDir(dir, tmpRoot);
+      for (const key of ["launch", "resume"]) {
+        expect(`${category}-${key}`, hasDiag(errors, `plugin.json:capabilities.${key}`), errors.join("; "));
+      }
+    }
+
+    // 4c. Runner parity: AGENTHUB_* env keys, TLS & proxy env keys, unknown capabilities, invalid category, non-SemVer version & min_runner_version
+    const runnerParityDir = path.join(tmpRoot, "runner-parity-bad-plugin");
+    const mRunnerParity = baseManifest({
+      id: "runner_parity_bad",
+      session_prefix: "rparity_",
+      version: "1.0",
+      min_runner_version: "2.8",
+      category: "custom",
+      runtime: {
+        protocol: "acp",
+        command: "node",
+        args: ["adapter.mjs"],
+        env: {
+          AGENTHUB_ALLOW_NATIVE_PLUGINS: "1",
+          agenthub_token: "secret",
+          NODE_TLS_REJECT_UNAUTHORIZED: "0",
+          NODE_EXTRA_CA_CERTS: "/tmp/ca.pem",
+          SSL_CERT_FILE: "/tmp/cert.pem",
+          SSL_CERT_DIR: "/tmp/certs",
+          HTTP_PROXY: "http://127.0.0.1:8080",
+          https_proxy: "http://127.0.0.1:8443",
+          ALL_PROXY: "socks5://127.0.0.1:1080",
+          NO_PROXY: "localhost",
+        },
+      },
+      capabilities: {
+        discover: true,
+        launch: true,
+        resume: true,
+        models: true,
+        history: true,
+        approvals: false,
+        streaming: true,
+      },
+    });
+    writeFixturePlugin(runnerParityDir, mRunnerParity);
+    const runnerParityRes = await auditSinglePluginDir(runnerParityDir, tmpRoot);
+    expect("runner-parity-version-semver", hasDiag(runnerParityRes.errors, "plugin.json:version"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-min-runner-semver", hasDiag(runnerParityRes.errors, "plugin.json:min_runner_version"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-category", hasDiag(runnerParityRes.errors, "plugin.json:category"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-unknown-cap", hasDiag(runnerParityRes.errors, "plugin.json:capabilities.streaming"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-agenthub-upper", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.AGENTHUB_ALLOW_NATIVE_PLUGINS"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-agenthub-lower", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.agenthub_token"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-tls-reject", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.NODE_TLS_REJECT_UNAUTHORIZED"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-tls-ca", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.NODE_EXTRA_CA_CERTS"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-ssl-file", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.SSL_CERT_FILE"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-ssl-dir", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.SSL_CERT_DIR"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-http-proxy", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.HTTP_PROXY"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-https-proxy", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.https_proxy"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-all-proxy", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.ALL_PROXY"), runnerParityRes.errors.join("; "));
+    expect("runner-parity-env-no-proxy", hasDiag(runnerParityRes.errors, "plugin.json:runtime.env.NO_PROXY"), runnerParityRes.errors.join("; "));
 
     // 5. Defect Class 5: Live stdio capability-to-RPC mismatch & -32601
     const rpcDir = path.join(tmpRoot, "rpc-bad-plugin");

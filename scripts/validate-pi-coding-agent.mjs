@@ -396,6 +396,7 @@ const handleLine = (raw) => {
   logEvent({ kind: "cmd", type: cmd.type, cmd });
 
   if (cmd.type === "get_state") {
+    if (process.env.FAKE_PI_HANG_STATE) return;
     emit({ type: "response", id: cmd.id, command: "get_state", success: true, data: { sessionId, sessionFile } });
     return;
   }
@@ -483,6 +484,7 @@ const handleLine = (raw) => {
     }
     if (message.includes("__HANG_PROMPT__")) {
       emit({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } });
+      waitingAbort = () => emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "stale-timeout-output" } });
       return;
     }
     if (message.includes("__HANDLED__")) {
@@ -1134,7 +1136,7 @@ process.stdin.on("data", (chunk) => {
     PI_CODING_AGENT_DIR: piAgentDir,
     PI_BINARY: fakePiBin,
     FAKE_PI_LOG_FILE: piTimeoutLog,
-    PI_PROMPT_TIMEOUT_MS: "200",
+    PI_PROMPT_TIMEOUT_MS: "750",
   });
   try {
     const timeoutSess = await piTimeoutClient.rpc("session/new", { cwd: piWorkDir });
@@ -1144,7 +1146,13 @@ process.stdin.on("data", (chunk) => {
     });
     assert.equal(timeoutResp.error?.code, -32000);
     assert.match(timeoutResp.error?.message || "", /timed out/i);
-    await new Promise((r) => setTimeout(r, 60));
+    const next = await piTimeoutClient.rpc("session/prompt", {
+      sessionId: timeoutSess.sessionId,
+      prompt: [{ text: "after-timeout" }],
+    });
+    assert.equal(next.stopReason, "end_turn");
+    assert.ok(!JSON.stringify(piTimeoutClient.updates).includes("stale-timeout-output"));
+    assert.ok(JSON.stringify(piTimeoutClient.updates).includes("after-timeout"));
     const timeoutLogs = fs
       .readFileSync(piTimeoutLog, "utf8")
       .split("\n")
@@ -1154,9 +1162,20 @@ process.stdin.on("data", (chunk) => {
       timeoutLogs.some((e) => e.kind === "cmd" && e.type === "abort"),
       "Expected prompt timeout to send abort to Pi child process",
     );
+    assert.ok(timeoutLogs.some((event) => event.kind === "spawn" && event.args.includes("--session")));
   } finally {
     await piTimeoutClient.closeGracefully();
   }
 
+  const stalled = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), {
+    ...piLiveEnv, FAKE_PI_HANG_STATE: "1", PI_RPC_REQUEST_TIMEOUT_MS: "500",
+  });
+  try {
+    const response = await stalled.rpcRaw("session/new", { cwd: piWorkDir });
+    assert.equal(response.error?.code, -32000);
+    assert.match(response.error.message, /timeout waiting for get_state/);
+  } finally {
+    await stalled.closeGracefully();
+  }
   console.log("PASS: pi_coding_agent ACP plugin fixture test");
 }

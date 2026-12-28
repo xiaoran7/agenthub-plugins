@@ -152,6 +152,7 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
     stderrBuf: "",
     activeTurn: null,
     exited: false,
+    closing: null,
     sendCommand(type, payload = {}) {
       if (client.exited || child.exitCode !== null || child.signalCode !== null) {
         return Promise.reject(new Error("pi RPC child process is not running"));
@@ -175,8 +176,8 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
       });
     },
     close() {
-      activeClients.delete(client);
-      return terminateChildProcess(child);
+      client.closing ??= terminateChildProcess(child);
+      return client.closing;
     },
   };
 
@@ -240,6 +241,7 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
   client.failTurn = failTurn;
 
   const handleRpcEvent = (event) => {
+    if (client.closing) return;
     const type = event.type;
     const sid = client.nativeId;
 
@@ -449,7 +451,7 @@ function createPiRpcClient({ binary, cwd, extraArgs = [], extraEnv = {}, nativeI
 async function listModelsViaRpcOrFallback() {
   // 1. Try an existing live RPC client first if available.
   for (const client of activeClients) {
-    if (!client.exited && !client.activeTurn) {
+    if (!client.exited && !client.closing && !client.activeTurn) {
       try {
         const res = await client.sendCommand("get_available_models");
         if (res?.success && Array.isArray(res.data?.models)) {
@@ -503,7 +505,7 @@ async function ensureSessionClient(nativeId) {
     throw new Error("Invalid sessionId");
   }
   const st = sessionState.get(nativeId);
-  if (st?.client && !st.client.exited && st.client.child.exitCode === null && st.client.child.signalCode === null) {
+  if (st?.client && !st.client.closing && !st.client.exited && st.client.child.exitCode === null && st.client.child.signalCode === null) {
     return st.client;
   }
 
@@ -533,6 +535,7 @@ async function ensureSessionClient(nativeId) {
 
   if (st) {
     st.client = client;
+    st.appliedModel = null;
     if (sessionFile) st.sessionFile = sessionFile;
   } else {
     sessionState.set(nativeId, {
@@ -629,8 +632,7 @@ function runPiPrompt(nativeId, text, meta) {
     // Occupy the session synchronously before any async client spawn or model switch.
     st.activeTurn = turn;
 
-    turn.promptTimer = setTimeout(() => {
-      if (turn.settled) return;
+    const stopTimedOutClient = () => {
       const activeClient = turn.client || st.client;
       if (
         activeClient &&
@@ -644,6 +646,13 @@ function runPiPrompt(nativeId, text, meta) {
         }
         activeClient.sendCommand("abort").catch(() => {});
       }
+      if (st.client === activeClient) st.client = null;
+      if (activeClient) void activeClient.close();
+    };
+
+    turn.promptTimer = setTimeout(() => {
+      if (turn.settled) return;
+      stopTimedOutClient();
       rejectTurn(
         new Error(
           `Pi CLI prompt timed out after ${formatDuration(promptTimeoutMs)}. Retry the request or increase PI_PROMPT_TIMEOUT_MS.`,
@@ -703,6 +712,7 @@ function runPiPrompt(nativeId, text, meta) {
       }
     })().catch((err) => {
       if (turn.settled) return;
+      stopTimedOutClient();
       if (turn.cancelled) {
         finishTurn({ stopReason: "cancelled" });
         return;
@@ -808,8 +818,9 @@ async function handleRequest(msg) {
               sessionFile = stateRes.data.sessionFile;
             }
           }
-        } catch {
-          // Proceed with generated nativeId if get_state is unavailable
+        } catch (err) {
+          void client.close();
+          throw err;
         }
         client.nativeId = nativeId;
         sessionState.set(nativeId, {

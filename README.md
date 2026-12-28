@@ -124,8 +124,11 @@ For local validation, use Node.js 24 or newer (the ZCode adapter and validation 
 node scripts/check-syntax.mjs
 node scripts/check-hygiene.mjs
 node scripts/test-adapter-contract.mjs --dir examples/minimal-acp
-node scripts/build-registry.mjs
+node scripts/check-plugin-manifests.mjs
+node scripts/check-plugin-manifests.mjs --self-test
 node scripts/validate-plugins.mjs
+node scripts/build-registry.mjs
+git diff --exit-code registry.json
 ```
 
 `registry.json` lists each plugin's files with exact SHA-256 digests and byte lengths so `agenthub-runner` can download and verify every file atomically into `~/.agenthub/plugins/installed/<plugin_id>/`.
