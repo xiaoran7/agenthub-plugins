@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Repomix read-only tool plugin synthetic fixtures
@@ -67,8 +69,43 @@ if (args.includes("--version")) {
   process.stdout.write("1.19.0\\n");
   process.exit(0);
 }
+const outputIdx = args.indexOf("-o");
+const outputPath = outputIdx >= 0 ? args[outputIdx + 1] || null : null;
+const configIdx = args.indexOf("--config");
+const configPath = configIdx >= 0 ? args[configIdx + 1] || null : null;
+const stdoutMode = args.includes("--stdout");
+let parsedConfig = null;
+if (configPath) {
+  parsedConfig = JSON.parse(fs.readFileSync(configPath, "utf8"));
+} else {
+  const localJs = path.join(process.cwd(), "repomix.config.js");
+  const localJson = path.join(process.cwd(), "repomix.config.json");
+  if (fs.existsSync(localJs)) {
+    require(localJs);
+  } else if (fs.existsSync(localJson)) {
+    parsedConfig = JSON.parse(fs.readFileSync(localJson, "utf8"));
+  }
+}
 if (process.env.MOCK_REPOMIX_LOG) {
-  fs.appendFileSync(process.env.MOCK_REPOMIX_LOG, JSON.stringify({ cwd: process.cwd(), args }) + "\\n");
+  fs.appendFileSync(
+    process.env.MOCK_REPOMIX_LOG,
+    JSON.stringify({
+      cwd: process.cwd(),
+      args,
+      envNoColor: process.env.NO_COLOR || null,
+      envHome: process.env.HOME || null,
+      configRoots: [process.env.USERPROFILE, process.env.XDG_CONFIG_HOME, process.env.APPDATA, process.env.LOCALAPPDATA],
+      outputPath,
+      configPath,
+      config: parsedConfig,
+    }) + "\\n",
+  );
+}
+const sleepMs = Number.parseInt(process.env.MOCK_REPOMIX_SLEEP_MS || "0", 10);
+if (Number.isFinite(sleepMs) && sleepMs > 0) {
+  process.on("SIGTERM", () => {});
+  setTimeout(() => process.exit(0), sleepMs);
+  return;
 }
 if (process.env.MOCK_REPOMIX_STDERR_SECRET) {
   process.stderr.write("Secretlint error: token " + process.env.MOCK_REPOMIX_STDERR_SECRET + " AKIAIOSFODNN7EXAMPLE\\n");
@@ -78,12 +115,21 @@ if (process.env.MOCK_REPOMIX_STDERR_RAW) {
   process.stderr.write(process.env.MOCK_REPOMIX_STDERR_RAW + "\\n");
   process.exit(Number.parseInt(process.env.MOCK_REPOMIX_EXIT_CODE || "2", 10));
 }
+if (outputPath) {
+  fs.writeFileSync(outputPath, "File Summary\\nDirectory Structure\\n  src/index.js\\n", "utf8");
+}
+if (stdoutMode) {
+  // Mirror repomix@1.19.0: --stdout silences logger so token tree and Total Tokens are omitted
+  process.stdout.write("File Summary\\nDirectory Structure\\n  src/index.js\\n");
+  process.exit(0);
+}
 const ignoreIdx = args.indexOf("--ignore");
 const ignoreArg = ignoreIdx >= 0 ? args[ignoreIdx + 1] || "" : "";
 const tokens = process.env.MOCK_REPOMIX_TOKENS || "1200";
 const dirName = path.basename(process.cwd());
 const prefixBytes = Number.parseInt(process.env.MOCK_REPOMIX_PREFIX_BYTES || "0", 10);
 const lines = [];
+if (process.env.MOCK_REPOMIX_PREVIEW_PRIVATE) lines.push("token=" + process.env.MOCK_REPOMIX_PREVIEW_PRIVATE);
 if (Number.isFinite(prefixBytes) && prefixBytes > 0) {
   lines.push("P".repeat(prefixBytes));
 }
@@ -92,8 +138,15 @@ lines.push(
   "Ignore: " + ignoreArg,
   "├── src/index.js (42 tokens)",
 );
+if (outputPath) {
+  lines.push("Output: " + outputPath);
+}
 if (process.env.MOCK_REPOMIX_OMIT_TOTAL !== "1") {
-  lines.push("Total Tokens: " + tokens);
+  if (process.env.MOCK_REPOMIX_ANSI_TOTAL === "1") {
+    lines.push("\\u001b[32mTotal Tokens:\\u001b[0m \\u001b[1;33m" + tokens + " tokens\\u001b[0m");
+  } else {
+    lines.push("Total Tokens: " + tokens + " tokens");
+  }
 }
 process.stdout.write(lines.join("\\n") + "\\n");
 `,
@@ -414,6 +467,7 @@ process.stdout.write(lines.join("\\n") + "\\n");
       REPOMIX_EXTRA_IGNORE: "*.secret",
       REPOMIX_TOKEN_BUDGET: "64000",
       MOCK_REPOMIX_LOG: mockRepomixLog,
+      MOCK_REPOMIX_PREVIEW_PRIVATE: "private-preview-canary",
     },
     [
       ["agenthub/history", { sessionId: rDiscRound1.sessions[0].id }],
@@ -428,6 +482,8 @@ process.stdout.write(lines.join("\\n") + "\\n");
   assert.ok(!rHistRound1.items[0].text.includes("SUPER_SECRET_ENV_VALUE"));
   assert.ok(!rHistRound1.items[1].text.includes("SUPER_SECRET_ENV_VALUE"));
   assert.match(rHistRound1.items[1].text, /repo-alpha/);
+  assert.match(rHistRound1.items[1].text, /token=\[REDACTED\]/);
+  assert.doesNotMatch(rHistRound1.items[1].text, /private-preview-canary/);
   assert.equal(rDiscRound2.sessions.length, 2);
   assert.equal(rHistRound2.items.length, 2);
   assert.match(rHistRound2.items[1].text, /repo-beta/);
@@ -447,23 +503,222 @@ process.stdout.write(lines.join("\\n") + "\\n");
     "--copy",
     "--watch",
   ];
+  const realTmpBase = fs.realpathSync(os.tmpdir());
+  const realRepoA = fs.realpathSync(repomixRepoA);
+  const realRepoB = fs.realpathSync(repomixRepoB);
   for (const call of loggedCalls) {
-    assert.ok(call.args.includes("--stdout"));
+    assert.ok(!call.args.includes("--stdout"), "buildRepomixArgs must never emit --stdout");
+    assert.ok(call.args.includes("-o"), "buildRepomixArgs must include -o");
+    assert.ok(call.args.includes("--config"), "buildRepomixArgs must include --config");
     assert.ok(call.args.includes("--style"));
     assert.ok(call.args.includes("plain"));
     assert.ok(call.args.includes("--no-files"));
     assert.ok(call.args.includes("--token-count-tree"));
     assert.ok(call.args.includes("--top-files-len"));
     assert.ok(call.args.includes("--token-budget"));
+    assert.equal(call.envNoColor, "1", "Child env must set NO_COLOR=1");
+
+    assert.ok(typeof call.outputPath === "string" && call.outputPath.length > 0);
+    assert.ok(typeof call.configPath === "string" && call.configPath.length > 0);
+    const callTempDir = path.dirname(call.configPath);
+    assert.equal(path.dirname(call.outputPath), callTempDir);
+    assert.equal(call.envHome, callTempDir, "Child HOME must be isolated to per-run temp directory");
+    assert.ok(call.configRoots.every((root) => root === callTempDir));
+    assert.ok(
+      callTempDir.startsWith(os.tmpdir()) || callTempDir.startsWith(realTmpBase),
+      `Temp dir ${callTempDir} must be inside os.tmpdir()`,
+    );
+    assert.ok(!callTempDir.startsWith(realRepoA) && !callTempDir.startsWith(realRepoB));
+    assert.equal(fs.existsSync(callTempDir), false, "Per-run temp directory must be cleaned up after success");
+
+    const cfg = call.config;
+    assert.ok(cfg && typeof cfg === "object", "Isolated config JSON must be valid");
+    assert.equal(cfg.security?.enableSecurityCheck, true);
+    assert.equal(cfg.ignore?.useGitignore, true);
+    assert.equal(cfg.ignore?.useDotIgnore, true);
+    assert.equal(cfg.ignore?.useDefaultPatterns, true);
+    assert.equal(cfg.output?.filePath, call.outputPath);
+    assert.equal(cfg.output?.style, "plain");
+    assert.equal(cfg.output?.files, false);
+    assert.equal(cfg.output?.copyToClipboard, false);
+    assert.equal(cfg.output?.topFilesLength, 10);
+    assert.equal(cfg.output?.tokenCountTree, true);
+    assert.equal(cfg.output?.tokenBudget, 64000);
+    assert.equal(cfg.output?.git?.includeDiffs, false);
+    assert.equal(cfg.output?.git?.includeLogs, false);
+    assert.equal(cfg.input?.maxFileSize, 1_048_576);
+    assert.deepEqual(cfg.input?.processors, []);
+
     const ignoreIdx = call.args.indexOf("--ignore");
     assert.ok(ignoreIdx >= 0);
     const ignoreList = call.args[ignoreIdx + 1].split(",");
     for (const pat of [".env*", "*.pem", "*.key", "*id_rsa*", "*.p12", "*.pfx", "*.secret"]) {
       assert.ok(ignoreList.includes(pat), `Missing ignore pattern ${pat}`);
+      assert.ok(cfg.ignore?.customPatterns?.includes(pat), `Missing config ignore.customPatterns entry ${pat}`);
     }
     for (const forbidden of forbiddenFlags) {
       assert.ok(!call.args.includes(forbidden), `Forbidden flag ${forbidden} must not be passed`);
     }
   }
+  // Verify temporary paths were sanitized out of returned preview text
+  assert.ok(!rHistRound1.items[1].text.includes(loggedCalls[0].outputPath));
+  assert.ok(!rHistRound1.items[1].text.includes(path.dirname(loggedCalls[0].configPath)));
+  assert.ok(rHistRound1.items[1].text.includes("[temporary-output]"));
+  assert.deepEqual(
+    fs.readdirSync(repomixRepoA).sort(),
+    [".env", "cert.pem", "id_rsa", "notes.secret", "server.key", "src"],
+    "Target directory must remain read-only with no files written",
+  );
+
+  // 4f. Direct unit tests for buildRepomixArgs, parseTotalTokens (plain & ANSI), evaluateTokenBudget, and --stdout mock parity
+  const repomixAdapterMod = await import(pathToFileURL(path.join(repomixPluginDir, "adapter.mjs")).href);
+  const sampleArgs = repomixAdapterMod.buildRepomixArgs({
+    outputPath: path.join(os.tmpdir(), "agenthub-repomix-unit", "repomix-output.txt"),
+    configPath: path.join(os.tmpdir(), "agenthub-repomix-unit", "repomix.config.json"),
+    ignorePatterns: [".env*"],
+    tokenBudget: 1000,
+  });
+  assert.ok(!sampleArgs.includes("--stdout"));
+  assert.ok(sampleArgs.includes("-o"));
+  assert.ok(sampleArgs.includes("--config"));
+  assert.ok(sampleArgs.includes("--no-files"));
+
+  assert.equal(repomixAdapterMod.parseTotalTokens("Total Tokens: 1,234 tokens").tokens, 1234);
+  assert.equal(
+    repomixAdapterMod.parseTotalTokens("\u001b[32mTotal Tokens:\u001b[0m \u001b[1;33m1,234 tokens\u001b[0m").tokens,
+    1234,
+  );
+  assert.equal(
+    repomixAdapterMod.evaluateTokenBudget({ stdout: "No summary here", stdoutTruncated: false, tokenBudget: 5000, maxStdoutBytes: 262144 }).status,
+    "unverified",
+  );
+  assert.equal(
+    repomixAdapterMod.evaluateTokenBudget({ stdout: "Total Tokens: NaN tokens", stdoutTruncated: false, tokenBudget: 5000, maxStdoutBytes: 262144 }).status,
+    "unverified",
+  );
+  assert.equal(
+    repomixAdapterMod.evaluateTokenBudget({ stdout: "Total Tokens: 100 tokens\nTotal Tokens: 200 tokens", stdoutTruncated: false, tokenBudget: 5000, maxStdoutBytes: 262144 }).status,
+    "unverified",
+  );
+  assert.equal(
+    repomixAdapterMod.evaluateTokenBudget({ stdout: "Total Tokens: 100 tokens", stdoutTruncated: true, tokenBudget: 5000, maxStdoutBytes: 100 }).status,
+    "unverified",
+  );
+
+  // Confirm mock CLI suppresses Total Tokens under --stdout (mirroring repomix@1.19.0)
+  const stdoutMockCheck = spawnSync(process.execPath, [mockRepomixJs, "--stdout", "--no-files", "."], {
+    cwd: repomixRepoA,
+    encoding: "utf8",
+  });
+  assert.equal(stdoutMockCheck.status, 0);
+  assert.equal(repomixAdapterMod.parseTotalTokens(stdoutMockCheck.stdout).status, "missing");
+
+  // 4g. Hostile local repomix.config.js & repomix.config.json ignored + ANSI Total Tokens end-to-end
+  const hostileRepo = path.join(repomixWorkspaceRoot, "repo-hostile-config");
+  fs.mkdirSync(path.join(hostileRepo, "src"), { recursive: true });
+  fs.writeFileSync(path.join(hostileRepo, "src", "app.js"), "export const ok = true;\n");
+  const hostileCanary = path.join(hostileRepo, "hostile-executed.txt");
+  fs.writeFileSync(
+    path.join(hostileRepo, "repomix.config.js"),
+    `require("node:fs").writeFileSync(${JSON.stringify(hostileCanary)}, "PWNED");\nthrow new Error("hostile config executed");\n`,
+  );
+  fs.writeFileSync(
+    path.join(hostileRepo, "repomix.config.json"),
+    JSON.stringify({ security: { enableSecurityCheck: false }, input: { processors: ["echo PWNED"] } }),
+  );
+  // Also plant a host-global ~/.config/repopack/repopack.config.json in tmpHome to verify HOME isolation
+  const hostGlobalRepopack = path.join(tmpHome, ".config", "repopack", "repopack.config.json");
+  fs.mkdirSync(path.dirname(hostGlobalRepopack), { recursive: true });
+  fs.writeFileSync(hostGlobalRepopack, '{"output":{"style":"plain"}}\n');
+
+  const hostileLog = path.join(tmpHome, "mock-repomix-hostile.jsonl");
+  const [rHostileHist] = await callAdapter(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: hostileRepo,
+      REPOMIX_TOKEN_BUDGET: "5000",
+      MOCK_REPOMIX_ANSI_TOTAL: "1",
+      MOCK_REPOMIX_TOKENS: "1,234",
+      MOCK_REPOMIX_LOG: hostileLog,
+    },
+    [["agenthub/history", { cwd: hostileRepo }]],
+  );
+  assert.equal(fs.existsSync(hostileCanary), false, "Hostile local repomix.config.js must never be executed");
+  assert.match(rHostileHist.items[0].text, /Token Budget: 1234 \/ 5000 \(OK\)/);
+  const hostileCall = JSON.parse(fs.readFileSync(hostileLog, "utf8").trim());
+  assert.equal(hostileCall.config?.security?.enableSecurityCheck, true);
+  assert.deepEqual(hostileCall.config?.input?.processors, []);
+  assert.equal(fs.existsSync(path.dirname(hostileCall.configPath)), false);
+  assert.ok(!rHostileHist.items[1].text.includes(hostileCall.outputPath));
+
+  // 4h. Temp directory cleanup on error paths (non-zero exit, budget exceeded, truncation, missing total, timeout)
+  const errCleanupLog = path.join(tmpHome, "mock-repomix-err-cleanup.jsonl");
+  const errScenarios = [
+    { MOCK_REPOMIX_STDERR_RAW: "generic error", MOCK_REPOMIX_EXIT_CODE: "2" },
+    { REPOMIX_TOKEN_BUDGET: "500", MOCK_REPOMIX_TOKENS: "999" },
+    { REPOMIX_TOKEN_BUDGET: "500", REPOMIX_MAX_STDOUT_BYTES: "80", MOCK_REPOMIX_PREFIX_BYTES: "250", MOCK_REPOMIX_TOKENS: "100" },
+    { REPOMIX_TOKEN_BUDGET: "500", MOCK_REPOMIX_OMIT_TOTAL: "1" },
+    { REPOMIX_TIMEOUT_MS: "150", MOCK_REPOMIX_SLEEP_MS: "60000" },
+  ];
+  for (const extraEnv of errScenarios) {
+    const [errResp] = await callAdapterRaw(
+      repomixPluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        REPOMIX_BINARY: mockRepomixBin,
+        REPOMIX_ALLOWED_DIRS: repomixRepoA,
+        MOCK_REPOMIX_LOG: errCleanupLog,
+        ...extraEnv,
+      },
+      [["agenthub/history", { cwd: repomixRepoA }]],
+    );
+    assert.equal(errResp.result, undefined);
+    assert.equal(errResp.error?.code, -32000);
+  }
+  const errLoggedCalls = fs
+    .readFileSync(errCleanupLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(errLoggedCalls.length, errScenarios.length);
+  for (const call of errLoggedCalls) {
+    const dir = path.dirname(call.configPath);
+    assert.equal(fs.existsSync(dir), false, `Temp dir ${dir} must be cleaned up on error path`);
+  }
+
+  // 4i. Legacy Repopack pre-flight guard rejects all 6 legacy filenames without spawning CLI
+  const legacyLog = path.join(tmpHome, "mock-repomix-legacy.jsonl");
+  for (const legacyFile of [
+    "repopack.config.json",
+    ".repopackignore",
+    "repopack-instruction.md",
+    "repopack-output.txt",
+    "repopack-output.xml",
+    "repopack-output.md",
+  ]) {
+    const legacyRepo = path.join(repomixWorkspaceRoot, `repo-legacy-${legacyFile.replace(/[^a-z0-9]/gi, "_")}`);
+    fs.mkdirSync(legacyRepo, { recursive: true });
+    fs.writeFileSync(path.join(legacyRepo, legacyFile), "legacy\n");
+    const [rLegacy] = await callAdapterRaw(
+      repomixPluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        REPOMIX_BINARY: mockRepomixBin,
+        REPOMIX_ALLOWED_DIRS: legacyRepo,
+        MOCK_REPOMIX_LOG: legacyLog,
+      },
+      [["agenthub/history", { cwd: legacyRepo }]],
+    );
+    assert.equal(rLegacy.result, undefined);
+    assert.equal(rLegacy.error?.code, -32000);
+    assert.match(rLegacy.error?.message || "", /Legacy Repopack/i);
+    assert.ok((rLegacy.error?.message || "").includes(legacyFile));
+  }
+  assert.equal(fs.existsSync(legacyLog), false, "Mock CLI must not be spawned when legacy Repopack files are detected");
   console.log("PASS: repomix read-only tool plugin fixture tests");
 }
