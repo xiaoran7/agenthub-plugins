@@ -4642,6 +4642,478 @@ rl.on("line", (line) => {
   }
   console.log("PASS: dsh_acp cancel during delayed prompt preparation test");
 
+  // 5g. inspectDshBinary & agenthub/probe hardening (missing, directory, chmod 0644, exit 2, timeout, win32 X_OK skip)
+  const { inspectDshBinary } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/dsh-acp/adapter.mjs")).href
+  );
+  const dshHardeningDir = path.join(tmpHome, "dsh-hardening");
+  fs.mkdirSync(dshHardeningDir, { recursive: true });
+  const dshDirOverride = path.join(dshHardeningDir, "not-a-file");
+  fs.mkdirSync(dshDirOverride, { recursive: true });
+  const dshNonExecFile = path.join(dshHardeningDir, "dsh-nonexec");
+  fs.writeFileSync(dshNonExecFile, "#!/bin/sh\necho dsh 0.4.0-rc.1\n", "utf8");
+  if (process.platform !== "win32") {
+    fs.chmodSync(dshNonExecFile, 0o644);
+  }
+  const win32Inspect = inspectDshBinary({ DSH_BINARY: dshNonExecFile }, "win32");
+  assert.equal(win32Inspect.binary, dshNonExecFile);
+  assert.equal(win32Inspect.error, null);
+
+  const [dshDirProbe] = await callAdapterRaw(
+    dshPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, DSH_BINARY: dshDirOverride, PATH: "" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(dshDirProbe.result.available, false);
+  assert.equal(dshDirProbe.result.binary_path, null);
+  assert.match(dshDirProbe.result.error || "", /DSH_BINARY.*directory/i);
+
+  if (process.platform !== "win32") {
+    const [dshNonExecProbe] = await callAdapterRaw(
+      dshPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, DSH_BINARY: dshNonExecFile, PATH: "" },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(dshNonExecProbe.result.available, false);
+    assert.equal(dshNonExecProbe.result.binary_path, null);
+    assert.match(dshNonExecProbe.result.error || "", /DSH_BINARY.*non-executable/i);
+  }
+
+  const dshExit2Script = path.join(dshHardeningDir, "dsh-exit2.mjs");
+  fs.writeFileSync(
+    dshExit2Script,
+    'process.stderr.write("SECRET_PROBE_STDERR_MARKER_9911 Unauthorized: invalid DEEPSEEK_API_KEY\\n");\nprocess.exit(2);\n',
+    "utf8",
+  );
+  let dshExit2Bin;
+  if (process.platform === "win32") {
+    dshExit2Bin = path.join(dshHardeningDir, "dsh-exit2.cmd");
+    fs.writeFileSync(dshExit2Bin, `@ECHO off\r\n"${process.execPath}" "${dshExit2Script}" %*\r\n`);
+  } else {
+    dshExit2Bin = path.join(dshHardeningDir, "dsh-exit2");
+    fs.writeFileSync(dshExit2Bin, `#!/bin/sh\nexec "${process.execPath}" "${dshExit2Script}" "$@"\n`);
+    fs.chmodSync(dshExit2Bin, 0o755);
+  }
+  const [dshExit2Probe] = await callAdapterRaw(
+    dshPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, DSH_BINARY: dshExit2Bin, PATH: "" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(dshExit2Probe.result.available, false);
+  assert.equal(dshExit2Probe.result.binary_path, dshExit2Bin);
+  assert.equal(dshExit2Probe.result.version, null);
+  assert.match(dshExit2Probe.result.error || "", /category=probe_exit/);
+  assert.match(dshExit2Probe.result.error || "", /code=2/);
+  assert.match(dshExit2Probe.result.error || "", /authentication error/);
+  assert.ok(!(dshExit2Probe.result.error || "").includes("SECRET_PROBE_STDERR_MARKER_9911"));
+
+  const dshHangProbeScript = path.join(dshHardeningDir, "dsh-hang-probe.mjs");
+  fs.writeFileSync(
+    dshHangProbeScript,
+    'process.on("SIGTERM", () => {});\nsetInterval(() => {}, 60000);\n',
+    "utf8",
+  );
+  let dshHangProbeBin;
+  if (process.platform === "win32") {
+    dshHangProbeBin = path.join(dshHardeningDir, "dsh-hang-probe.cmd");
+    fs.writeFileSync(dshHangProbeBin, `@ECHO off\r\n"${process.execPath}" "${dshHangProbeScript}" %*\r\n`);
+  } else {
+    dshHangProbeBin = path.join(dshHardeningDir, "dsh-hang-probe");
+    fs.writeFileSync(dshHangProbeBin, `#!/bin/sh\nexec "${process.execPath}" "${dshHangProbeScript}" "$@"\n`);
+    fs.chmodSync(dshHangProbeBin, 0o755);
+  }
+  const [dshHangProbe] = await callAdapterRaw(
+    dshPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      DSH_BINARY: dshHangProbeBin,
+      DSH_PROBE_TIMEOUT_MS: "250",
+      PATH: "",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(dshHangProbe.result.available, false);
+  assert.equal(dshHangProbe.result.binary_path, dshHangProbeBin);
+  assert.equal(dshHangProbe.result.version, null);
+  assert.match(dshHangProbe.result.error || "", /category=probe_timeout/);
+  console.log("PASS: dsh_acp probe hardening & override diagnostics test");
+
+  // 5h. EACCES / spawn error recovery without crashing the adapter
+  if (process.platform !== "win32") {
+    const dshEaccesClient = createInteractiveAdapter(dshPluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      DSH_BINARY: dshNonExecFile,
+      PATH: "",
+    });
+    try {
+      const eaccesNew = await dshEaccesClient.rpc("session/new", {
+        cwd: "/tmp/dsh-workspace",
+        mcpServers: [],
+      });
+      assert.equal(eaccesNew.error?.code, -32000);
+      assert.match(eaccesNew.error?.message || "", /DSH_BINARY.*non-executable/i);
+      const stillAlive = await dshEaccesClient.rpc("initialize", { protocolVersion: 1 });
+      assert.equal(stillAlive.error, undefined);
+      assert.equal(stillAlive.result.agentInfo.version, "1.0.1");
+    } finally {
+      dshEaccesClient.close();
+    }
+
+    const dshBadInterpBin = path.join(dshHardeningDir, "dsh-bad-interp");
+    fs.writeFileSync(dshBadInterpBin, "#!/nonexistent-dsh-interp-xyz\n", "utf8");
+    fs.chmodSync(dshBadInterpBin, 0o755);
+    const dshSpawnErrClient = createInteractiveAdapter(dshPluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      DSH_BINARY: dshBadInterpBin,
+      PATH: "",
+    });
+    try {
+      const spawnErrNew = await dshSpawnErrClient.rpc("session/new", {
+        cwd: "/tmp/dsh-workspace",
+        mcpServers: [],
+      });
+      assert.equal(spawnErrNew.error?.code, -32000);
+      assert.match(spawnErrNew.error?.message || "", /category=spawn_error/);
+      const stillAlive2 = await dshSpawnErrClient.rpc("initialize", { protocolVersion: 1 });
+      assert.equal(stillAlive2.error, undefined);
+    } finally {
+      dshSpawnErrClient.close();
+    }
+  }
+  console.log("PASS: dsh_acp EACCES & spawn error recovery test");
+
+  // 5i. Sanitized auth & generic child exit diagnostics without raw stderr leakage
+  const dshExitDiagScript = path.join(dshHardeningDir, "dsh-exit-diag.mjs");
+  fs.writeFileSync(
+    dshExitDiagScript,
+    [
+      'const mode = process.env.FAKE_DSH_EXIT_MODE || "auth";',
+      'if (mode === "auth") {',
+      '  process.stderr.write("SECRET_AUTH_STDERR_7722 Unauthorized: invalid DEEPSEEK_API_KEY\\n");',
+      '  process.exit(1);',
+      '} else {',
+      '  process.stderr.write("SECRET_GENERIC_STDERR_8833 internal stack frame /tmp/private\\n");',
+      '  process.exit(17);',
+      '}',
+      '',
+    ].join("\n"),
+    "utf8",
+  );
+  let dshExitDiagBin;
+  if (process.platform === "win32") {
+    dshExitDiagBin = path.join(dshHardeningDir, "dsh-exit-diag.cmd");
+    fs.writeFileSync(dshExitDiagBin, `@ECHO off\r\n"${process.execPath}" "${dshExitDiagScript}" %*\r\n`);
+  } else {
+    dshExitDiagBin = path.join(dshHardeningDir, "dsh-exit-diag");
+    fs.writeFileSync(dshExitDiagBin, `#!/bin/sh\nexec "${process.execPath}" "${dshExitDiagScript}" "$@"\n`);
+    fs.chmodSync(dshExitDiagBin, 0o755);
+  }
+  const [dshAuthExitRes] = await callAdapterRaw(
+    dshPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      DSH_BINARY: dshExitDiagBin,
+      FAKE_DSH_EXIT_MODE: "auth",
+    },
+    [["session/new", { cwd: "/tmp/dsh-workspace", mcpServers: [] }]],
+  );
+  assert.equal(dshAuthExitRes.error?.code, -32000);
+  assert.match(dshAuthExitRes.error?.message || "", /category=process_exit/);
+  assert.match(dshAuthExitRes.error?.message || "", /code=1/);
+  assert.match(dshAuthExitRes.error?.message || "", /authentication error/);
+  assert.ok(!(dshAuthExitRes.error?.message || "").includes("dsh_acp_exited"));
+  assert.ok(!(dshAuthExitRes.error?.message || "").includes("SECRET_AUTH_STDERR_7722"));
+
+  const [dshGenericExitRes] = await callAdapterRaw(
+    dshPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      DSH_BINARY: dshExitDiagBin,
+      FAKE_DSH_EXIT_MODE: "generic",
+    },
+    [["session/new", { cwd: "/tmp/dsh-workspace", mcpServers: [] }]],
+  );
+  assert.equal(dshGenericExitRes.error?.code, -32000);
+  assert.match(dshGenericExitRes.error?.message || "", /category=process_exit/);
+  assert.match(dshGenericExitRes.error?.message || "", /code=17/);
+  assert.match(dshGenericExitRes.error?.message || "", /process exit error/);
+  assert.ok(!(dshGenericExitRes.error?.message || "").includes("dsh_acp_exited"));
+  assert.ok(!(dshGenericExitRes.error?.message || "").includes("SECRET_GENERIC_STDERR_8833"));
+  console.log("PASS: dsh_acp sanitized auth & generic exit diagnostics test");
+
+  // 5j. Control RPC timeout recovery (stalled initialize & stalled session/list)
+  const dshTimeoutCountFile = path.join(dshHardeningDir, "timeout-spawns.txt");
+  const dshTimeoutScript = path.join(dshHardeningDir, "dsh-timeout.mjs");
+  fs.writeFileSync(
+    dshTimeoutScript,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'process.on("SIGTERM", () => {});',
+      'const countFile = process.env.FAKE_DSH_SPAWN_COUNT_FILE;',
+      'const spawnNum = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8").trim() || "0") : 0) + 1;',
+      'fs.writeFileSync(countFile, String(spawnNum), "utf8");',
+      'const stallMethod = process.env.FAKE_DSH_STALL_METHOD || "initialize";',
+      'const logFile = process.env.FAKE_DSH_LOG;',
+      'function write(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }',
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed.startsWith("{")) return;',
+      '  const msg = JSON.parse(trimmed);',
+      '  if (msg.method === "session/cancel") {',
+      '    if (logFile) fs.appendFileSync(logFile, JSON.stringify({ type: "cancel", sessionId: msg.params?.sessionId }) + "\\n");',
+      '    return;',
+      '  }',
+      '  if (msg.method === stallMethod && spawnNum === 1) {',
+      '    return;',
+      '  }',
+      '  if (msg.method === "initialize") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "dsh-acp", version: "0.4.0-rc.1" } } });',
+      '  } else if (msg.method === "session/list") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessions: [{ sessionId: "sess_recovered_1", cwd: "/tmp/rec", title: "Recovered", updatedAt: "2026-12-21T10:00:00Z" }], nextCursor: null } });',
+      '  } else if (msg.method === "session/new") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess_timeout_1" } });',
+      '  }',
+      '});',
+      '',
+    ].join("\n"),
+    "utf8",
+  );
+  let dshTimeoutBin;
+  if (process.platform === "win32") {
+    dshTimeoutBin = path.join(dshHardeningDir, "dsh-timeout.cmd");
+    fs.writeFileSync(dshTimeoutBin, `@ECHO off\r\n"${process.execPath}" "${dshTimeoutScript}" %*\r\n`);
+  } else {
+    dshTimeoutBin = path.join(dshHardeningDir, "dsh-timeout");
+    fs.writeFileSync(dshTimeoutBin, `#!/bin/sh\nexec "${process.execPath}" "${dshTimeoutScript}" "$@"\n`);
+    fs.chmodSync(dshTimeoutBin, 0o755);
+  }
+
+  // Control timeout on initialize -> force-kill & recover on next call
+  fs.writeFileSync(dshTimeoutCountFile, "0", "utf8");
+  const dshInitTimeoutClient = createInteractiveAdapter(dshPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    DSH_BINARY: dshTimeoutBin,
+    DSH_REQUEST_TIMEOUT_MS: "250",
+    FAKE_DSH_SPAWN_COUNT_FILE: dshTimeoutCountFile,
+    FAKE_DSH_STALL_METHOD: "initialize",
+  });
+  try {
+    const firstTry = await dshInitTimeoutClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    assert.equal(firstTry.error?.code, -32000);
+    assert.match(firstTry.error?.message || "", /initialize.*timed out/);
+    assert.match(firstTry.error?.message || "", /category=rpc_timeout/);
+
+    const secondTry = await dshInitTimeoutClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    assert.equal(secondTry.error, undefined);
+    assert.equal(secondTry.result.sessionId, "dshacp_sess_timeout_1");
+    assert.equal(Number(fs.readFileSync(dshTimeoutCountFile, "utf8").trim()), 2);
+  } finally {
+    dshInitTimeoutClient.close();
+  }
+
+  // Control timeout on stalled session/list -> force-kill & recover on next call
+  fs.writeFileSync(dshTimeoutCountFile, "0", "utf8");
+  const dshCtrlTimeoutClient = createInteractiveAdapter(dshPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    DSH_BINARY: dshTimeoutBin,
+    DSH_REQUEST_TIMEOUT_MS: "250",
+    FAKE_DSH_SPAWN_COUNT_FILE: dshTimeoutCountFile,
+    FAKE_DSH_STALL_METHOD: "session/list",
+  });
+  try {
+    const firstDisc = await dshCtrlTimeoutClient.rpc("agenthub/discover", {});
+    assert.equal(firstDisc.error?.code, -32000);
+    assert.match(firstDisc.error?.message || "", /session\/list.*timed out/);
+    assert.match(firstDisc.error?.message || "", /category=rpc_timeout/);
+
+    const secondDisc = await dshCtrlTimeoutClient.rpc("agenthub/discover", {});
+    assert.equal(secondDisc.error, undefined);
+    assert.equal(secondDisc.result.sessions.length, 1);
+    assert.equal(secondDisc.result.sessions[0].id, "dshacp_sess_recovered_1");
+    assert.equal(Number(fs.readFileSync(dshTimeoutCountFile, "utf8").trim()), 2);
+  } finally {
+    dshCtrlTimeoutClient.close();
+  }
+  console.log("PASS: dsh_acp control RPC timeout & recovery test");
+
+  // 5k. Prompt timeout forwards session/cancel for native session ID
+  const dshPromptTimeoutLog = path.join(dshHardeningDir, "prompt-timeout.jsonl");
+  fs.writeFileSync(dshTimeoutCountFile, "0", "utf8");
+  const dshPromptTimeoutClient = createInteractiveAdapter(dshPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    DSH_BINARY: dshTimeoutBin,
+    DSH_PROMPT_TIMEOUT_MS: "250",
+    FAKE_DSH_SPAWN_COUNT_FILE: dshTimeoutCountFile,
+    FAKE_DSH_STALL_METHOD: "session/prompt",
+    FAKE_DSH_LOG: dshPromptTimeoutLog,
+  });
+  try {
+    const sess = await dshPromptTimeoutClient.rpc("session/new", {
+      cwd: "/tmp/dsh-workspace",
+      mcpServers: [],
+    });
+    assert.equal(sess.result.sessionId, "dshacp_sess_timeout_1");
+
+    const timedOutPrompt = await dshPromptTimeoutClient.rpc("session/prompt", {
+      sessionId: sess.result.sessionId,
+      prompt: [{ type: "text", text: "hang-prompt" }],
+    });
+    assert.equal(timedOutPrompt.error?.code, -32000);
+    assert.match(timedOutPrompt.error?.message || "", /session\/prompt.*timed out/);
+    assert.match(timedOutPrompt.error?.message || "", /category=rpc_timeout/);
+
+    const cancelEvents = await waitForLogEvent(
+      dshPromptTimeoutLog,
+      (e) => e.type === "cancel" && e.sessionId === "sess_timeout_1",
+    );
+    assert.ok(cancelEvents.some((e) => e.type === "cancel" && e.sessionId === "sess_timeout_1"));
+  } finally {
+    dshPromptTimeoutClient.close();
+  }
+  console.log("PASS: dsh_acp prompt timeout cancellation test");
+
+  // 5l. Session-scoped permission cleanup on session/cancel
+  const dshScopedPermLog = path.join(dshHardeningDir, "scoped-perm.jsonl");
+  const dshScopedPermScript = path.join(dshHardeningDir, "dsh-scoped-perm.mjs");
+  fs.writeFileSync(
+    dshScopedPermScript,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'const logFile = process.env.FAKE_DSH_LOG;',
+      'function logEvent(evt) { if (logFile) fs.appendFileSync(logFile, JSON.stringify(evt) + "\\n"); }',
+      'function write(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }',
+      'let sessSeq = 0;',
+      'let permSeq = 500;',
+      'const pendingPerms = new Map();',
+      'const pendingPrompts = new Map();',
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed.startsWith("{")) return;',
+      '  const msg = JSON.parse(trimmed);',
+      '  if (msg.id !== undefined && msg.method === undefined) {',
+      '    const entry = pendingPerms.get(String(msg.id));',
+      '    if (entry) {',
+      '      pendingPerms.delete(String(msg.id));',
+      '      logEvent({ type: "permission_result", sessionId: entry.sessionId, result: msg.result });',
+      '      write({ jsonrpc: "2.0", id: entry.promptId, result: { stopReason: "end_turn", permissionResult: msg.result } });',
+      '    }',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/cancel") {',
+      '    const sid = msg.params?.sessionId;',
+      '    logEvent({ type: "cancel", sessionId: sid });',
+      '    const pId = pendingPrompts.get(sid);',
+      '    if (pId !== undefined) {',
+      '      pendingPrompts.delete(sid);',
+      '      write({ jsonrpc: "2.0", id: pId, result: { stopReason: "cancelled" } });',
+      '    }',
+      '    return;',
+      '  }',
+      '  if (msg.method === "initialize") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "dsh-acp", version: "0.4.0-rc.1" } } });',
+      '  } else if (msg.method === "session/new") {',
+      '    sessSeq += 1;',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: `sess_perm_${sessSeq}` } });',
+      '  } else if (msg.method === "session/prompt") {',
+      '    const sid = msg.params.sessionId;',
+      '    pendingPrompts.set(sid, msg.id);',
+      '    const reqId = permSeq++;',
+      '    pendingPerms.set(String(reqId), { sessionId: sid, promptId: msg.id });',
+      '    write({ jsonrpc: "2.0", id: reqId, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: `tc_${sid}` }, options: [{ optionId: "allow-once", kind: "allow_once", name: "Allow once" }, { optionId: "reject-once", kind: "reject_once", name: "Reject once" }] } });',
+      '  }',
+      '});',
+      '',
+    ].join("\n"),
+    "utf8",
+  );
+  let dshScopedPermBin;
+  if (process.platform === "win32") {
+    dshScopedPermBin = path.join(dshHardeningDir, "dsh-scoped-perm.cmd");
+    fs.writeFileSync(dshScopedPermBin, `@ECHO off\r\n"${process.execPath}" "${dshScopedPermScript}" %*\r\n`);
+  } else {
+    dshScopedPermBin = path.join(dshHardeningDir, "dsh-scoped-perm");
+    fs.writeFileSync(dshScopedPermBin, `#!/bin/sh\nexec "${process.execPath}" "${dshScopedPermScript}" "$@"\n`);
+    fs.chmodSync(dshScopedPermBin, 0o755);
+  }
+  const heldPerms = new Map();
+  let permReadyResolve = null;
+  const bothPermsReady = new Promise((resolve) => {
+    permReadyResolve = resolve;
+  });
+  const dshScopedPermClient = createInteractiveAdapter(
+    dshPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      DSH_BINARY: dshScopedPermBin,
+      FAKE_DSH_LOG: dshScopedPermLog,
+    },
+    (req, respond) => {
+      if (req.method === "session/request_permission") {
+        heldPerms.set(req.params.sessionId, { req, respond });
+        if (heldPerms.size === 2 && permReadyResolve) {
+          permReadyResolve();
+        }
+      }
+    },
+  );
+  try {
+    const sessA = await dshScopedPermClient.rpc("session/new", { cwd: "/tmp/a", mcpServers: [] });
+    const sessB = await dshScopedPermClient.rpc("session/new", { cwd: "/tmp/b", mcpServers: [] });
+    const sidA = sessA.result.sessionId;
+    const sidB = sessB.result.sessionId;
+
+    const promptA = dshScopedPermClient.rpc("session/prompt", {
+      sessionId: sidA,
+      prompt: [{ type: "text", text: "perm-a" }],
+    });
+    const promptB = dshScopedPermClient.rpc("session/prompt", {
+      sessionId: sidB,
+      prompt: [{ type: "text", text: "perm-b" }],
+    });
+
+    await bothPermsReady;
+    dshScopedPermClient.notify("session/cancel", { sessionId: sidA });
+    const resA = await promptA;
+    assert.equal(resA.result.stopReason, "cancelled");
+
+    // Stale permission reply for cancelled session A must be ignored by adapter
+    heldPerms.get(sidA).respond({ result: { outcome: { outcome: "selected", optionId: "allow-once" } } });
+    // Active permission reply for session B must still be forwarded
+    heldPerms.get(sidB).respond({ result: { outcome: { outcome: "selected", optionId: "allow-once" } } });
+    const resB = await promptB;
+    assert.equal(resB.result.stopReason, "end_turn");
+    assert.deepEqual(resB.result.permissionResult, {
+      outcome: { outcome: "selected", optionId: "allow-once" },
+    });
+
+    const scopedEvents = readJsonl(dshScopedPermLog);
+    const permResults = scopedEvents.filter((e) => e.type === "permission_result");
+    assert.equal(permResults.length, 1);
+    assert.equal(permResults[0].sessionId, "sess_perm_2");
+  } finally {
+    dshScopedPermClient.close();
+  }
+  console.log("PASS: dsh_acp session-scoped permission cleanup on cancel test");
+
   // 7b. OpenClaw local ACP bridge plugin isolated fake-CLI fixture tests
   const openclawEntry = registry.plugins.find((p) => p.id === "openclaw");
   assert.ok(openclawEntry, "openclaw plugin must be present in registry.json");
