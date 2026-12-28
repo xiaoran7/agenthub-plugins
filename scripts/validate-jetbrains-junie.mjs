@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapter, callAdapterRaw }) {
   // 10. JetBrains Junie ACP plugin fixture & Windows shim tests
@@ -289,54 +289,27 @@ if (args[0] === "--acp" && args[1] === "true") {
   assert.deepEqual(jModelsFail.models, []);
 
   // Full interactive ACP lifecycle: session/new cwd, 2-turn session/prompt, session/update, bidirectional session/request_permission, session/cancel
-  const junieManifest = JSON.parse(
-    fs.readFileSync(path.join(rootDir, "plugins/jetbrains-junie/plugin.json"), "utf8"),
+  const jUpdates = [];
+  const jPermRequests = [];
+  const junieSession = startAdapterSession(
+    path.join(rootDir, "plugins/jetbrains-junie"),
+    { HOME: junieHome, USERPROFILE: junieHome, PATH: "", JUNIE_BINARY: fakeJunieBin },
+    {
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
+          jUpdates.push(msg.params);
+        }
+      },
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
+          jPermRequests.push(msg);
+          junieSession.respond(msg.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
+        }
+      },
+    },
   );
-  const junieChild = spawn(process.execPath, junieManifest.runtime.args, {
-    cwd: path.join(rootDir, "plugins/jetbrains-junie"),
-    env: { ...process.env, HOME: junieHome, USERPROFILE: junieHome, PATH: "", JUNIE_BINARY: fakeJunieBin },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
   try {
-    const jRl = readline.createInterface({ input: junieChild.stdout, crlfDelay: Infinity });
-    const jPending = new Map();
-    const jUpdates = [];
-    const jPermRequests = [];
-    let jNextId = 1;
-
-    jRl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.method === "session/update") {
-        jUpdates.push(msg.params);
-        return;
-      }
-      if (msg.method === "session/request_permission") {
-        jPermRequests.push(msg);
-        junieChild.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: msg.id,
-            result: { outcome: { outcome: "selected", optionId: "allow_once" } },
-          }) + "\n",
-        );
-        return;
-      }
-      if (msg.id !== undefined && jPending.has(msg.id)) {
-        const p = jPending.get(msg.id);
-        jPending.delete(msg.id);
-        if (msg.error) p.reject(new Error(msg.error.message));
-        else p.resolve(msg.result);
-      }
-    });
-
-    const jRpc = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = jNextId++;
-        jPending.set(id, { resolve, reject });
-        junieChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+    const jRpc = (method, params = {}) => junieSession.rpc(method, params);
 
     const projRoot = path.join(tmpHome, "junie-project-root");
     fs.mkdirSync(projRoot, { recursive: true });
@@ -377,18 +350,12 @@ if (args[0] === "--acp" && args[1] === "true") {
       prompt: [{ type: "text", text: "wait-for-cancel" }],
     });
     await new Promise((r) => setTimeout(r, 80));
-    junieChild.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { sessionId: "junie_native_42" },
-      }) + "\n",
-    );
+    junieSession.notify("session/cancel", { sessionId: "junie_native_42" });
     const cancelRes = await cancelPromptPromise;
     assert.equal(cancelRes.stopReason, "cancelled");
     assert.equal(cancelRes.cancelledNativeId, "native_42");
   } finally {
-    junieChild.kill();
+    junieSession.close();
   }
 
   // 9d. Windows junie.bat + npm junie.cmd shim resolution with metacharacter rejection
@@ -506,39 +473,14 @@ rl.on("line", (line) => {
   }
 
   const spawnSlowJunieAdapter = (extraEnv = {}) => {
-    const proc = spawn(process.execPath, junieManifest.runtime.args, {
-      cwd: path.join(rootDir, "plugins/jetbrains-junie"),
-      env: {
-        ...process.env,
-        HOME: junieHome,
-        USERPROFILE: junieHome,
-        PATH: "",
-        JUNIE_BINARY: slowInitFixtureBin,
-        ...extraEnv,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
+    const session = startAdapterSession(path.join(rootDir, "plugins/jetbrains-junie"), {
+      HOME: junieHome,
+      USERPROFILE: junieHome,
+      PATH: "",
+      JUNIE_BINARY: slowInitFixtureBin,
+      ...extraEnv,
     });
-    const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    let nextId = 1;
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        if (msg.error) p.reject(new Error(msg.error.message));
-        else p.resolve(msg.result);
-      }
-    });
-    const rpc = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = nextId++;
-        pending.set(id, { resolve, reject });
-        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-    return { proc, rpc };
+    return { proc: session.child, rpc: session.rpc, close: session.close };
   };
 
   // 9e-1: Two concurrent session/new on cold start -> single initialize, distinct sessionIds
@@ -696,66 +638,36 @@ rl.on("line", (line) => {
     );
   }
 
-  const cancelRaceChild = spawn(process.execPath, junieManifest.runtime.args, {
-    cwd: path.join(rootDir, "plugins/jetbrains-junie"),
-    env: {
-      ...process.env,
-      HOME: junieHome,
-      USERPROFILE: junieHome,
-      PATH: "",
-      JUNIE_BINARY: cancelRaceFixtureBin,
-    },
-    stdio: ["pipe", "pipe", "pipe"],
+  const cancelRaceSession = startAdapterSession(path.join(rootDir, "plugins/jetbrains-junie"), {
+    HOME: junieHome,
+    USERPROFILE: junieHome,
+    PATH: "",
+    JUNIE_BINARY: cancelRaceFixtureBin,
   });
   try {
-    const crRl = readline.createInterface({ input: cancelRaceChild.stdout, crlfDelay: Infinity });
-    const crPending = new Map();
-    let crNextId = 1;
-    crRl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && crPending.has(msg.id)) {
-        const p = crPending.get(msg.id);
-        crPending.delete(msg.id);
-        if (msg.error) p.reject(new Error(msg.error.message));
-        else p.resolve(msg.result);
-      }
-    });
-    const crRpc = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = crNextId++;
-        crPending.set(id, { resolve, reject });
-        cancelRaceChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+    const crRpc = (method, params = {}) => cancelRaceSession.rpc(method, params);
 
     const crSession = await crRpc("session/new", { cwd: junieHome, mcpServers: [] });
     assert.equal(crSession.sessionId, "junie_cancel_native_1");
 
     // 5f-1: Same-batch two lines (session/prompt + notification session/cancel) in one stdin.write
-    const batchPromptId = crNextId++;
-    const batchPromptPromise = new Promise((resolve, reject) => {
-      crPending.set(batchPromptId, { resolve, reject });
-    });
-    cancelRaceChild.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: batchPromptId,
+    const [batchPromptPromise] = cancelRaceSession.writeBatch([
+      {
+        request: true,
         method: "session/prompt",
         params: {
           sessionId: crSession.sessionId,
           prompt: [{ type: "text", text: "same-batch-cancel" }],
         },
-      }) +
-        "\n" +
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId: crSession.sessionId },
-        }) +
-        "\n",
-    );
-    const batchCancelRes = await batchPromptPromise;
+      },
+      {
+        method: "session/cancel",
+        params: { sessionId: crSession.sessionId },
+      },
+    ]);
+    const batchCancelRaw = await batchPromptPromise;
+    if (batchCancelRaw.error) throw new Error(batchCancelRaw.error.message);
+    const batchCancelRes = batchCancelRaw.result;
     assert.equal(batchCancelRes.stopReason, "cancelled");
 
     // 5f-2: In-flight cancel (75ms after prompt) forwards session/cancel to CLI and settles cancelled
@@ -764,13 +676,7 @@ rl.on("line", (line) => {
       prompt: [{ type: "text", text: "inflight-cancel" }],
     });
     await new Promise((r) => setTimeout(r, 75));
-    cancelRaceChild.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { sessionId: crSession.sessionId },
-      }) + "\n",
-    );
+    cancelRaceSession.notify("session/cancel", { sessionId: crSession.sessionId });
     const inflightCancelRes = await inflightPromise;
     assert.equal(inflightCancelRes.stopReason, "cancelled");
     assert.equal(inflightCancelRes.cancelledNativeId, "cancel_native_1");
@@ -789,7 +695,7 @@ rl.on("line", (line) => {
       "prompt:after-cancel-turn",
     ]);
   } finally {
-    cancelRaceChild.kill();
+    cancelRaceSession.close();
   }
 
   // 9g. Invalid JUNIE_BINARY override diagnostics (missing path and directory path)

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. ccusage read-only utility plugin fake-CLI tests
@@ -637,43 +637,20 @@ if (args.includes("--version")) {
   // 4e. session/cancel on slow fake CLI
   {
     const ccPluginDir = path.join(rootDir, "plugins/ccusage");
-    const ccChild = spawn(process.execPath, ["adapter.mjs"], {
-      cwd: ccPluginDir,
-      env: {
-        ...process.env,
+    const ccSession = startAdapterSession(
+      ccPluginDir,
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         CCUSAGE_BINARY: ccFakeBin,
         FAKE_CCUSAGE_MODE: "slow",
         FAKE_CCUSAGE_PID: ccPidPath,
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: ccChild.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      }
-    });
+      { args: ["adapter.mjs"] },
+    );
     try {
       const startMs = Date.now();
-      const histPromise = new Promise((resolve) => {
-        pending.set(1, { resolve });
-        ccChild.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "agenthub/history",
-            params: { sessionId: "ccusage_daily_7d" },
-          }) + "\n",
-        );
-      });
+      const histPromise = ccSession.rpcRaw("agenthub/history", { sessionId: "ccusage_daily_7d" });
       // Wait until the slow fake CLI has started (PID file written), then send session/cancel notification
       const waitDeadline = Date.now() + 2000;
       while (!fs.existsSync(ccPidPath) && Date.now() < waitDeadline) {
@@ -682,13 +659,7 @@ if (args.includes("--version")) {
       assert.ok(fs.existsSync(ccPidPath), "Expected slow fake CLI to write PID file before cancel");
       const slowPid = Number(fs.readFileSync(ccPidPath, "utf8").trim());
       assert.ok(Number.isInteger(slowPid) && slowPid > 0, "Expected valid slow fake CLI PID");
-      ccChild.stdin.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId: "ccusage_daily_7d" },
-        }) + "\n",
-      );
+      ccSession.notify("session/cancel", { sessionId: "ccusage_daily_7d" });
       const cancelResp = await histPromise;
       const elapsedMs = Date.now() - startMs;
       assert.ok(elapsedMs < 3500, `Expected session/cancel to resolve promptly, took ${elapsedMs}ms`);
@@ -702,7 +673,7 @@ if (args.includes("--version")) {
       }
       assert.equal(stillAlive, false, `Expected cancelled slow fake CLI process ${slowPid} to exit`);
     } finally {
-      ccChild.kill();
+      ccSession.close();
     }
   }
   // 4f. Missing-pricing, duplicate-record, timezone-boundary, and non-disclosure regressions

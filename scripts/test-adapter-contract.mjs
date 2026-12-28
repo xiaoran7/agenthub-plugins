@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 import {
   CAPABILITY_KEYS,
   validateCapabilities,
@@ -178,31 +177,13 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
   const args = [...manifest.runtime.args];
   args[0] = path.join(pluginDir, toPlatformRelativePath(args[0], "runtime.args[0]"));
 
-  const child = spawn(process.execPath, args, {
-    cwd: pluginDir,
-    env: {
-      ...process.env,
-      ...(manifest.runtime.env || {}),
-      ...envOverrides,
-    },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-
-  const pending = new Map();
   const responseCounts = new Map();
   const duplicateResponses = [];
-  const notifications = [];
   const notificationWaiters = [];
   const nonJsonLines = [];
   let stderrBuf = "";
   let exited = false;
   let exitInfo = null;
-  let nextId = 1;
-
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => {
-    stderrBuf += chunk;
-  });
 
   const formatDiagnostics = () => {
     const parts = [];
@@ -216,46 +197,29 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
     return parts.length > 0 ? ` (${parts.join(", ")})` : "";
   };
 
-  const rejectAllPending = (reason) => {
-    for (const [id, entry] of pending.entries()) {
-      clearTimeout(entry.timer);
-      entry.reject(new Error(`${reason}${formatDiagnostics()}`));
-      pending.delete(id);
-    }
-  };
-
-  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    if (!trimmed.startsWith("{")) {
+  const session = startAdapterSession(pluginDir, {}, {
+    args,
+    env: {
+      ...process.env,
+      ...(manifest.runtime.env || {}),
+      ...envOverrides,
+    },
+    onStderr: (_chunk, text) => {
+      stderrBuf += text;
+    },
+    onNonJsonLine: (trimmed) => {
       nonJsonLines.push(trimmed);
-      return;
-    }
-    let msg;
-    try {
-      msg = JSON.parse(trimmed);
-    } catch {
-      nonJsonLines.push(trimmed);
-      return;
-    }
-    if (msg.id !== undefined && msg.method === undefined) {
-      const count = (responseCounts.get(msg.id) || 0) + 1;
-      responseCounts.set(msg.id, count);
-      if (count > 1) {
-        duplicateResponses.push(msg);
-        return;
+    },
+    onRawMessage: (msg) => {
+      if (msg.id !== undefined && msg.method === undefined) {
+        const count = (responseCounts.get(msg.id) || 0) + 1;
+        responseCounts.set(msg.id, count);
+        if (count > 1) {
+          duplicateResponses.push(msg);
+        }
       }
-      if (pending.has(msg.id)) {
-        const entry = pending.get(msg.id);
-        pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        entry.resolve(msg);
-      }
-      return;
-    }
-    if (typeof msg.method === "string" && msg.id === undefined) {
-      notifications.push(msg);
+    },
+    onNotification: (msg) => {
       for (let i = notificationWaiters.length - 1; i >= 0; i -= 1) {
         const waiter = notificationWaiters[i];
         if (waiter.predicate(msg)) {
@@ -264,43 +228,28 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
           waiter.resolve(msg);
         }
       }
-    }
+    },
+    onError: (err) => {
+      exited = true;
+      exitInfo = `error:${err.message}`;
+    },
+    onExit: (code, signal) => {
+      exited = true;
+      exitInfo = signal ? `signal:${signal}` : `code:${code}`;
+    },
   });
 
-  child.on("error", (err) => {
-    exited = true;
-    exitInfo = `error:${err.message}`;
-    rejectAllPending(`Adapter process error`);
-  });
+  const { notifications } = session;
 
-  child.on("close", (code, signal) => {
-    exited = true;
-    exitInfo = signal ? `signal:${signal}` : `code:${code}`;
-    rejectAllPending("Adapter exited before responding to JSON-RPC request");
-  });
-
-  function requestRaw(method, params = {}, timeoutMs = 5000) {
+  async function requestRaw(method, params = {}, timeoutMs = 5000) {
     if (exited) {
-      return Promise.reject(
-        new Error(`Adapter already exited before calling ${method}${formatDiagnostics()}`),
-      );
+      throw new Error(`Adapter already exited before calling ${method}${formatDiagnostics()}`);
     }
-    return new Promise((resolve, reject) => {
-      const id = nextId;
-      nextId += 1;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${method}${formatDiagnostics()}`));
-      }, timeoutMs);
-      pending.set(id, { resolve, reject, timer });
-      try {
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      } catch (err) {
-        pending.delete(id);
-        clearTimeout(timer);
-        reject(err);
-      }
-    });
+    try {
+      return await session.rpcRaw(method, params, timeoutMs);
+    } catch (err) {
+      throw new Error(`${err.message}${formatDiagnostics()}`);
+    }
   }
 
   async function request(method, params = {}, timeoutMs = 5000) {
@@ -315,7 +264,7 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
 
   function notify(method, params = {}) {
     if (!exited) {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+      session.notify(method, params);
     }
   }
 
@@ -337,22 +286,11 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
   }
 
   function close() {
-    rl.close();
     for (const waiter of notificationWaiters.splice(0)) {
       clearTimeout(waiter.timer);
       waiter.resolve(null);
     }
-    for (const [, entry] of pending.entries()) {
-      clearTimeout(entry.timer);
-    }
-    pending.clear();
-    if (!exited && !child.killed) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-    }
+    session.close();
   }
 
   return {

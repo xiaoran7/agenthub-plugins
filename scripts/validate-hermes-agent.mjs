@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 
 import { pathToFileURL } from "node:url";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Hermes Agent isolated fake-CLI & read-only profile tests
@@ -276,59 +276,29 @@ rl.on("line", (line) => {
   }
 
   function startHermesInteractiveAdapter(pluginDir, envOverrides) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: { ...process.env, ...envOverrides },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
     const updates = [];
     const permissions = [];
-    let nextId = 1;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.method === "session/update") {
-        updates.push(msg.params);
-        return;
-      }
-      if (msg.method === "session/request_permission") {
-        permissions.push(msg);
-        child.stdin.write(
-          JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "selected" } } }) + "\n",
-        );
-      }
+    const session = startAdapterSession(pluginDir, envOverrides, {
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
+          updates.push(msg.params);
+        }
+      },
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
+          permissions.push(msg);
+          session.respond(msg.id, { outcome: { outcome: "selected" } });
+        }
+      },
     });
-
-    const rpcRaw = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-    const rpc = async (method, params = {}) => {
-      const msg = await rpcRaw(method, params);
-      if (msg.error) throw new Error(msg.error.message);
-      return msg.result;
+    return {
+      rpc: session.rpc,
+      rpcRaw: session.rpcRaw,
+      notify: session.notify,
+      updates,
+      permissions,
+      close: session.close,
     };
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
-    const close = () => {
-      rl.close();
-      child.kill();
-    };
-    return { rpc, rpcRaw, notify, updates, permissions, close };
   }
 
   // 4b. Two-profile fixtures: profile Alpha (explicit HERMES_HOME) & profile Beta (HERMES_PROFILE / -p)
@@ -1054,54 +1024,19 @@ rl.on("line", (line) => {
   );
 
   function startManualPermAdapter(pluginDir, envOverrides) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: { ...process.env, ...envOverrides },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
     const permQueue = [];
     const permWaiters = [];
-    let nextId = 1;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.method === "session/request_permission") {
-        if (permWaiters.length > 0) {
-          permWaiters.shift()(msg);
-        } else {
-          permQueue.push(msg);
+    const session = startAdapterSession(pluginDir, envOverrides, {
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
+          if (permWaiters.length > 0) {
+            permWaiters.shift()(msg);
+          } else {
+            permQueue.push(msg);
+          }
         }
-      }
+      },
     });
-
-    const rpcRaw = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-    const rpc = async (method, params = {}) => {
-      const msg = await rpcRaw(method, params);
-      if (msg.error) throw new Error(msg.error.message);
-      return msg.result;
-    };
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
-    const respondPerm = (id, result) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
-    };
     const waitPerm = () =>
       new Promise((resolve, reject) => {
         if (permQueue.length > 0) {
@@ -1114,11 +1049,14 @@ rl.on("line", (line) => {
           resolve(m);
         });
       });
-    const close = () => {
-      rl.close();
-      child.kill();
+    return {
+      rpc: session.rpc,
+      rpcRaw: session.rpcRaw,
+      notify: session.notify,
+      respondPerm: session.respond,
+      waitPerm,
+      close: session.close,
     };
-    return { rpc, rpcRaw, notify, respondPerm, waitPerm, close };
   }
 
   const permClient = startManualPermAdapter(hermesPluginDir, {

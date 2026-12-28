@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, cmdShim, jsTarget, shimDir }) {
   // 7. Cursor CLI plugin manifest, fake-CLI ACP proxy, auth error, discovery & Windows shim tests
@@ -407,57 +407,32 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         .map((line) => JSON.parse(line));
     };
     const cursorPluginDir = path.join(rootDir, "plugins/cursor-cli");
-    const cursorManifest = JSON.parse(fs.readFileSync(path.join(cursorPluginDir, "plugin.json"), "utf8"));
-    const cursorChild = spawn(process.execPath, cursorManifest.runtime.args, {
-      cwd: cursorPluginDir,
-      env: {
-        ...process.env,
+    const cursorUpdates = [];
+    const cursorPerms = [];
+    const cursorSession = startAdapterSession(
+      cursorPluginDir,
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         CURSOR_AGENT_BINARY: fakeCursorBin,
         FAKE_CURSOR_AUTH_MODE: "authenticated",
         FAKE_CURSOR_EVENT_LOG: cursorEventLog,
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const cursorRl = readline.createInterface({ input: cursorChild.stdout, crlfDelay: Infinity });
-    const cursorPending = new Map();
-    const cursorUpdates = [];
-    const cursorPerms = [];
-    let cursorNextId = 1;
-
-    cursorRl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && cursorPending.has(msg.id)) {
-        const p = cursorPending.get(msg.id);
-        cursorPending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.method === "session/update") {
-        cursorUpdates.push(msg.params);
-        return;
-      }
-      if (msg.method === "session/request_permission") {
-        cursorPerms.push(msg);
-        cursorChild.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: msg.id,
-            result: { outcome: { outcome: "selected", optionId: "allow_once" } },
-          }) + "\n",
-        );
-      }
-    });
-
-    const cursorRpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = cursorNextId++;
-        cursorPending.set(id, { resolve });
-        cursorChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+      {
+        onNotification: (msg) => {
+          if (msg.method === "session/update") {
+            cursorUpdates.push(msg.params);
+          }
+        },
+        onRequest: (msg) => {
+          if (msg.method === "session/request_permission") {
+            cursorPerms.push(msg);
+            cursorSession.respond(msg.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
+          }
+        },
+      },
+    );
+    const cursorRpc = (method, params = {}) => cursorSession.rpcRaw(method, params);
 
     try {
       const initResp = await cursorRpc("initialize", { protocolVersion: 1 });
@@ -508,28 +483,20 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
 
       // Same-batch immediate cancel: single stdin.write with session/prompt + session/cancel notification.
       // Must settle with stopReason="cancelled" without dispatching session/prompt to the child CLI.
-      const immediateCancelId = cursorNextId++;
-      const immediateCancelPromise = new Promise((resolve) => {
-        cursorPending.set(immediateCancelId, { resolve });
-      });
-      const batchLines =
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: immediateCancelId,
+      const [immediateCancelPromise] = cursorSession.writeBatch([
+        {
+          request: true,
           method: "session/prompt",
           params: {
             sessionId: "cursor_native_cur_1",
             prompt: [{ type: "text", text: "IMMEDIATE_CANCEL_TURN" }],
           },
-        }) +
-        "\n" +
-        JSON.stringify({
-          jsonrpc: "2.0",
+        },
+        {
           method: "session/cancel",
           params: { sessionId: "cursor_native_cur_1" },
-        }) +
-        "\n";
-      cursorChild.stdin.write(batchLines);
+        },
+      ]);
       const immediateCancelResp = await immediateCancelPromise;
       assert.equal(immediateCancelResp.result?.stopReason, "cancelled");
 
@@ -554,30 +521,23 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       // In-flight cancel: once session/prompt is dispatched, session/cancel notification must still be forwarded.
       const cancelUpdateSeen = new Promise((resolve) => {
         const prevLen = cursorUpdates.length;
-        const onLine = () => {
+        const unsubscribe = cursorSession.onNotification(() => {
           if (
             cursorUpdates
               .slice(prevLen)
               .some((u) => u?.update?.content?.text === "working...")
           ) {
-            cursorRl.off("line", onLine);
+            unsubscribe();
             resolve();
           }
-        };
-        cursorRl.on("line", onLine);
+        });
       });
       const cancelPromptPromise = cursorRpc("session/prompt", {
         sessionId: "cursor_native_cur_1",
         prompt: [{ type: "text", text: "CANCEL_TURN" }],
       });
       await cancelUpdateSeen;
-      cursorChild.stdin.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId: "cursor_native_cur_1" },
-        }) + "\n",
-      );
+      cursorSession.notify("session/cancel", { sessionId: "cursor_native_cur_1" });
       const cancelResp = await cancelPromptPromise;
       assert.equal(cancelResp.result?.stopReason, "cancelled");
       assert.equal(cancelResp.result?.turn, 4);
@@ -603,7 +563,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         "In-flight session/cancel should be forwarded to child CLI after session/prompt",
       );
     } finally {
-      cursorChild.kill();
+      cursorSession.close();
     }
 
     // 5d. Safe `agent` fallback collision avoidance & Windows .cmd shim resolution
@@ -951,10 +911,11 @@ setInterval(() => {}, 10000);
 
     // 5f-4. session/prompt timeout sends session/cancel with native sessionId and preserves other session's pending approval
     const promptTimeoutEventLog = path.join(fakeCursorDir, "prompt-timeout-events.jsonl");
-    const timeoutChild = spawn(process.execPath, cursorManifest.runtime.args, {
-      cwd: cursorPluginDir,
-      env: {
-        ...process.env,
+    const timeoutPerms = new Map();
+    const timeoutPermWaiters = new Map();
+    const timeoutSession = startAdapterSession(
+      cursorPluginDir,
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         CURSOR_AGENT_BINARY: fakeCursorBin,
@@ -962,41 +923,21 @@ setInterval(() => {}, 10000);
         FAKE_CURSOR_EVENT_LOG: promptTimeoutEventLog,
         CURSOR_PROMPT_TIMEOUT_MS: "500",
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const timeoutRl = readline.createInterface({ input: timeoutChild.stdout, crlfDelay: Infinity });
-    const timeoutPending = new Map();
-    const timeoutPerms = new Map();
-    const timeoutPermWaiters = new Map();
-    let timeoutNextId = 1;
-
-    timeoutRl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && timeoutPending.has(msg.id)) {
-        const p = timeoutPending.get(msg.id);
-        timeoutPending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.method === "session/request_permission") {
-        const sid = String(msg.params?.sessionId || "");
-        timeoutPerms.set(sid, msg);
-        const waiter = timeoutPermWaiters.get(sid);
-        if (waiter) {
-          timeoutPermWaiters.delete(sid);
-          waiter(msg);
-        }
-      }
-    });
-
-    const timeoutRpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = timeoutNextId++;
-        timeoutPending.set(id, { resolve });
-        timeoutChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+      {
+        onRequest: (msg) => {
+          if (msg.method === "session/request_permission") {
+            const sid = String(msg.params?.sessionId || "");
+            timeoutPerms.set(sid, msg);
+            const waiter = timeoutPermWaiters.get(sid);
+            if (waiter) {
+              timeoutPermWaiters.delete(sid);
+              waiter(msg);
+            }
+          }
+        },
+      },
+    );
+    const timeoutRpc = (method, params = {}) => timeoutSession.rpcRaw(method, params);
 
     const waitForPerm = (prefixedSid) => {
       if (timeoutPerms.has(prefixedSid)) return Promise.resolve(timeoutPerms.get(prefixedSid));
@@ -1030,22 +971,10 @@ setInterval(() => {}, 10000);
       assert.match(sessAResp.error?.message || "", /timed out/i);
 
       // Replying to timed-out session A's stale permission should be ignored.
-      timeoutChild.stdin.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: sessAPerm.id,
-          result: { outcome: { outcome: "selected", optionId: "allow_once" } },
-        }) + "\n",
-      );
+      timeoutSession.respond(sessAPerm.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
 
       // Session B's pending approval must still be intact and complete normally when replied to.
-      timeoutChild.stdin.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: sessBPerm.id,
-          result: { outcome: { outcome: "selected", optionId: "allow_once" } },
-        }) + "\n",
-      );
+      timeoutSession.respond(sessBPerm.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
       const sessBResp = await sessBPromptPromise;
       assert.equal(sessBResp.result?.stopReason, "end_turn");
       assert.equal(sessBResp.result?.permissionOutcome?.optionId, "allow_once");
@@ -1064,8 +993,7 @@ setInterval(() => {}, 10000);
         "Timed-out session's pending approval must be cleared on timeout",
       );
     } finally {
-      timeoutRl.close();
-      timeoutChild.kill();
+      timeoutSession.close();
     }
 
     console.log("PASS: cursor_cli ACP plugin fixture, auth, discovery, probe hardening, timeout & Windows shim tests");

@@ -1,89 +1,24 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { pathToFileURL } from "node:url";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 function createInteractiveAdapter(pluginDir, env) {
-  const child = spawn(process.execPath, [path.join(pluginDir, "adapter.mjs")], {
-    cwd: pluginDir,
-    env: { ...process.env, ...env },
-    stdio: ["pipe", "pipe", "pipe"],
+  const session = startAdapterSession(pluginDir, env, {
+    args: [path.join(pluginDir, "adapter.mjs")],
+    defaultTimeoutMs: 5000,
   });
 
-  const pending = new Map();
-  const notifications = [];
-  const serverRequests = [];
-  const requestHandlers = [];
-  let stderrBuf = "";
-  let nextId = 1;
-
-  child.stderr.on("data", (chunk) => {
-    stderrBuf += chunk.toString("utf8");
-  });
-
-  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return;
-    const msg = JSON.parse(trimmed);
-    if (msg.id !== undefined && msg.method === undefined) {
-      const entry = pending.get(String(msg.id));
-      if (entry) {
-        pending.delete(String(msg.id));
-        clearTimeout(entry.timer);
-        entry.resolve(msg);
-      }
-      return;
-    }
-    if (msg.id !== undefined && msg.method) {
-      serverRequests.push(msg);
-      for (const fn of requestHandlers) {
-        fn(msg);
-      }
-      return;
-    }
-    if (msg.method) {
-      notifications.push(msg);
-    }
-  });
-
-  const rpc = (method, params = {}, timeoutMs = 5000) =>
-    new Promise((resolve, reject) => {
-      const id = nextId++;
-      const timer = setTimeout(() => {
-        pending.delete(String(id));
-        reject(new Error(`fast_agent RPC "${method}" timed out after ${timeoutMs}ms (stderr: ${stderrBuf})`));
-      }, timeoutMs);
-      pending.set(String(id), { resolve, reject, timer });
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
-
-  const notify = (method, params = {}) => {
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  return {
+    rpc: session.rpcRaw,
+    notify: session.notify,
+    reply: session.respond,
+    onServerRequest: session.onRequest,
+    notifications: session.notifications,
+    serverRequests: session.incomingRequests,
+    close: session.close,
   };
-
-  const reply = (id, result) => {
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
-  };
-
-  const onServerRequest = (fn) => {
-    requestHandlers.push(fn);
-  };
-
-  const close = () => {
-    rl.close();
-    if (!child.killed) {
-      try {
-        child.kill();
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
-  };
-
-  return { rpc, notify, reply, onServerRequest, notifications, serverRequests, close };
 }
 
 function makeFakeExecutable(dir, name, scriptPath) {

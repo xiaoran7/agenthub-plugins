@@ -1,9 +1,23 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { pathToFileURL } from "node:url";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
+
+async function closeGracefully(session, timeoutMs = 3000) {
+  session.child.stdin.end();
+  await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      session.child.kill("SIGKILL");
+      resolve();
+    }, timeoutMs);
+    session.child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  session.close();
+}
 
 export default async function validate({ rootDir, tmpHome, callAdapter }) {
   // 4. Mistral Vibe synthetic fixture, fake vibe-acp stdio tests, security & reaping checks
@@ -260,57 +274,33 @@ rl.on("line", (line) => {
   // Interactive session test with fake vibe-acp
   {
     const pluginDir = path.join(rootDir, "plugins/mistral-vibe");
-    const adapter = spawn(process.execPath, ["adapter.mjs"], {
-      cwd: pluginDir,
-      env: {
-        ...process.env,
+    const updates = [];
+    const permRequests = [];
+    const session = startAdapterSession(
+      pluginDir,
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         VIBE_HOME: vibeHomeDir,
         VIBE_ACP_BIN: fakeVibeBin,
         FAKE_VIBE_STATE: fakeVibeStatePath,
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    const updates = [];
-    const permRequests = [];
-    let nextId = 1;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.method === "session/update") {
-        updates.push(msg.params);
-        return;
-      }
-      if (msg.method === "session/request_permission") {
-        permRequests.push(msg);
-        const optionId = permRequests.length === 1 ? "allow_once" : "reject_once";
-        adapter.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: msg.id,
-            result: { outcome: { outcome: "selected", optionId } },
-          }) + "\n",
-        );
-        return;
-      }
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      }
-    });
-
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+      {
+        onNotification: (msg) => {
+          if (msg.method === "session/update") {
+            updates.push(msg.params);
+          }
+        },
+        onRequest: (msg) => {
+          if (msg.method === "session/request_permission") {
+            permRequests.push(msg);
+            const optionId = permRequests.length === 1 ? "allow_once" : "reject_once";
+            session.respond(msg.id, { outcome: { outcome: "selected", optionId } });
+          }
+        },
+      },
+    );
+    const rpc = (method, params = {}) => session.rpcRaw(method, params);
 
     try {
       const vInit = await rpc("initialize", { protocolVersion: "1.0" });
@@ -381,13 +371,7 @@ rl.on("line", (line) => {
       assert.equal(turn2.result?.stopReason, "end_turn");
 
       // session/cancel notification forwarding
-      adapter.stdin.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId: "vibe_native_vibe_99" },
-        }) + "\n",
-      );
+      session.notify("session/cancel", { sessionId: "vibe_native_vibe_99" });
       await new Promise((r) => setTimeout(r, 150));
 
       assert.equal(permRequests.length, 2);
@@ -411,17 +395,7 @@ rl.on("line", (line) => {
       assert.equal(childState.permissionDecisions[1].resp.result.outcome.optionId, "reject_once");
       assert.deepEqual(childState.cancelledSessions, ["native_vibe_99"]);
     } finally {
-      adapter.stdin.end();
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          adapter.kill("SIGKILL");
-          resolve();
-        }, 3000);
-        adapter.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+      await closeGracefully(session);
     }
   }
 
@@ -457,31 +431,15 @@ setInterval(() => {}, 10000);
     fs.writeFileSync(stubbornBin, `#!/bin/sh\nexec "${process.execPath}" "${stubbornScript}" "$@"\n`);
     fs.chmodSync(stubbornBin, 0o755);
 
-    const adapter = spawn(process.execPath, ["adapter.mjs"], {
-      cwd: path.join(rootDir, "plugins/mistral-vibe"),
-      env: {
-        ...process.env,
-        HOME: tmpHome,
-        USERPROFILE: tmpHome,
-        VIBE_HOME: vibeHomeDir,
-        VIBE_ACP_BIN: stubbornBin,
-        STUBBORN_PID_FILE: stubbornPidPath,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
+    const session = startAdapterSession(path.join(rootDir, "plugins/mistral-vibe"), {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      VIBE_HOME: vibeHomeDir,
+      VIBE_ACP_BIN: stubbornBin,
+      STUBBORN_PID_FILE: stubbornPidPath,
     });
-    const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
-    const waitResp = new Promise((resolve) => {
-      rl.on("line", (line) => {
-        const t = line.trim();
-        if (!t.startsWith("{")) return;
-        const msg = JSON.parse(t);
-        if (msg.id === 1) resolve(msg);
-      });
-    });
-    adapter.stdin.write(
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: tmpHome } }) + "\n",
-    );
-    const newResp = await waitResp;
+    const adapter = session.child;
+    const newResp = await session.rpcRaw("session/new", { cwd: tmpHome });
     assert.equal(newResp.result?.sessionId, "vibe_stubborn_1");
     const stubbornPid = Number(fs.readFileSync(stubbornPidPath, "utf8").trim());
     assert.ok(Number.isInteger(stubbornPid) && stubbornPid > 0);
@@ -498,6 +456,7 @@ setInterval(() => {}, 10000);
       });
       adapter.stdin.end();
     });
+    session.close();
     const elapsedMs = Date.now() - startedReap;
     assert.equal(exitCode, 0);
     assert.ok(elapsedMs >= 1300, `Expected SIGTERM grace window before SIGKILL, got ${elapsedMs}ms`);
@@ -564,46 +523,21 @@ rl.on("line", (line) => {
     }
 
     const runLeakyRpc = async (mode, method, params = {}) => {
-      const adapter = spawn(process.execPath, ["adapter.mjs"], {
-        cwd: path.join(rootDir, "plugins/mistral-vibe"),
-        env: {
-          ...process.env,
+      const session = startAdapterSession(
+        path.join(rootDir, "plugins/mistral-vibe"),
+        {
           HOME: tmpHome,
           USERPROFILE: tmpHome,
           VIBE_HOME: vibeHomeDir,
           VIBE_ACP_BIN: leakyBin,
           LEAKY_MODE: mode,
         },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
-      const waitResp = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method} (${mode})`)), 5000);
-        rl.on("line", (line) => {
-          const t = line.trim();
-          if (!t.startsWith("{")) return;
-          const msg = JSON.parse(t);
-          if (msg.id === 1) {
-            clearTimeout(timer);
-            resolve(msg);
-          }
-        });
-      });
+        { defaultTimeoutMs: 5000 },
+      );
       try {
-        adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) + "\n");
-        return await waitResp;
+        return await session.rpcRaw(method, params);
       } finally {
-        adapter.stdin.end();
-        await new Promise((resolve) => {
-          const timer = setTimeout(() => {
-            adapter.kill("SIGKILL");
-            resolve();
-          }, 3000);
-          adapter.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
+        await closeGracefully(session);
       }
     };
 
@@ -722,46 +656,18 @@ rl.on("line", (line) => {
       fs.chmodSync(delayedBin, 0o755);
     }
 
-    const adapter = spawn(process.execPath, ["adapter.mjs"], {
-      cwd: path.join(rootDir, "plugins/mistral-vibe"),
-      env: {
-        ...process.env,
+    const session = startAdapterSession(
+      path.join(rootDir, "plugins/mistral-vibe"),
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         VIBE_HOME: vibeHomeDir,
         VIBE_ACP_BIN: delayedBin,
         DELAYED_VIBE_STATE: delayedStatePath,
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    let nextId = 1;
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      }
-    });
-    const rpc = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = nextId++;
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`Timeout waiting for ${method} (id=${id})`));
-        }, 5000);
-        pending.set(id, {
-          resolve: (msg) => {
-            clearTimeout(timer);
-            resolve(msg);
-          },
-        });
-        adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+      { defaultTimeoutMs: 5000 },
+    );
+    const rpc = (method, params = {}) => session.rpcRaw(method, params);
     const waitForState = async (predicate, label) => {
       const deadline = Date.now() + 4000;
       while (Date.now() < deadline) {
@@ -790,13 +696,7 @@ rl.on("line", (line) => {
       });
       await waitForState((st) => st.setConfigReceived === true, "setConfigReceived");
 
-      adapter.stdin.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId: "vibe_delayed_sess_1" },
-        }) + "\n",
-      );
+      session.notify("session/cancel", { sessionId: "vibe_delayed_sess_1" });
 
       const cancelledTurnResp = await cancelledTurnPromise;
       assert.equal(cancelledTurnResp.result?.stopReason, "cancelled");
@@ -819,30 +719,14 @@ rl.on("line", (line) => {
         prompt: [{ type: "text", text: "hold_prompt" }],
       });
       await waitForState((st) => st.promptHeld === true, "promptHeld");
-      adapter.stdin.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId: "vibe_delayed_sess_1" },
-        }) + "\n",
-      );
+      session.notify("session/cancel", { sessionId: "vibe_delayed_sess_1" });
       const inflightResp = await inflightPromptPromise;
       assert.equal(inflightResp.result?.stopReason, "cancelled");
       const finalState = JSON.parse(fs.readFileSync(delayedStatePath, "utf8"));
       assert.equal(finalState.promptCount, 2);
       assert.deepEqual(finalState.cancelledSessions, ["delayed_sess_1", "delayed_sess_1"]);
     } finally {
-      adapter.stdin.end();
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          adapter.kill("SIGKILL");
-          resolve();
-        }, 3000);
-        adapter.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+      await closeGracefully(session);
     }
   }
   // 4f. Hardening tests: inspectVibeBinary overrides, probe/RPC/prompt timeouts, stderr classification & recovery
@@ -1021,45 +905,20 @@ rl.on("line", (line) => {
     }
 
     const runSingleRpc = async (envExtra, method, params = {}) => {
-      const adapter = spawn(process.execPath, ["adapter.mjs"], {
-        cwd: path.join(rootDir, "plugins/mistral-vibe"),
-        env: {
-          ...process.env,
+      const session = startAdapterSession(
+        path.join(rootDir, "plugins/mistral-vibe"),
+        {
           HOME: tmpHome,
           USERPROFILE: tmpHome,
           VIBE_HOME: vibeHomeDir,
           ...envExtra,
         },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
-      const waitResp = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}`)), 5000);
-        rl.on("line", (line) => {
-          const t = line.trim();
-          if (!t.startsWith("{")) return;
-          const msg = JSON.parse(t);
-          if (msg.id === 1) {
-            clearTimeout(timer);
-            resolve(msg);
-          }
-        });
-      });
+        { defaultTimeoutMs: 5000 },
+      );
       try {
-        adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) + "\n");
-        return await waitResp;
+        return await session.rpcRaw(method, params);
       } finally {
-        adapter.stdin.end();
-        await new Promise((resolve) => {
-          const timer = setTimeout(() => {
-            adapter.kill("SIGKILL");
-            resolve();
-          }, 3000);
-          adapter.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
+        await closeGracefully(session);
       }
     };
 
@@ -1141,10 +1000,9 @@ rl.on("line", (line) => {
     }
 
     {
-      const adapter = spawn(process.execPath, ["adapter.mjs"], {
-        cwd: path.join(rootDir, "plugins/mistral-vibe"),
-        env: {
-          ...process.env,
+      const session = startAdapterSession(
+        path.join(rootDir, "plugins/mistral-vibe"),
+        {
           HOME: tmpHome,
           USERPROFILE: tmpHome,
           VIBE_HOME: vibeHomeDir,
@@ -1152,36 +1010,9 @@ rl.on("line", (line) => {
           INIT_TIMEOUT_STATE: initTimeoutStatePath,
           VIBE_REQUEST_TIMEOUT_MS: "500",
         },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
-      const pending = new Map();
-      let nextId = 1;
-      rl.on("line", (line) => {
-        const t = line.trim();
-        if (!t.startsWith("{")) return;
-        const msg = JSON.parse(t);
-        if (msg.id !== undefined && pending.has(msg.id)) {
-          const p = pending.get(msg.id);
-          pending.delete(msg.id);
-          p.resolve(msg);
-        }
-      });
-      const rpc = (method, params = {}) =>
-        new Promise((resolve, reject) => {
-          const id = nextId++;
-          const timer = setTimeout(() => {
-            pending.delete(id);
-            reject(new Error(`Timeout waiting for ${method} (id=${id})`));
-          }, 5000);
-          pending.set(id, {
-            resolve: (msg) => {
-              clearTimeout(timer);
-              resolve(msg);
-            },
-          });
-          adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-        });
+        { defaultTimeoutMs: 5000 },
+      );
+      const rpc = (method, params = {}) => session.rpcRaw(method, params);
       try {
         const firstTry = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
         assert.equal(firstTry.error?.code, -32000);
@@ -1195,17 +1026,7 @@ rl.on("line", (line) => {
         assert.equal(st.spawns, 2);
         assert.throws(() => process.kill(st.firstPid, 0), { code: "ESRCH" });
       } finally {
-        adapter.stdin.end();
-        await new Promise((resolve) => {
-          const timer = setTimeout(() => {
-            adapter.kill("SIGKILL");
-            resolve();
-          }, 3000);
-          adapter.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
+        await closeGracefully(session);
       }
     }
 
@@ -1253,10 +1074,9 @@ rl.on("line", (line) => {
     }
 
     {
-      const adapter = spawn(process.execPath, ["adapter.mjs"], {
-        cwd: path.join(rootDir, "plugins/mistral-vibe"),
-        env: {
-          ...process.env,
+      const session = startAdapterSession(
+        path.join(rootDir, "plugins/mistral-vibe"),
+        {
           HOME: tmpHome,
           USERPROFILE: tmpHome,
           VIBE_HOME: vibeHomeDir,
@@ -1264,36 +1084,9 @@ rl.on("line", (line) => {
           PROMPT_TIMEOUT_STATE: promptTimeoutStatePath,
           VIBE_PROMPT_TIMEOUT_MS: "150",
         },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      const rl = readline.createInterface({ input: adapter.stdout, crlfDelay: Infinity });
-      const pending = new Map();
-      let nextId = 1;
-      rl.on("line", (line) => {
-        const t = line.trim();
-        if (!t.startsWith("{")) return;
-        const msg = JSON.parse(t);
-        if (msg.id !== undefined && pending.has(msg.id)) {
-          const p = pending.get(msg.id);
-          pending.delete(msg.id);
-          p.resolve(msg);
-        }
-      });
-      const rpc = (method, params = {}) =>
-        new Promise((resolve, reject) => {
-          const id = nextId++;
-          const timer = setTimeout(() => {
-            pending.delete(id);
-            reject(new Error(`Timeout waiting for ${method} (id=${id})`));
-          }, 5000);
-          pending.set(id, {
-            resolve: (msg) => {
-              clearTimeout(timer);
-              resolve(msg);
-            },
-          });
-          adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-        });
+        { defaultTimeoutMs: 5000 },
+      );
+      const rpc = (method, params = {}) => session.rpcRaw(method, params);
       try {
         const created = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
         assert.equal(created.result?.sessionId, "vibe_prompt_timeout_sess_1");
@@ -1320,17 +1113,7 @@ rl.on("line", (line) => {
         }
         assert.deepEqual(cancelled, ["prompt_timeout_sess_1"]);
       } finally {
-        adapter.stdin.end();
-        await new Promise((resolve) => {
-          const timer = setTimeout(() => {
-            adapter.kill("SIGKILL");
-            resolve();
-          }, 3000);
-          adapter.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
+        await closeGracefully(session);
       }
     }
   }
