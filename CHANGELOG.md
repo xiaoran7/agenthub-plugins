@@ -58,6 +58,7 @@
 
 ### Fixed & Improved
 
+- **`copilot_cli` (`1.0.1`)**: Validated explicit `COPILOT_CLI_BIN` overrides (missing path, directory, and POSIX `EACCES`), parsed `--version` from `stdout` only with a `1 MiB` buffer, classified bounded 4 KiB `stderr` into fixed categories without leaking raw `stderr` in probe or JSON-RPC errors, enforced configurable `COPILOT_PROBE_TIMEOUT_MS` (`2500` ms), `COPILOT_REQUEST_TIMEOUT_MS` (`30000` ms), and `COPILOT_PROMPT_TIMEOUT_MS` (`600000` ms) with `SIGTERM`->`SIGKILL` reaping, stalled-child recycling, and session-scoped permission cleanup, and expanded isolated fake-CLI tests in `scripts/validate-plugins.mjs`.
 - **`kiro_cli` (`1.0.1`)**：校验二进制路径与版本，探测异常不回显命令输出。控制超时回收阻塞进程，退出时限时清理；提示词超时同时取消对应审批，保留后续排队轮次。覆盖超时后续用和异常诊断回归。
 - **`dsh_acp` (`1.0.1`)**：检查显式二进制路径、限时探测与控制请求，进程退出仅返回诊断分类。提示词超时取消对应会话并拒绝过期授权，隔离不同会话重用相同工具编号时的输入信息。
 - **`repomix` (`1.0.1`)**：临时输出和配置位于目标目录外，固定安全检查并隔离 Windows 与 Unix 配置目录，预检旧版迁移文件；强制清理超时进程，过滤临时路径与敏感输出，核验令牌预算及失败路径。

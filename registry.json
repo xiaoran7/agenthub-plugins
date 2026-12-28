@@ -303,7 +303,7 @@
       "id": "copilot_cli",
       "name": "Copilot CLI",
       "display_name": "GitHub Copilot CLI",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "GitHub Copilot CLI ACP stdio adapter supporting launch, streaming, turn cancellation, bidirectional tool permission approvals, and authentication diagnostics",
       "author": "Tanner",
@@ -340,8 +340,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/copilot-cli/adapter.mjs",
-          "sha256": "2105c38eecd0fe534d2c3112fea91c73fc43879504f21168d7a003567967dcf1",
-          "size": 22157
+          "sha256": "ddea554cfb293ad98ee153c91bf4026857841972dec85497de3e0faa4a8a3880",
+          "size": 38386
         },
         {
           "path": "icon.svg",
@@ -352,7 +352,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/copilot-cli/plugin.json",
-          "sha256": "373b724245fa7b01011b82201279c473b80944caa764a2c97a91b237ab3a0233",
+          "sha256": "80b6311e8ee40d25d196bcd01b796640e24f16d385f7fbb8f599a3fe01a7dccf",
           "size": 956
         }
       ]

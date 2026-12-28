@@ -2996,6 +2996,345 @@ rl.on("line", (line) => {
   } finally {
     immCancelSession.close();
   }
+
+  // 5j. Explicit COPILOT_CLI_BIN override diagnostics (missing path, directory, and 0644 EACCES)
+  const copilotMissingOverridePath = path.join(copilotHome, "missing-copilot-bin");
+  const [cMissingOverrideProbe] = await callAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: copilotMissingOverridePath, PATH: "" }),
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(cMissingOverrideProbe.available, false);
+  assert.equal(cMissingOverrideProbe.binary_path, null);
+  assert.match(String(cMissingOverrideProbe.error || ""), /COPILOT_CLI_BIN/);
+  assert.match(String(cMissingOverrideProbe.error || ""), /does not exist/i);
+
+  const [cDirOverrideProbe] = await callAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: copilotHome, PATH: "" }),
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(cDirOverrideProbe.available, false);
+  assert.equal(cDirOverrideProbe.binary_path, null);
+  assert.match(String(cDirOverrideProbe.error || ""), /COPILOT_CLI_BIN/);
+  assert.match(String(cDirOverrideProbe.error || ""), /directory/i);
+
+  if (process.platform !== "win32") {
+    const nonExecCopilot = path.join(copilotHome, "copilot-nonexec-0644");
+    fs.writeFileSync(nonExecCopilot, "#!/bin/sh\necho 1.0.129\n", "utf8");
+    fs.chmodSync(nonExecCopilot, 0o644);
+    const [cNonExecProbe] = await callAdapter(
+      copilotPluginDir,
+      isolatedCopilotEnv({ COPILOT_CLI_BIN: nonExecCopilot, PATH: "" }),
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(cNonExecProbe.available, false);
+    assert.equal(cNonExecProbe.binary_path, null);
+    assert.match(String(cNonExecProbe.error || ""), /COPILOT_CLI_BIN/);
+    assert.match(String(cNonExecProbe.error || ""), /EACCES|non-executable/i);
+  }
+
+  // 5k. Raw stderr secret redaction on --version probe, --acp probe, and child exit
+  const secretVersionToken = "ghp_SECRET_VERSION_PROBE_TOKEN_999";
+  const fakeSecretVersionBin = writeFakeCopilotCli(
+    "fake-copilot-secret-version",
+    `
+process.stderr.write("fatal: token=${secretVersionToken}\\n");
+process.exit(1);
+`,
+  );
+  const [cSecretVersionProbe] = await callAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeSecretVersionBin }),
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(cSecretVersionProbe.available, false);
+  assert.match(String(cSecretVersionProbe.error || ""), /process exit error/i);
+  assert.equal(String(cSecretVersionProbe.error || "").includes(secretVersionToken), false);
+
+  const secretAcpProbeToken = "ghp_SECRET_ACP_PROBE_TOKEN_888";
+  const fakeSecretAcpProbeBin = writeFakeCopilotCli(
+    "fake-copilot-secret-acp-probe",
+    `
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+process.stderr.write("Unauthorized: token=${secretAcpProbeToken}\\n");
+process.exit(1);
+`,
+  );
+  const [cSecretAcpProbe] = await callAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeSecretAcpProbeBin }),
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(cSecretAcpProbe.available, false);
+  assert.equal(cSecretAcpProbe.authenticated, false);
+  assert.match(String(cSecretAcpProbe.error || ""), /copilot login/i);
+  assert.equal(String(cSecretAcpProbe.error || "").includes(secretAcpProbeToken), false);
+
+  const secretChildExitToken = "ghp_SECRET_CHILD_EXIT_TOKEN_777";
+  const fakeSecretChildExitBin = writeFakeCopilotCli(
+    "fake-copilot-secret-child-exit",
+    `
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stderr.write("crash dump secret=${secretChildExitToken}\\n");
+    process.exit(2);
+  }
+});
+`,
+  );
+  const [cSecretExitNewRaw] = await callAdapterRaw(
+    copilotPluginDir,
+    isolatedCopilotEnv({ COPILOT_CLI_BIN: fakeSecretChildExitBin }),
+    [["session/new", { cwd: copilotHome, mcpServers: [] }]],
+  );
+  assert.equal(cSecretExitNewRaw.error?.code, -32000);
+  assert.match(String(cSecretExitNewRaw.error?.message || ""), /process exit error/i);
+  assert.equal(String(cSecretExitNewRaw.error?.message || "").includes(secretChildExitToken), false);
+
+  // 5l. SIGTERM-ignoring probe is force-killed with SIGKILL on COPILOT_PROBE_TIMEOUT_MS
+  const hangProbePidFile = path.join(copilotHome, "hang-probe-pid.txt");
+  const fakeHangProbeBin = writeFakeCopilotCli(
+    "fake-copilot-hang-probe",
+    `
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+process.on("SIGTERM", () => {});
+fs.writeFileSync(${JSON.stringify(hangProbePidFile)}, String(process.pid), "utf8");
+setInterval(() => {}, 1000);
+`,
+  );
+  const [cHangProbe] = await callAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({
+      COPILOT_CLI_BIN: fakeHangProbeBin,
+      COPILOT_PROBE_TIMEOUT_MS: "200",
+    }),
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(cHangProbe.available, false);
+  assert.match(String(cHangProbe.error || ""), /timed out/i);
+  if (process.platform !== "win32" && fs.existsSync(hangProbePidFile)) {
+    const hangPid = Number(fs.readFileSync(hangProbePidFile, "utf8").trim());
+    assert.ok(Number.isInteger(hangPid) && hangPid > 0);
+    let alive = true;
+    for (let i = 0; i < 10; i += 1) {
+      try {
+        process.kill(hangPid, 0);
+        await new Promise((r) => setTimeout(r, 30));
+      } catch (err) {
+        if (err && err.code === "ESRCH") {
+          alive = false;
+          break;
+        }
+      }
+    }
+    assert.equal(alive, false, "Timed-out SIGTERM-ignoring probe process must be reaped via SIGKILL");
+  }
+
+  // 5m. COPILOT_REQUEST_TIMEOUT_MS recycles stalled child with SIGKILL and next session/new spawns cleanly
+  const reqTimeoutAttemptFile = path.join(copilotHome, "req-timeout-attempt.txt");
+  const reqTimeoutStallPidFile = path.join(copilotHome, "req-timeout-stall-pid.txt");
+  const fakeReqTimeoutBin = writeFakeCopilotCli(
+    "fake-copilot-req-timeout",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const attemptFile = ${JSON.stringify(reqTimeoutAttemptFile)};
+const stallPidFile = ${JSON.stringify(reqTimeoutStallPidFile)};
+const attempt = fs.existsSync(attemptFile) ? Number(fs.readFileSync(attemptFile, "utf8")) + 1 : 1;
+fs.writeFileSync(attemptFile, String(attempt), "utf8");
+if (attempt === 1) {
+  process.on("SIGTERM", () => {});
+  fs.writeFileSync(stallPidFile, String(process.pid), "utf8");
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    if (attempt === 1) {
+      // Stall indefinitely on first attempt
+      return;
+    }
+    process.stdout.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { sessionId: "native_recovered_" + attempt, attempt, pid: process.pid },
+      }) + "\\n",
+    );
+  }
+});
+`,
+  );
+  const reqTimeoutSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({
+      COPILOT_CLI_BIN: fakeReqTimeoutBin,
+      COPILOT_REQUEST_TIMEOUT_MS: "250",
+    }),
+  );
+  try {
+    const stalledRes = await reqTimeoutSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] });
+    assert.equal(stalledRes.error?.code, -32000);
+    assert.match(String(stalledRes.error?.message || ""), /timed out.*session\/new/i);
+
+    if (process.platform !== "win32" && fs.existsSync(reqTimeoutStallPidFile)) {
+      const stalledPid = Number(fs.readFileSync(reqTimeoutStallPidFile, "utf8").trim());
+      let stalledAlive = true;
+      for (let i = 0; i < 10; i += 1) {
+        try {
+          process.kill(stalledPid, 0);
+          await new Promise((r) => setTimeout(r, 30));
+        } catch (err) {
+          if (err && err.code === "ESRCH") {
+            stalledAlive = false;
+            break;
+          }
+        }
+      }
+      assert.equal(stalledAlive, false, "Stalled child must be reaped via SIGKILL after request timeout");
+    }
+
+    const recoveredRes = await reqTimeoutSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] });
+    assert.equal(recoveredRes.error, undefined);
+    assert.equal(recoveredRes.result?.sessionId, "copilot_native_recovered_2");
+    assert.equal(recoveredRes.result?.attempt, 2);
+  } finally {
+    reqTimeoutSession.close();
+  }
+
+  // 5n. COPILOT_PROMPT_TIMEOUT_MS sends native session/cancel, clears session-scoped permissions, and recovers
+  const promptTimeoutTraceFile = path.join(copilotHome, "prompt-timeout-trace.ndjson");
+  const fakePromptTimeoutBin = writeFakeCopilotCli(
+    "fake-copilot-prompt-timeout",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("GitHub Copilot CLI 1.0.129\\n");
+  process.exit(0);
+}
+const traceFile = ${JSON.stringify(promptTimeoutTraceFile)};
+const record = (entry) => fs.appendFileSync(traceFile, JSON.stringify(entry) + "\\n", "utf8");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "native_pt_1" } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    record({ method: "session/prompt", sessionId: msg.params?.sessionId, text });
+    if (text === "hang-with-perm") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "session/request_permission",
+        params: {
+          sessionId: msg.params.sessionId,
+          toolCall: { toolCallId: "tc_hang", title: "Stalled tool" },
+          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
+        },
+      }) + "\\n");
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    record({ method: "session/cancel", sessionId: msg.params?.sessionId });
+    return;
+  }
+  if (msg.id === 42 && msg.method === undefined) {
+    record({ method: "stale_perm_reply", id: msg.id });
+  }
+});
+`,
+  );
+  const promptTimeoutSession = startInteractiveAdapter(
+    copilotPluginDir,
+    isolatedCopilotEnv({
+      COPILOT_CLI_BIN: fakePromptTimeoutBin,
+      COPILOT_PROMPT_TIMEOUT_MS: "250",
+    }),
+  );
+  try {
+    const ptNew = await promptTimeoutSession.rpcRaw("session/new", { cwd: copilotHome, mcpServers: [] });
+    assert.equal(ptNew.result?.sessionId, "copilot_native_pt_1");
+
+    const stalledPromptPromise = promptTimeoutSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_pt_1",
+      prompt: [{ type: "text", text: "hang-with-perm" }],
+    });
+    const stalledPermReq = await promptTimeoutSession.waitForRequest(
+      (r) => r.method === "session/request_permission" && r.params?.sessionId === "copilot_native_pt_1",
+    );
+    const stalledPromptRes = await stalledPromptPromise;
+    assert.equal(stalledPromptRes.error?.code, -32000);
+    assert.match(String(stalledPromptRes.error?.message || ""), /timed out.*session\/prompt/i);
+
+    // Late permission response for the timed-out session must be ignored (already cleared)
+    promptTimeoutSession.respond(stalledPermReq.id, {
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+
+    const recoveredPromptRes = await promptTimeoutSession.rpcRaw("session/prompt", {
+      sessionId: "copilot_native_pt_1",
+      prompt: [{ type: "text", text: "after-timeout" }],
+    });
+    assert.equal(recoveredPromptRes.error, undefined);
+    assert.equal(recoveredPromptRes.result?.stopReason, "end_turn");
+
+    const ptTrace = fs
+      .readFileSync(promptTimeoutTraceFile, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(ptTrace, [
+      { method: "session/prompt", sessionId: "native_pt_1", text: "hang-with-perm" },
+      { method: "session/cancel", sessionId: "native_pt_1" },
+      { method: "session/prompt", sessionId: "native_pt_1", text: "after-timeout" },
+    ]);
+  } finally {
+    promptTimeoutSession.close();
+  }
   console.log("PASS: copilot_cli ACP plugin isolated fake-CLI tests");
 
   // 6. Qoder CLI plugin tests (isolated fake CLI, missing CLI, offline history, security, Windows shim)

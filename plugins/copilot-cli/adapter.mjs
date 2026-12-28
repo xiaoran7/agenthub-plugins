@@ -6,10 +6,31 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-copilot-cli-acp";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 const ACP_PROTOCOL_VERSION = 1;
 const SESSION_PREFIX = "copilot_";
 const MAX_STDERR_BYTES = 4096;
+const MAX_VERSION_BUFFER_BYTES = 1024 * 1024;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const DEFAULT_KILL_GRACE_MS = 500;
+
+function resolveTimeoutMs(envName, fallbackMs, env = process.env) {
+  const raw = String(env?.[envName] || "").trim();
+  if (!/^\d+$/.test(raw)) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_TIMEOUT_MS
+    ? parsed
+    : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
 
 const CAPABILITIES = Object.freeze({
   discover: false,
@@ -42,6 +63,18 @@ function childEnv(baseEnv = process.env) {
 function isRegularFile(filePath) {
   try {
     return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExecutableFile(filePath, platform = process.platform) {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
@@ -99,39 +132,90 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-export function discoverCopilotBinary(env = process.env, platform = process.platform) {
-  const override = (env.COPILOT_CLI_BIN || "").trim();
+function inspectOverridePath(overridePath, platform = process.platform) {
+  try {
+    if (!fs.existsSync(overridePath)) {
+      return {
+        binary: null,
+        error: `COPILOT_CLI_BIN points to a path that does not exist: ${overridePath}. Update or unset COPILOT_CLI_BIN, install \`@github/copilot\`, and run \`copilot login\`.`,
+      };
+    }
+    const stat = fs.statSync(overridePath);
+    if (!stat.isFile()) {
+      return {
+        binary: null,
+        error: `COPILOT_CLI_BIN must point to a file, not a directory: ${overridePath}. Update or unset COPILOT_CLI_BIN to use default copilot discovery.`,
+      };
+    }
+    if (platform !== "win32") {
+      try {
+        fs.accessSync(overridePath, fs.constants.X_OK);
+      } catch (accessErr) {
+        const code =
+          accessErr && typeof accessErr === "object" && "code" in accessErr && accessErr.code
+            ? String(accessErr.code)
+            : "EACCES";
+        return {
+          binary: null,
+          error: `COPILOT_CLI_BIN points to a non-executable file (permission error: ${code}): ${overridePath}. Ensure the binary is executable (for example, chmod +x) or update or unset COPILOT_CLI_BIN.`,
+        };
+      }
+    }
+    return { binary: overridePath, error: null };
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err && err.code
+        ? String(err.code)
+        : "unknown";
+    return {
+      binary: null,
+      error: `COPILOT_CLI_BIN cannot be accessed (${code}): ${overridePath}. Update or unset COPILOT_CLI_BIN and try again.`,
+    };
+  }
+}
+
+export function inspectCopilotBinary(env = process.env, platform = process.platform) {
+  const override = String(env?.COPILOT_CLI_BIN || "").trim();
   if (override) {
-    return isRegularFile(override) ? override : null;
+    return inspectOverridePath(override, platform);
   }
 
-  const pathEnv = (env.PATH || "").split(path.delimiter).filter(Boolean);
+  const pathEnv = String(env?.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `copilot${ext}`);
-      if (isRegularFile(full)) return full;
+      if (isExecutableFile(full, platform)) return { binary: full, error: null };
     }
   }
 
-  const home = env.USERPROFILE || env.HOME || os.homedir();
-  const candidates =
-    platform === "win32"
-      ? [
-          path.join(home, "AppData", "Roaming", "npm", "copilot.cmd"),
-          path.join(home, ".local", "bin", "copilot.exe"),
-          path.join(home, ".local", "bin", "copilot"),
-        ]
-      : [
-          path.join(home, ".local", "bin", "copilot"),
-          path.join(home, ".local", "bin", "copilot.exe"),
-          path.join(home, "AppData", "Roaming", "npm", "copilot.cmd"),
-        ];
-  for (const candidate of candidates) {
-    if (isRegularFile(candidate)) return candidate;
+  const home = String(env?.USERPROFILE || env?.HOME || os.homedir() || "").trim();
+  if (home) {
+    const candidates =
+      platform === "win32"
+        ? [
+            path.join(home, "AppData", "Roaming", "npm", "copilot.cmd"),
+            path.join(home, ".local", "bin", "copilot.exe"),
+            path.join(home, ".local", "bin", "copilot"),
+          ]
+        : [
+            path.join(home, ".local", "bin", "copilot"),
+            path.join(home, ".local", "bin", "copilot.exe"),
+            path.join(home, "AppData", "Roaming", "npm", "copilot.cmd"),
+          ];
+    for (const candidate of candidates) {
+      if (isExecutableFile(candidate, platform)) return { binary: candidate, error: null };
+    }
   }
 
-  return null;
+  return {
+    binary: null,
+    error: missingBinaryDiagnostic(),
+  };
+}
+
+export function discoverCopilotBinary(env = process.env, platform = process.platform) {
+  return inspectCopilotBinary(env, platform).binary;
 }
 
 function isAuthError(code, message) {
@@ -163,9 +247,124 @@ function missingBinaryDiagnostic() {
   return "GitHub Copilot CLI (`copilot`) was not found via COPILOT_CLI_BIN, PATH, or default install locations. Install `@github/copilot` and run `copilot login`.";
 }
 
-function appendBounded(buf, chunk) {
-  const next = buf + chunk;
-  return next.length > MAX_STDERR_BYTES ? next.slice(next.length - MAX_STDERR_BYTES) : next;
+function createStderrCollector(limit = MAX_STDERR_BYTES) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
+
+function classifyCopilotExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run `copilot --version` in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+(?:token|credentials?|api[\s_-]?key)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|copilot\s+login|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run `copilot login` in your terminal to sign in, then retry.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run `copilot --version` in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found|shared\s+libraries)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that `@github/copilot` is installed properly or update COPILOT_CLI_BIN.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run `copilot --version` in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run `copilot --version` in a terminal to inspect local diagnostics and check your installation or authentication.",
+  };
+}
+
+function formatCopilotExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyCopilotExitDiagnostics(code, signal, stderrText);
+  return createRpcError(-32000, `GitHub Copilot CLI ACP process ${status} (${category}). ${hint}`);
+}
+
+function formatCopilotSpawnError(err) {
+  const code = err && typeof err === "object" && "code" in err && err.code ? String(err.code) : "";
+  if (code === "EACCES" || code === "EPERM") {
+    return createRpcError(
+      -32000,
+      `Failed to launch GitHub Copilot CLI (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update COPILOT_CLI_BIN.`,
+    );
+  }
+  if (code === "ENOENT") {
+    return createRpcError(
+      -32000,
+      "Failed to launch GitHub Copilot CLI (missing binary or dependency: ENOENT). Verify that `@github/copilot` is installed properly or update COPILOT_CLI_BIN.",
+    );
+  }
+  if (code === "ENOEXEC") {
+    return createRpcError(
+      -32000,
+      "Failed to launch GitHub Copilot CLI (invalid executable: ENOEXEC). Verify that COPILOT_CLI_BIN points to a runnable executable.",
+    );
+  }
+  return createRpcError(
+    -32000,
+    `Failed to launch GitHub Copilot CLI (spawn error${code ? `: ${code}` : ""}). Verify that \`@github/copilot\` is installed and COPILOT_CLI_BIN points to a valid executable.`,
+  );
+}
+
+function classifyCopilotProbeSpawnError(err, timeoutMs, label = "version probe") {
+  const code = err && typeof err === "object" && "code" in err && err.code ? String(err.code) : "";
+  if (code === "ETIMEDOUT") {
+    return `GitHub Copilot CLI ${label} timed out after ${formatDuration(timeoutMs)} (probe timeout). Run \`copilot --version\` in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `GitHub Copilot CLI ${label} failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update COPILOT_CLI_BIN.`;
+  }
+  if (code === "ENOENT") {
+    return `GitHub Copilot CLI ${label} failed (missing binary or dependency: ENOENT). Verify that \`@github/copilot\` is installed properly or update COPILOT_CLI_BIN.`;
+  }
+  if (code === "ENOEXEC") {
+    return `GitHub Copilot CLI ${label} failed (invalid executable: ENOEXEC). Verify that COPILOT_CLI_BIN points to a runnable executable.`;
+  }
+  return `GitHub Copilot CLI ${label} failed (spawn error${code ? `: ${code}` : ""}). Verify that \`@github/copilot\` is installed and COPILOT_CLI_BIN points to a valid executable.`;
 }
 
 function writeOut(msg) {
@@ -219,11 +418,38 @@ function unregisterTurn(sessionKey, turn) {
 }
 
 function isInstanceAlive(instance) {
-  return Boolean(instance && instance.proc && !instance.proc.killed && instance.proc.exitCode === null);
+  return Boolean(
+    instance &&
+      instance.proc &&
+      !instance.proc.killed &&
+      instance.proc.exitCode === null &&
+      instance.proc.signalCode === null,
+  );
 }
 
 function isInstanceReady(instance) {
   return Boolean(isInstanceAlive(instance) && instance.initialized);
+}
+
+function writeChildStdin(instance, payload) {
+  if (
+    !isInstanceAlive(instance) ||
+    !instance.proc.stdin ||
+    instance.proc.stdin.destroyed ||
+    !instance.proc.stdin.writable
+  ) {
+    throw createRpcError(-32000, "GitHub Copilot CLI child stdin is not writable");
+  }
+  instance.proc.stdin.write(JSON.stringify(payload) + "\n");
+}
+
+function clearSessionPermissions(instance, sessionKey) {
+  if (!instance || !sessionKey) return;
+  for (const [hostReqId, entry] of instance.permissions.entries()) {
+    if (entry && entry.sessionKey === sessionKey) {
+      instance.permissions.delete(hostReqId);
+    }
+  }
 }
 
 function detachChildInstance(instance) {
@@ -244,13 +470,114 @@ function rejectInstancePending(instance, err) {
   instance.pending.clear();
 }
 
-function killChildProcess(proc) {
-  if (!proc || proc.killed || proc.exitCode !== null) return;
+function forceKillChild(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   try {
-    proc.kill();
+    proc.kill("SIGKILL");
   } catch {
     // ignore
   }
+}
+
+function terminateChildProcess(proc, { graceMs = DEFAULT_KILL_GRACE_MS, immediate = false } = {}) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    if (proc.stdin && !proc.stdin.destroyed) {
+      proc.stdin.end();
+    }
+  } catch {
+    // ignore
+  }
+  if (immediate) {
+    forceKillChild(proc);
+    return;
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // ignore
+  }
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  const killTimer = setTimeout(() => {
+    forceKillChild(proc);
+  }, graceMs);
+  killTimer.unref?.();
+  const clearKillTimer = () => clearTimeout(killTimer);
+  proc.once("exit", clearKillTimer);
+  proc.once("error", clearKillTimer);
+}
+
+function recycleChildInstance(instance, err, { immediate = false } = {}) {
+  if (!instance) return;
+  detachChildInstance(instance);
+  if (err) {
+    rejectInstancePending(instance, err);
+  }
+  try {
+    instance.rl?.close();
+  } catch {
+    // ignore
+  }
+  terminateChildProcess(instance.proc, { immediate });
+}
+
+let shutdownPromise = null;
+async function shutdownAndExit(exitCode = 0) {
+  if (shutdownPromise) {
+    await shutdownPromise;
+    process.exit(exitCode);
+    return;
+  }
+  shutdownPromise = (async () => {
+    const instance = activeChild;
+    if (!instance) return;
+    detachChildInstance(instance);
+    rejectInstancePending(instance, createRpcError(-32000, "GitHub Copilot CLI adapter shutting down"));
+    try {
+      instance.rl?.close();
+    } catch {
+      // ignore
+    }
+    const proc = instance.proc;
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+    try {
+      if (proc.stdin && !proc.stdin.destroyed) {
+        proc.stdin.end();
+      }
+    } catch {
+      // ignore
+    }
+    const waitExit = new Promise((resolve) => {
+      proc.once("exit", () => resolve(true));
+      proc.once("error", () => resolve(true));
+    });
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    let graceTimer;
+    const exitedInGrace = await Promise.race([
+      waitExit,
+      new Promise((resolve) => {
+        graceTimer = setTimeout(() => resolve(false), DEFAULT_KILL_GRACE_MS);
+      }),
+    ]);
+    if (graceTimer) clearTimeout(graceTimer);
+    if (!exitedInGrace && proc.exitCode === null && proc.signalCode === null) {
+      forceKillChild(proc);
+      let killTimer;
+      await Promise.race([
+        waitExit,
+        new Promise((resolve) => {
+          killTimer = setTimeout(() => resolve(false), 200);
+        }),
+      ]);
+      if (killTimer) clearTimeout(killTimer);
+    }
+  })();
+  await shutdownPromise;
+  process.exit(exitCode);
 }
 
 function spawnCopilotChild(bin, acpArgs) {
@@ -262,12 +589,14 @@ function spawnCopilotChild(bin, acpArgs) {
   });
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+  const stderrCollector = createStderrCollector(MAX_STDERR_BYTES);
   const instance = {
     proc,
     rl,
     acpArgs: [...acpArgs],
     initialized: false,
-    stderr: "",
+    closed: false,
+    stderrCollector,
     pending: new Map(),
     permissions: new Map(),
   };
@@ -281,9 +610,8 @@ function spawnCopilotChild(bin, acpArgs) {
   }
 
   if (proc.stderr) {
-    proc.stderr.setEncoding("utf8");
     proc.stderr.on("data", (chunk) => {
-      instance.stderr = appendBounded(instance.stderr, chunk);
+      stderrCollector.append(chunk);
     });
   }
 
@@ -321,30 +649,35 @@ function spawnCopilotChild(bin, acpArgs) {
 
     if (msg.method === "session/request_permission" && hasId) {
       const hostReqId = `copilotperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      instance.permissions.set(hostReqId, msg.id);
       const nextParams = msg.params ? { ...msg.params } : {};
+      let sessionKey = "";
       if (nextParams.sessionId) {
-        nextParams.sessionId = toPrefixedId(nextParams.sessionId);
+        sessionKey = toPrefixedId(nextParams.sessionId);
+        nextParams.sessionId = sessionKey;
       }
+      instance.permissions.set(hostReqId, { childReqId: msg.id, sessionKey });
       writeOut({ ...msg, id: hostReqId, params: nextParams });
     }
   });
 
-  proc.on("error", (err) => {
-    rejectInstancePending(
-      instance,
-      createRpcError(-32000, `Failed to start GitHub Copilot CLI: ${err.message}`),
-    );
+  const settleInstanceClose = (err) => {
+    if (instance.closed) return;
+    instance.closed = true;
+    rejectInstancePending(instance, err);
     detachChildInstance(instance);
+    try {
+      rl.close();
+    } catch {
+      // ignore
+    }
+  };
+
+  proc.on("error", (err) => {
+    settleInstanceClose(formatCopilotSpawnError(err));
   });
 
   proc.on("exit", (code, signal) => {
-    const detail = instance.stderr.trim();
-    const exitSummary = detail
-      ? `copilot_acp_exited (code=${code ?? "null"}, signal=${signal ?? "null"}): ${detail}`
-      : `copilot_acp_exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
-    rejectInstancePending(instance, createRpcError(-32000, exitSummary));
-    detachChildInstance(instance);
+    settleInstanceClose(formatCopilotExitError(code, signal, stderrCollector.getText()));
   });
 
   proc.on("close", () => {
@@ -360,7 +693,7 @@ function spawnCopilotChild(bin, acpArgs) {
 
 function childRequest(instance, method, params, timeoutMs = 0) {
   if (!isInstanceAlive(instance)) {
-    return Promise.reject(createRpcError(-32000, "copilot_acp_not_running"));
+    return Promise.reject(createRpcError(-32000, "GitHub Copilot CLI ACP process is not running"));
   }
   const id = childNextId++;
   return new Promise((resolve, reject) => {
@@ -377,16 +710,26 @@ function childRequest(instance, method, params, timeoutMs = 0) {
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         instance.pending.delete(String(id));
-        wrappedReject(createRpcError(-32000, `Timed out waiting for Copilot CLI response to ${method}`));
+        wrappedReject(
+          createRpcError(
+            -32000,
+            `Timed out waiting for Copilot CLI response to ${method} after ${formatDuration(timeoutMs)}`,
+            { timedOut: true, method },
+          ),
+        );
       }, timeoutMs);
     }
 
     instance.pending.set(String(id), { resolve: wrappedResolve, reject: wrappedReject });
     try {
-      instance.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      writeChildStdin(instance, { jsonrpc: "2.0", id, method, params });
     } catch (err) {
       instance.pending.delete(String(id));
-      wrappedReject(createRpcError(-32000, err instanceof Error ? err.message : String(err)));
+      wrappedReject(
+        err instanceof Error && typeof err.code === "number"
+          ? err
+          : createRpcError(-32000, err instanceof Error ? err.message : String(err)),
+      );
     }
   });
 }
@@ -401,11 +744,12 @@ async function ensureChildInit() {
   }
 
   const currentInit = (async () => {
-    const bin = discoverCopilotBinary();
+    const { binary: bin, error: inspectError } = inspectCopilotBinary();
     if (!bin) {
-      throw createRpcError(-32000, missingBinaryDiagnostic());
+      throw createRpcError(-32000, inspectError || missingBinaryDiagnostic());
     }
 
+    const requestTimeoutMs = resolveTimeoutMs("COPILOT_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
     const initParams = {
       protocolVersion: ACP_PROTOCOL_VERSION,
       clientInfo: { name: "AgentHub", version: "2.8.0" },
@@ -422,23 +766,22 @@ async function ensureChildInit() {
       const acpArgs = candidates[i];
       if (activeChild) {
         const stale = activeChild;
-        detachChildInstance(stale);
-        killChildProcess(stale.proc);
+        recycleChildInstance(stale, null, { immediate: false });
       }
       const instance = spawnCopilotChild(bin, acpArgs);
       try {
-        await childRequest(instance, "initialize", initParams, 5000);
+        await childRequest(instance, "initialize", initParams, requestTimeoutMs);
         if (!isInstanceAlive(instance) || activeChild !== instance) {
-          throw createRpcError(-32000, "copilot_acp_exited during initialize");
+          throw createRpcError(-32000, "GitHub Copilot CLI ACP process exited during initialize");
         }
         instance.initialized = true;
         return instance;
       } catch (err) {
         lastErr = err;
-        const stderrSnapshot = instance.stderr;
-        detachChildInstance(instance);
-        killChildProcess(instance.proc);
-        const canFallback = i === 0 && isStdioFlagRejected(stderrSnapshot, err?.message);
+        const stderrSnapshot = instance.stderrCollector.getText();
+        const timedOut = Boolean(err?.data?.timedOut);
+        recycleChildInstance(instance, null, { immediate: timedOut });
+        const canFallback = !timedOut && i === 0 && isStdioFlagRejected(stderrSnapshot, err?.message);
         if (!canFallback) {
           throw err;
         }
@@ -459,10 +802,22 @@ async function ensureChildInit() {
 }
 
 async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
-  const spec = resolveSpawnSpec(bin, acpArgs);
+  let spec;
+  try {
+    spec = resolveSpawnSpec(bin, acpArgs);
+  } catch {
+    return {
+      ok: false,
+      stderr: "",
+      rpcError: false,
+      error:
+        "GitHub Copilot CLI ACP probe failed (invalid executable specification). Verify COPILOT_CLI_BIN points to a valid executable.",
+      code: -32000,
+    };
+  }
   return new Promise((resolve) => {
     let settled = false;
-    let stderrBuf = "";
+    const stderrCollector = createStderrCollector(MAX_STDERR_BYTES);
     let proc;
     try {
       proc = spawn(spec.command, spec.args, {
@@ -474,13 +829,14 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
       resolve({
         ok: false,
         stderr: "",
-        error: err instanceof Error ? err.message : String(err),
+        rpcError: false,
+        error: classifyCopilotProbeSpawnError(err, timeoutMs, `ACP probe (${acpArgs.join(" ")})`),
         code: -32000,
       });
       return;
     }
 
-    const finish = (outcome) => {
+    const finish = (outcome, { immediateKill = false } = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -489,23 +845,48 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
       } catch {
         // ignore
       }
-      killChildProcess(proc);
+      if (immediateKill && proc.exitCode === null && proc.signalCode === null) {
+        let done = false;
+        const complete = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(reapTimer);
+          resolve(outcome);
+        };
+        proc.once("exit", complete);
+        proc.once("error", complete);
+        const reapTimer = setTimeout(complete, 250);
+        reapTimer.unref?.();
+        forceKillChild(proc);
+        return;
+      }
+      terminateChildProcess(proc, { graceMs: 200, immediate: false });
       resolve(outcome);
     };
 
     const timer = setTimeout(() => {
-      finish({
-        ok: false,
-        stderr: stderrBuf,
-        error: `Timed out probing \`copilot ${acpArgs.join(" ")}\` initialize`,
-        code: -32000,
-      });
+      finish(
+        {
+          ok: false,
+          stderr: stderrCollector.getText(),
+          rpcError: false,
+          timedOut: true,
+          error: `GitHub Copilot CLI ACP probe (${acpArgs.join(" ")}) timed out after ${formatDuration(timeoutMs)} (probe timeout). Run \`copilot --version\` in a terminal to verify the CLI is responsive.`,
+          code: -32000,
+        },
+        { immediateKill: true },
+      );
     }, timeoutMs);
 
+    if (proc.stdin) {
+      proc.stdin.on("error", () => {
+        // ignore broken pipe
+      });
+    }
+
     if (proc.stderr) {
-      proc.stderr.setEncoding("utf8");
       proc.stderr.on("data", (chunk) => {
-        stderrBuf = appendBounded(stderrBuf, chunk);
+        stderrCollector.append(chunk);
       });
     }
 
@@ -523,14 +904,16 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
         if (msg.error) {
           finish({
             ok: false,
-            stderr: stderrBuf,
+            stderr: stderrCollector.getText(),
+            rpcError: true,
             error: msg.error.message || "Copilot CLI ACP initialize error",
             code: typeof msg.error.code === "number" ? msg.error.code : -32000,
           });
         } else {
           finish({
             ok: true,
-            stderr: stderrBuf,
+            stderr: stderrCollector.getText(),
+            rpcError: false,
             result: msg.result ?? null,
           });
         }
@@ -540,22 +923,33 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
     proc.on("error", (err) => {
       finish({
         ok: false,
-        stderr: stderrBuf,
-        error: err.message,
+        stderr: stderrCollector.getText(),
+        rpcError: false,
+        error: classifyCopilotProbeSpawnError(err, timeoutMs, `ACP probe (${acpArgs.join(" ")})`),
         code: -32000,
       });
     });
 
-    proc.on("exit", (code) => {
+    proc.on("exit", (code, signal) => {
+      const stderrText = stderrCollector.getText();
+      const status = signal
+        ? `terminated by signal ${signal}`
+        : `exited with code ${code ?? "unknown"}`;
+      const { category, hint } = classifyCopilotExitDiagnostics(code, signal, stderrText);
       finish({
         ok: false,
-        stderr: stderrBuf,
-        error: stderrBuf.trim() || `Copilot CLI exited with code ${code ?? "null"}`,
+        stderr: stderrText,
+        rpcError: false,
+        exitCategory: category,
+        error: `GitHub Copilot CLI ACP probe (${acpArgs.join(" ")}) ${status} (${category}). ${hint}`,
         code: -32000,
       });
     });
 
     try {
+      if (!proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) {
+        throw new Error("Copilot CLI probe stdin is not writable");
+      }
       proc.stdin.write(
         JSON.stringify({
           jsonrpc: "2.0",
@@ -571,8 +965,9 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
     } catch (err) {
       finish({
         ok: false,
-        stderr: stderrBuf,
-        error: err instanceof Error ? err.message : String(err),
+        stderr: stderrCollector.getText(),
+        rpcError: false,
+        error: classifyCopilotProbeSpawnError(err, timeoutMs, `ACP probe (${acpArgs.join(" ")})`),
         code: -32000,
       });
     }
@@ -580,58 +975,103 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
 }
 
 async function runProbe() {
-  const bin = discoverCopilotBinary();
+  const { binary: bin, error: inspectError } = inspectCopilotBinary();
   if (!bin) {
     return {
       available: false,
       binary_path: null,
       version: null,
-      error: missingBinaryDiagnostic(),
+      error: inspectError || missingBinaryDiagnostic(),
     };
   }
 
-  let version = null;
+  const probeTimeoutMs = resolveTimeoutMs("COPILOT_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+
+  let versionSpec;
   try {
-    const versionSpec = resolveSpawnSpec(bin, ["--version"]);
-    const out = spawnSync(versionSpec.command, versionSpec.args, {
-      encoding: "utf8",
-      timeout: 1500,
-      env: childEnv(),
-      ...versionSpec.options,
-    });
-    if (out.status === 0) {
-      const firstLine = (out.stdout || out.stderr || "")
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find(Boolean);
-      version = firstLine ? firstLine.slice(0, 120) : null;
-    }
+    versionSpec = resolveSpawnSpec(bin, ["--version"]);
   } catch {
-    // continue to ACP probe for detailed diagnostics
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error:
+        "GitHub Copilot CLI version probe failed (invalid executable specification). Verify COPILOT_CLI_BIN points to a valid executable.",
+    };
   }
 
+  const out = spawnSync(versionSpec.command, versionSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
+    maxBuffer: MAX_VERSION_BUFFER_BYTES,
+    env: childEnv(),
+    ...versionSpec.options,
+  });
+
+  if (out.error) {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: classifyCopilotProbeSpawnError(out.error, probeTimeoutMs, "version probe"),
+    };
+  }
+
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, MAX_STDERR_BYTES);
+    const { category, hint } = classifyCopilotExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `GitHub Copilot CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, MAX_STDERR_BYTES);
+    const { category, hint } = classifyCopilotExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `GitHub Copilot CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+
+  const firstLine = String(out.stdout || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean);
+  const version = firstLine ? firstLine.slice(0, 120) : null;
+
   let acpArgs = ["--acp", "--stdio"];
-  let acpProbe = await probeAcpInitialize(bin, acpArgs, 2000);
-  if (!acpProbe.ok && isStdioFlagRejected(acpProbe.stderr, acpProbe.error)) {
+  let acpProbe = await probeAcpInitialize(bin, acpArgs, probeTimeoutMs);
+  if (!acpProbe.ok && !acpProbe.timedOut && isStdioFlagRejected(acpProbe.stderr, acpProbe.error)) {
     acpArgs = ["--acp"];
-    acpProbe = await probeAcpInitialize(bin, acpArgs, 1500);
+    acpProbe = await probeAcpInitialize(bin, acpArgs, probeTimeoutMs);
   }
 
   if (!acpProbe.ok) {
-    if (isAuthError(acpProbe.code, acpProbe.error) || isAuthError(acpProbe.code, acpProbe.stderr)) {
+    if (
+      acpProbe.exitCategory === "authentication error" ||
+      isAuthError(acpProbe.code, acpProbe.error) ||
+      isAuthError(acpProbe.code, acpProbe.stderr)
+    ) {
       return {
         available: false,
         binary_path: bin,
         version,
         authenticated: false,
-        error: formatAuthDiagnostic(acpProbe.error || acpProbe.stderr),
+        error: formatAuthDiagnostic(acpProbe.rpcError ? acpProbe.error : ""),
       };
     }
     return {
       available: false,
       binary_path: bin,
       version,
-      error: `GitHub Copilot CLI ACP probe failed (${acpArgs.join(" ")}): ${acpProbe.error}`,
+      error: acpProbe.error,
     };
   }
 
@@ -665,6 +1105,8 @@ function forwardCancel(params = {}) {
     }
   }
 
+  clearSessionPermissions(targetInstance, sessionKey);
+
   if (hasPendingTurn && !hasDispatchedTurn) {
     return;
   }
@@ -672,9 +1114,7 @@ function forwardCancel(params = {}) {
   if (!isInstanceAlive(targetInstance)) return;
   const nextParams = { ...params, sessionId: nativeSid };
   try {
-    targetInstance.proc.stdin.write(
-      JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
-    );
+    writeChildStdin(targetInstance, { jsonrpc: "2.0", method: "session/cancel", params: nextParams });
   } catch {
     // ignore broken pipe
   }
@@ -699,7 +1139,16 @@ async function handleRequest(msg) {
       }
       case "session/new": {
         const instance = await ensureChildInit();
-        const res = await childRequest(instance, "session/new", params);
+        const requestTimeoutMs = resolveTimeoutMs("COPILOT_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
+        let res;
+        try {
+          res = await childRequest(instance, "session/new", params, requestTimeoutMs);
+        } catch (err) {
+          if (err?.data?.timedOut) {
+            recycleChildInstance(instance, err, { immediate: true });
+          }
+          throw err;
+        }
         const nativeSid = res?.sessionId ? String(res.sessionId) : "";
         const prefixedSid = nativeSid ? toPrefixedId(nativeSid) : "";
         if (prefixedSid && nativeSid) {
@@ -724,7 +1173,27 @@ async function handleRequest(msg) {
           const nextParams = { ...params, sessionId: nativeSid };
           turn.dispatched = true;
           turn.instance = instance;
-          const res = await childRequest(instance, "session/prompt", nextParams);
+          const promptTimeoutMs = resolveTimeoutMs("COPILOT_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS);
+          let res;
+          try {
+            res = await childRequest(instance, "session/prompt", nextParams, promptTimeoutMs);
+          } catch (err) {
+            if (err?.data?.timedOut) {
+              clearSessionPermissions(instance, sessionKey);
+              if (nativeSid && isInstanceAlive(instance)) {
+                try {
+                  writeChildStdin(instance, {
+                    jsonrpc: "2.0",
+                    method: "session/cancel",
+                    params: { sessionId: nativeSid },
+                  });
+                } catch {
+                  // best-effort cancel
+                }
+              }
+            }
+            throw err;
+          }
           sendResult(id, res ?? {});
         } finally {
           unregisterTurn(sessionKey, turn);
@@ -772,14 +1241,19 @@ if (isMain) {
       const hostKey = String(msg.id);
       const child = activeChild;
       if (child && child.permissions.has(hostKey)) {
-        const childReqId = child.permissions.get(hostKey);
+        const entry = child.permissions.get(hostKey);
         child.permissions.delete(hostKey);
+        const childReqId = entry?.childReqId;
         if (childReqId !== undefined && childReqId !== null && isInstanceAlive(child)) {
           const reply =
             msg.error !== undefined
               ? { jsonrpc: "2.0", id: childReqId, error: msg.error }
               : { jsonrpc: "2.0", id: childReqId, result: msg.result };
-          child.proc.stdin.write(JSON.stringify(reply) + "\n");
+          try {
+            writeChildStdin(child, reply);
+          } catch {
+            // ignore broken pipe
+          }
         }
       }
       return;
@@ -796,7 +1270,14 @@ if (isMain) {
   });
 
   rl.on("close", () => {
-    killChildProcess(activeChild?.proc);
-    process.exit(0);
+    void shutdownAndExit(0);
+  });
+
+  process.on("SIGINT", () => {
+    void shutdownAndExit(0);
+  });
+
+  process.on("SIGTERM", () => {
+    void shutdownAndExit(0);
   });
 }
