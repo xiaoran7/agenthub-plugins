@@ -6,6 +6,70 @@ import { StringDecoder } from "node:string_decoder";
 
 const CHILD_SHUTDOWN_SIGTERM_MS = 400;
 const CHILD_SHUTDOWN_SIGKILL_MS = 400;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const STDERR_CAPTURE_LIMIT = 4096;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function classifyPiExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'pi' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run 'pi' in a terminal to sign in or refresh your credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'pi' in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Pi CLI is installed properly or update PI_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'pi' in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'pi' in a terminal to inspect local diagnostics and check your installation or authentication.",
+  };
+}
 
 function homeDir() {
   return process.env.USERPROFILE || process.env.HOME || os.homedir();
@@ -152,10 +216,32 @@ function splitStrictLfLines(text) {
   return rawLines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
 }
 
-function discoverPiBinary() {
-  const override = (process.env.PI_BINARY || process.env.PI_CODING_AGENT_BINARY || "").trim();
-  if (override) {
-    return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
+function inspectPiBinary() {
+  const piBinary = (process.env.PI_BINARY || "").trim();
+  const piCodingAgentBinary = (process.env.PI_CODING_AGENT_BINARY || "").trim();
+  const envName = piBinary ? "PI_BINARY" : piCodingAgentBinary ? "PI_CODING_AGENT_BINARY" : null;
+  const override = piBinary || piCodingAgentBinary;
+  if (override && envName) {
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `${envName} points to a path that does not exist: ${override}. Update or unset ${envName} to use default Pi CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `${envName} must point to a file, not a directory: ${override}. Update or unset ${envName} to use default Pi CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `${envName} cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset ${envName} and try again.`,
+      };
+    }
   }
   const home = homeDir();
   const candidates = [
@@ -165,17 +251,32 @@ function discoverPiBinary() {
     path.join(home, "AppData", "Roaming", "npm", "pi.cmd"),
   ];
   for (const c of candidates) {
-    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return { binary: c, error: null };
+    } catch {
+      // ignore inaccessible candidate
+    }
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `pi${ext}`);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) return { binary: full, error: null };
+      } catch {
+        // ignore inaccessible candidate
+      }
     }
   }
-  return null;
+  return {
+    binary: null,
+    error: "pi CLI 未在 PATH 或 ~/.local/bin 中找到，请先安装 earendil-works/pi 或设置 PI_BINARY",
+  };
+}
+
+function discoverPiBinary() {
+  return inspectPiBinary().binary;
 }
 
 function parseSemver(versionStr) {
@@ -194,6 +295,89 @@ function isVersionAtLeast(versionStr, target) {
   return true;
 }
 
+function classifyPiProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `Pi CLI version probe timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'pi --version' in a terminal to verify the CLI is responsive or increase PI_PROBE_TIMEOUT_MS.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Pi CLI version probe failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update PI_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Pi CLI version probe failed (missing binary or dependency: ENOENT). Verify that Pi CLI is installed properly or update PI_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Pi CLI version probe failed (invalid executable: ENOEXEC). Verify that PI_BINARY points to a runnable executable.";
+  }
+  return `Pi CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Pi CLI is installed and PI_BINARY points to a valid executable.`;
+}
+
+function probePiBinary(binary) {
+  if (!binary) {
+    return {
+      available: false,
+      binary_path: null,
+      version: null,
+      error: "pi CLI 未在 PATH 或 ~/.local/bin 中找到，请先安装 earendil-works/pi 或设置 PI_BINARY",
+    };
+  }
+  const probeTimeoutMs = resolveTimeoutMs("PI_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+  let probeSpec;
+  try {
+    probeSpec = resolveSpawnSpec(binary, ["--version"]);
+  } catch {
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error:
+        "Pi CLI version probe failed (invalid executable specification). Verify PI_BINARY points to a valid executable.",
+    };
+  }
+  const out = spawnSync(probeSpec.command, probeSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
+    maxBuffer: 1024 * 1024,
+    ...probeSpec.options,
+  });
+  if (out.error) {
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: classifyPiProbeSpawnError(out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyPiExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: `Pi CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyPiExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: binary,
+      version: null,
+      error: `Pi CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  const version = (out.stdout || "").trim().slice(0, 80) || null;
+  return {
+    available: true,
+    binary_path: binary,
+    version,
+    error: null,
+  };
+}
+
 let cachedBinaryVersion = { binary: null, version: null };
 
 function probeBinaryVersion(binary) {
@@ -201,19 +385,12 @@ function probeBinaryVersion(binary) {
   if (cachedBinaryVersion.binary === binary && cachedBinaryVersion.version !== null) {
     return cachedBinaryVersion.version;
   }
-  try {
-    const probeSpec = resolveSpawnSpec(binary, ["--version"]);
-    const out = spawnSync(probeSpec.command, probeSpec.args, {
-      encoding: "utf8",
-      timeout: 2500,
-      ...probeSpec.options,
-    });
-    const version = out.status === 0 ? (out.stdout || "").trim().slice(0, 80) || null : null;
-    cachedBinaryVersion = { binary, version };
-    return version;
-  } catch {
-    return null;
+  const result = probePiBinary(binary);
+  if (result.available && result.version !== null) {
+    cachedBinaryVersion = { binary, version: result.version };
+    return result.version;
   }
+  return null;
 }
 
 function readJsonSafe(filePath) {
@@ -731,7 +908,7 @@ function terminateChildProcess(child) {
 
     // 2. Escalate to SIGTERM if still alive.
     sigtermTimer = setTimeout(() => {
-      if (done || child.exitCode !== null) return;
+      if (done || child.exitCode !== null || child.signalCode !== null) return;
       try {
         child.kill("SIGTERM");
       } catch {
@@ -739,7 +916,7 @@ function terminateChildProcess(child) {
       }
       // 3. Escalate to SIGKILL as final fallback.
       sigkillTimer = setTimeout(() => {
-        if (done || child.exitCode !== null) return;
+        if (done || child.exitCode !== null || child.signalCode !== null) return;
         try {
           child.kill("SIGKILL");
         } catch {
@@ -751,4 +928,4 @@ function terminateChildProcess(child) {
   });
 }
 
-export { discoverPiAgentDir, toPrefixedId, toNativeId, discoverPiBinary, isVersionAtLeast, probeBinaryVersion, readJsonSafe, decodeEncodedCwdDirName, formatToolCommand, findSessionRecord, discoverSessions, loadHistory, listLocalFallbackModels, normalizeRpcModels, inferToolKind, formatToolResultOutput, sessionState, terminateChildProcess };
+export { discoverPiAgentDir, toPrefixedId, toNativeId, inspectPiBinary, discoverPiBinary, isVersionAtLeast, probePiBinary, probeBinaryVersion, resolveTimeoutMs, formatDuration, classifyPiExitDiagnostics, readJsonSafe, decodeEncodedCwdDirName, formatToolCommand, findSessionRecord, discoverSessions, loadHistory, listLocalFallbackModels, normalizeRpcModels, inferToolKind, formatToolResultOutput, sessionState, terminateChildProcess };

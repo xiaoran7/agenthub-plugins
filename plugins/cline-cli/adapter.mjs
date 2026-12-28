@@ -33,9 +33,9 @@ const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
 
 function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
-  if (!raw) return fallbackMs;
+  if (!/^\d+$/.test(raw)) return fallbackMs;
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallbackMs;
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
 }
 
 function formatDuration(ms) {
@@ -166,6 +166,7 @@ function probeClineBinary(bin) {
   const out = spawnSync(probeSpec.command, probeSpec.args, {
     encoding: "utf8",
     timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
     maxBuffer: 1024 * 1024,
     ...probeSpec.options,
   });
@@ -294,6 +295,7 @@ function ensureClineChild() {
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
+    if (childProc !== proc) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -399,7 +401,7 @@ function childRequestOnProc(proc, method, params) {
         }
         if (!proc.killed && proc.exitCode === null && proc.signalCode === null) {
           try {
-            proc.kill("SIGTERM");
+            proc.kill("SIGKILL");
           } catch {
             // ignore
           }
@@ -752,7 +754,7 @@ if (isMain) {
   rl.on("close", () => {
     if (childProc && !childProc.killed) {
       try {
-        childProc.kill();
+        childProc.kill("SIGKILL");
       } catch {
         // ignore
       }

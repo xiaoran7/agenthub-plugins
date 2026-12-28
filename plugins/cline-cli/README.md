@@ -23,7 +23,7 @@ This adapter reads **only** standalone Cline CLI local storage under `~/.cline/d
 - `CLINE_BINARY`: Explicit path to the `cline` executable. Invalid overrides (missing path, directory, or inaccessible file) are reported explicitly by `agenthub/probe` and child launch.
 - `CLINE_DIR`: Overrides `~/.cline` (data directory resolves to `$CLINE_DIR/data`).
 - `CLINE_DATA_DIR`: Overrides the data directory directly (takes precedence over `CLINE_DIR`).
-- `CLINE_PROBE_TIMEOUT_MS`: Timeout in milliseconds for `agenthub/probe` (`cline --version`, default `2500`). Non-numeric or non-positive values fall back to the default.
+- `CLINE_PROBE_TIMEOUT_MS`: Timeout in milliseconds for `agenthub/probe` (`cline --version`, default `2500`). All three timeout settings accept decimal integers from `1` to `2147483647`; invalid values fall back to the default.
 - `CLINE_REQUEST_TIMEOUT_MS`: Timeout in milliseconds for ACP control requests (`initialize`, `session/new`, `session/load`, `session/set_mode`, `session/set_config_option`; default `30000`). Non-numeric or non-positive values fall back to the default.
 - `CLINE_PROMPT_TIMEOUT_MS`: Timeout in milliseconds for `session/prompt` turns (default `600000`). Non-numeric or non-positive values fall back to the default.
 
@@ -41,7 +41,7 @@ This adapter reads **only** standalone Cline CLI local storage under `~/.cline/d
   - `agenthub/probe` validates `CLINE_BINARY` overrides before running `cline --version` (bounded by `CLINE_PROBE_TIMEOUT_MS` and a `1 MiB` buffer) and returns `available: false` with sanitized diagnostics on spawn errors (`ETIMEDOUT`, `EACCES`, `EPERM`, `ENOENT`, `ENOEXEC`), signal terminations, or non-zero exits.
   - Child `stderr` is captured in a bounded `4096`-byte buffer for local classification into fixed error categories (signal termination, authentication error, permission error, missing binary or dependency, network or rate-limit error, or process exit error) without leaking raw `stderr` into JSON-RPC responses.
   - Guarded `error`, `close`, and `stdin` error listeners prevent uncaught `EACCES`/`EPIPE` crashes and ensure per-child cleanup without affecting a newer spawned child.
-  - Timed-out `session/prompt` calls emit a best-effort `session/cancel` notification for the active native session ID; timed-out control requests terminate the stalled child with `SIGTERM` and clear initialization state so the next request spawns a fresh child.
+  - Timed-out `session/prompt` calls emit a best-effort `session/cancel` notification for the active native session ID. Timed-out probes and control requests force-stop the stalled process even if it ignores `SIGTERM`. The next request starts a fresh child without accepting late updates from the old one.
 - **Windows `.cmd` Shim Resolution**:
   - `resolveSpawnSpec` resolves npm-generated `cline.cmd` shims — including extensionless targets such as `node_modules/cline/bin/cline` — directly to `process.execPath` with `windowsHide: true`, avoiding Node.js 22+/24+ `EINVAL` spawn errors while preserving `bin/ca-certs.cjs` CA certificate initialization.
   - Unrecognized `.cmd`/`.bat` shims fall back to `shell: true` only after rejecting unsafe shell metacharacters.

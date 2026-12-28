@@ -1017,7 +1017,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
 
     // CLINE_PROBE_TIMEOUT_MS
     const slowProbeJs = path.join(fakeClineDir, "fake-cline-slow-probe.mjs");
-    fs.writeFileSync(slowProbeJs, 'setTimeout(() => { process.stdout.write("3.0.77\\n"); }, 5000);\n');
+    fs.writeFileSync(slowProbeJs, 'process.on("SIGTERM", () => {}); setTimeout(() => { process.stdout.write("3.0.77\\n"); }, 5000);\n');
     const slowProbeBin =
       process.platform === "win32"
         ? path.join(fakeClineDir, "cline-slow-probe.cmd")
@@ -1029,6 +1029,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       fs.chmodSync(slowProbeBin, 0o755);
     }
 
+    const probeStartedAt = Date.now();
     const [probeTimeout] = await callAdapter(
       clinePluginDir,
       {
@@ -1042,6 +1043,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
     assert.equal(probeTimeout.available, false);
     assert.equal(probeTimeout.version, null);
     assert.match(String(probeTimeout.error || ""), /timed out.*probe timeout/i);
+    assert.ok(Date.now() - probeStartedAt < 4500, "a probe ignoring SIGTERM must not block until its 5s sleep completes");
 
     // CLINE_REQUEST_TIMEOUT_MS with stalled-child termination and fresh-child recovery
     const reqTimeoutStatePath = path.join(fakeClineDir, "req-timeout-count.txt");
@@ -1054,6 +1056,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         'const statePath = process.env.FAKE_CLINE_STATE;',
         'const count = fs.existsSync(statePath) ? Number(fs.readFileSync(statePath, "utf8").trim() || "0") : 0;',
         'fs.writeFileSync(statePath, String(count + 1));',
+        'if (count === 0) { process.on("SIGTERM", () => {}); fs.writeFileSync(statePath + ".pid", String(process.pid)); }',
         'const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
         'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
         'rl.on("line", (line) => {',
@@ -1083,7 +1086,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
 
     const reqTimeoutHarness = spawnInitAdapter({
       CLINE_BINARY: reqTimeoutBin,
-      CLINE_REQUEST_TIMEOUT_MS: "250",
+      CLINE_REQUEST_TIMEOUT_MS: "500",
       FAKE_CLINE_STATE: reqTimeoutStatePath,
     });
     try {
@@ -1094,6 +1097,8 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       const recoveredResp = await reqTimeoutHarness.rpc("session/new", { cwd: "/tmp/cline-req-to-2" });
       assert.equal(recoveredResp.error, undefined, `recovery session/new failed: ${recoveredResp.error?.message}`);
       assert.equal(recoveredResp.result?.sessionId, "cline_recovered_1");
+      const stalledPid = Number(fs.readFileSync(`${reqTimeoutStatePath}.pid`, "utf8"));
+      assert.throws(() => process.kill(stalledPid, 0), { code: "ESRCH" });
     } finally {
       reqTimeoutHarness.proc.kill();
     }
