@@ -57,6 +57,8 @@ export function buildRegistry(options = {}) {
 
   const entries = [];
   const seenIds = new Map();
+  const seenIdOrAlias = new Map();
+  const seenPrefixes = new Map();
   const dirEntries = fs
     .readdirSync(resolvedPluginsDir, { withFileTypes: true })
     .sort((a, b) => compareCodePoints(a.name, b.name));
@@ -77,12 +79,21 @@ export function buildRegistry(options = {}) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     const normalized = validatePluginManifest(manifest, { pluginDir, manifestPath });
 
-    if (seenIds.has(manifest.id)) {
+    const idLower = manifest.id.trim().toLowerCase();
+    if (seenIds.has(idLower)) {
       throw new Error(
-        `Duplicate plugin id "${manifest.id}" in ${manifestPath} (already declared in ${seenIds.get(manifest.id)})`,
+        `Duplicate plugin id "${manifest.id}" in ${manifestPath} (already declared in ${seenIds.get(idLower)})`,
       );
     }
-    seenIds.set(manifest.id, manifestPath);
+    seenIds.set(idLower, manifestPath);
+
+    const existingIdOrAlias = seenIdOrAlias.get(idLower);
+    if (existingIdOrAlias && existingIdOrAlias.manifestPath !== manifestPath) {
+      throw new Error(
+        `Plugin id "${manifest.id}" in ${manifestPath} collides with ${existingIdOrAlias.kind} "${existingIdOrAlias.raw}" in ${existingIdOrAlias.manifestPath}`,
+      );
+    }
+    seenIdOrAlias.set(idLower, { manifestPath, kind: "plugin id", raw: manifest.id });
 
     const relFiles = walkFiles(pluginDir);
     if (relFiles.length > maxPluginFiles) {
@@ -147,6 +158,45 @@ export function buildRegistry(options = {}) {
     };
 
     validateRegistryEntry(entry, { pluginDir, limits });
+
+    for (const alias of entry.aliases) {
+      const trimmedAlias = alias.trim();
+      const aliasLower = trimmedAlias.toLowerCase();
+      const prev = seenIdOrAlias.get(aliasLower);
+      if (prev && prev.manifestPath !== manifestPath) {
+        throw new Error(
+          `Duplicate alias "${trimmedAlias}" in ${manifestPath} (collides with ${prev.kind} "${prev.raw}" in ${prev.manifestPath})`,
+        );
+      }
+      if (!prev) {
+        seenIdOrAlias.set(aliasLower, { manifestPath, kind: "alias", raw: trimmedAlias });
+      }
+    }
+
+    const effectivePrefixes = new Map();
+    const registerLocalPrefix = (rawPrefix) => {
+      const trimmed = rawPrefix.trim();
+      const lower = trimmed.toLowerCase();
+      if (!effectivePrefixes.has(lower)) {
+        effectivePrefixes.set(lower, trimmed);
+      }
+    };
+    registerLocalPrefix(entry.session_prefix);
+    if (Array.isArray(entry.session_prefixes)) {
+      for (const prefix of entry.session_prefixes) {
+        registerLocalPrefix(prefix);
+      }
+    }
+    for (const [prefixLower, rawPrefix] of effectivePrefixes) {
+      const prev = seenPrefixes.get(prefixLower);
+      if (prev) {
+        throw new Error(
+          `Duplicate session prefix "${rawPrefix}" in ${manifestPath} (collides with "${prev.raw}" in ${prev.manifestPath})`,
+        );
+      }
+      seenPrefixes.set(prefixLower, { manifestPath, raw: rawPrefix });
+    }
+
     entries.push(entry);
   }
 

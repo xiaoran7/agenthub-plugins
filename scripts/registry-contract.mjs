@@ -40,6 +40,7 @@ export const FORBIDDEN_RUNTIME_ENV_PREFIXES = Object.freeze(["AGENTHUB_"]);
 
 export const FORBIDDEN_RUNTIME_ENV_KEYS = Object.freeze([
   "NODE_OPTIONS",
+  "NODE_PATH",
   "LD_PRELOAD",
   "LD_LIBRARY_PATH",
   "DYLD_INSERT_LIBRARIES",
@@ -59,6 +60,7 @@ export const FORBIDDEN_RUNTIME_ENV_KEYS = Object.freeze([
   "NODE_EXTRA_CA_CERTS",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
+  "SSL_KEYLOG_FILE",
   "HTTP_PROXY",
   "HTTPS_PROXY",
   "ALL_PROXY",
@@ -72,19 +74,34 @@ export const FORBIDDEN_NODE_FLAGS = Object.freeze([
   "--print",
   "-r",
   "--require",
+  "-C",
+  "--conditions",
   "--import",
   "--loader",
   "--experimental-loader",
   "--experimental-vm-modules",
+  "--env-file",
+  "--env-file-if-exists",
+  "--inspect",
+  "--inspect-brk",
+  "--inspect-port",
+  "--inspect-wait",
 ]);
 
 export const FORBIDDEN_NODE_FLAG_PREFIXES = Object.freeze([
   "--eval=",
   "--print=",
   "--require=",
+  "--conditions=",
   "--import=",
   "--loader=",
   "--experimental-loader=",
+  "--env-file=",
+  "--env-file-if-exists=",
+  "--inspect=",
+  "--inspect-brk=",
+  "--inspect-port=",
+  "--inspect-wait=",
 ]);
 
 export const MAX_PLUGIN_FILES = 256;
@@ -126,10 +143,9 @@ export function isForbiddenRuntimeEnvKey(key) {
 export function isForbiddenNodeArg(arg) {
   if (typeof arg !== "string") return false;
   const trimmed = arg.trim();
-  if (FORBIDDEN_NODE_FLAG_SET.has(trimmed)) {
-    return true;
-  }
-  return FORBIDDEN_NODE_FLAG_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+  const eqIndex = trimmed.indexOf("=");
+  const flag = eqIndex >= 0 ? trimmed.slice(0, eqIndex) : trimmed;
+  return FORBIDDEN_NODE_FLAG_SET.has(flag);
 }
 
 export function validatePluginId(id, context = "") {
@@ -189,21 +205,29 @@ export function validateCapabilities(capabilities, category, context = "") {
     }
   }
   if (category === "tool" || category === "gateway") {
-    if (caps.launch !== false) {
-      throw new Error(
-        formatError(
-          context,
-          `Category "${category}" requires explicit capabilities.launch === false`,
-        ),
-      );
+    const requiredFalseKeys =
+      category === "gateway"
+        ? ["launch", "resume", "discover", "history", "approvals"]
+        : ["launch", "resume", "approvals"];
+    for (const key of requiredFalseKeys) {
+      if (caps[key] !== false) {
+        throw new Error(
+          formatError(
+            context,
+            `Category "${category}" requires explicit capabilities.${key} === false`,
+          ),
+        );
+      }
     }
-    if (caps.resume !== false) {
-      throw new Error(
-        formatError(
-          context,
-          `Category "${category}" requires explicit capabilities.resume === false`,
-        ),
-      );
+    for (const key of CAPABILITY_KEYS) {
+      if (typeof caps[key] !== "boolean") {
+        throw new Error(
+          formatError(
+            context,
+            `Category "${category}" requires explicit boolean capabilities.${key}`,
+          ),
+        );
+      }
     }
   }
   return caps;
@@ -317,6 +341,28 @@ export function validateRuntimeSpec(runtime, options = {}) {
           context,
           `Plugin entrypoint "${entrypoint}" must be a regular file (not a directory or symlink)`,
         ),
+      );
+    }
+    let realPluginDir;
+    try {
+      realPluginDir = fs.realpathSync(resolvedPluginDir);
+    } catch {
+      throw new Error(
+        formatError(context, `Missing plugin directory ${resolvedPluginDir}`),
+      );
+    }
+    let realEntryPath;
+    try {
+      realEntryPath = fs.realpathSync(entryFullPath);
+    } catch {
+      throw new Error(
+        formatError(context, `Missing plugin entrypoint "${entrypoint}" in ${resolvedPluginDir}`),
+      );
+    }
+    const realRelative = path.relative(realPluginDir, realEntryPath);
+    if (realRelative.startsWith("..") || path.isAbsolute(realRelative)) {
+      throw new Error(
+        formatError(context, `runtime.args[0] "${entrypoint}" escapes plugin directory`),
       );
     }
   }

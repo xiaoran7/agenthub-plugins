@@ -23,6 +23,7 @@ import {
   RESERVED_NATIVE_AGENT_IDS,
   validatePluginManifest,
   validateRegistryEntry,
+  validateRuntimeSpec,
 } from "./registry-contract.mjs";
 
 function resolvePluginDir(repoRoot, plugin) {
@@ -7776,13 +7777,15 @@ rl.on("line", async (line) => {
   const gatewayBuilt = buildRegistry({ rootDir: gatewayRepoDir, write: false });
   assert.equal(gatewayBuilt.registry.plugins.length, 1);
   assert.equal(gatewayBuilt.registry.plugins[0].category, "gateway");
-  const [gwInit, gwProbe, gwModels, gwNew, gwLoad, gwPrompt] = await callAdapterRaw(
+  const [gwInit, gwProbe, gwModels, gwDisc, gwHist, gwNew, gwLoad, gwPrompt] = await callAdapterRaw(
     path.join(gatewayRepoDir, "plugins", "model-gateway"),
     { HOME: tmpHome, USERPROFILE: tmpHome },
     [
       ["initialize", { protocolVersion: "1.0" }],
       ["agenthub/probe", {}],
       ["agenthub/models", {}],
+      ["agenthub/discover", {}],
+      ["agenthub/history", { sessionId: "gateway_001" }],
       ["session/new", { cwd: tmpHome }],
       ["session/load", { sessionId: "gateway_001" }],
       ["session/prompt", { sessionId: "gateway_001", prompt: [{ text: "hi" }] }],
@@ -7791,6 +7794,8 @@ rl.on("line", async (line) => {
   assert.equal(gwInit.result?.protocolVersion, "1.0");
   assert.equal(gwProbe.result?.available, true);
   assert.equal(gwModels.result?.models?.[0]?.id, "gateway-pro-1");
+  assert.equal(gwDisc.error?.code, -32601);
+  assert.equal(gwHist.error?.code, -32601);
   assert.equal(gwNew.error?.code, -32601);
   assert.equal(gwLoad.error?.code, -32601);
   assert.equal(gwPrompt.error?.code, -32601);
@@ -7856,15 +7861,18 @@ rl.on("line", async (line) => {
     assert.throws(() => buildRegistry({ rootDir: repo, write: false }), /capabilities/);
   }
 
-  // G03: tool / gateway missing explicit launch: false and resume: false
+  // G03: tool / gateway explicit 6-key boolean capability matrix & Runner-blocked capabilities
   for (const nonSessionCat of ["tool", "gateway"]) {
     for (const badCaps of [
       undefined,
       {},
-      { discover: true, resume: false },
-      { discover: true, launch: false },
-      { discover: true, launch: true, resume: false },
-      { discover: true, launch: false, resume: true },
+      { discover: false, resume: false, models: false, history: false, approvals: false },
+      { discover: false, launch: false, models: false, history: false, approvals: false },
+      { discover: false, launch: true, resume: false, models: false, history: false, approvals: false },
+      { discover: false, launch: false, resume: true, models: false, history: false, approvals: false },
+      { discover: false, launch: false, resume: false, models: false, history: false, approvals: true },
+      { discover: false, launch: false, resume: false, models: false, history: false },
+      { discover: false, launch: false, resume: false, history: false, approvals: false },
     ]) {
       const manifest = makeValidManifest({ category: nonSessionCat, capabilities: badCaps });
       if (badCaps === undefined) delete manifest.capabilities;
@@ -7877,9 +7885,45 @@ rl.on("line", async (line) => {
       ]);
       assert.throws(
         () => buildRegistry({ rootDir: repo, write: false }),
-        /requires explicit capabilities\.(launch|resume) === false/,
+        /requires explicit (boolean )?capabilities\.(discover|launch|resume|models|history|approvals)/,
       );
     }
+  }
+  // Tool omitted discover/history keys must fail
+  for (const omittedToolCaps of [
+    { launch: false, resume: false, models: false, history: true, approvals: false },
+    { discover: true, launch: false, resume: false, models: false, approvals: false },
+  ]) {
+    const repo = createFixtureRepo([
+      {
+        folder: "bad-tool-omit",
+        manifest: makeValidManifest({ category: "tool", capabilities: omittedToolCaps }),
+        files: { "adapter.mjs": "export {};\n" },
+      },
+    ]);
+    assert.throws(
+      () => buildRegistry({ rootDir: repo, write: false }),
+      /requires explicit boolean capabilities\.(discover|history)/,
+    );
+  }
+  // Gateway discover: true and history: true must fail (matching Runner gateway RPC blocks)
+  for (const badGwCaps of [
+    { discover: true, launch: false, resume: false, models: true, history: false, approvals: false },
+    { discover: false, launch: false, resume: false, models: true, history: true, approvals: false },
+    { launch: false, resume: false, models: true, history: false, approvals: false },
+    { discover: false, launch: false, resume: false, models: true, approvals: false },
+  ]) {
+    const repo = createFixtureRepo([
+      {
+        folder: "bad-gw-caps",
+        manifest: makeValidManifest({ category: "gateway", capabilities: badGwCaps }),
+        files: { "adapter.mjs": "export {};\n" },
+      },
+    ]);
+    assert.throws(
+      () => buildRegistry({ rootDir: repo, write: false }),
+      /requires explicit capabilities\.(discover|history) === false/,
+    );
   }
 
   // G04: Invalid SemVer for version and min_runner_version
@@ -7966,11 +8010,15 @@ rl.on("line", async (line) => {
     assert.throws(() => buildRegistry({ rootDir: repo, write: false }));
   }
 
-  // G07: Forbidden runtime.env keys (all 24 keys + AGENTHUB_* prefix, case-insensitive)
-  assert.equal(FORBIDDEN_RUNTIME_ENV_KEYS.length, 24);
+  // G07: Forbidden runtime.env keys (all 26 keys + AGENTHUB_* prefix, case-insensitive)
+  assert.equal(FORBIDDEN_RUNTIME_ENV_KEYS.length, 26);
+  assert.ok(FORBIDDEN_RUNTIME_ENV_KEYS.includes("NODE_PATH"));
+  assert.ok(FORBIDDEN_RUNTIME_ENV_KEYS.includes("SSL_KEYLOG_FILE"));
   assert.deepEqual(FORBIDDEN_RUNTIME_ENV_PREFIXES, ["AGENTHUB_"]);
   for (const envKey of [
     ...FORBIDDEN_RUNTIME_ENV_KEYS,
+    "  node_path  ",
+    "  ssl_keylog_file  ",
     "AGENTHUB_ALLOW_NATIVE_PLUGINS",
     "agenthub_token",
     "  AgentHub_Custom_Flag  ",
@@ -8025,12 +8073,21 @@ rl.on("line", async (line) => {
   ]);
   assert.throws(() => buildRegistry({ rootDir: badPrefixEnvRepo, write: false }), /Forbidden runtime\.env key/);
 
-  // G08: Forbidden Node runtime flags (all 10 flags + all 6 '=' prefix variants)
-  assert.equal(FORBIDDEN_NODE_FLAGS.length, 10);
-  assert.equal(FORBIDDEN_NODE_FLAG_PREFIXES.length, 6);
+  // G08: Forbidden Node runtime flags (all 18 flags + '=' variants + canonical intermediate symlink check)
+  assert.equal(FORBIDDEN_NODE_FLAGS.length, 18);
+  assert.equal(FORBIDDEN_NODE_FLAG_PREFIXES.length, 13);
   for (const flag of [
     ...FORBIDDEN_NODE_FLAGS,
     ...FORBIDDEN_NODE_FLAG_PREFIXES.map((prefix) => `${prefix}payload`),
+    "-C=development",
+    "--conditions=development",
+    "--env-file=.env",
+    "--env-file-if-exists=.env.local",
+    "--inspect=127.0.0.1:9229",
+    "--inspect-brk=0",
+    "--inspect-port=9229",
+    "--inspect-wait=9229",
+    "  --inspect-port=9229  ",
   ]) {
     assert.throws(
       () =>
@@ -8063,20 +8120,139 @@ rl.on("line", async (line) => {
   ]);
   assert.throws(() => buildRegistry({ rootDir: badFlagRepo, write: false }), /Forbidden Node runtime flag/);
 
-  // G09: Duplicate manifest.id across folders
+  // Canonical entrypoint containment: reject symlinked intermediate subdirectory escaping pluginDir
+  const symlinkSubdirParent = path.join(fixturesRoot, "symlink-subdir-check");
+  const symlinkSubdirPlugin = path.join(symlinkSubdirParent, "plugin-root");
+  const symlinkSubdirOutside = path.join(symlinkSubdirParent, "outside-target");
+  fs.mkdirSync(symlinkSubdirPlugin, { recursive: true });
+  fs.mkdirSync(symlinkSubdirOutside, { recursive: true });
+  fs.writeFileSync(path.join(symlinkSubdirOutside, "adapter.mjs"), "export {};\n", "utf8");
+  let intermediateSymlinkCreated = false;
+  try {
+    fs.symlinkSync(symlinkSubdirOutside, path.join(symlinkSubdirPlugin, "sub"), "dir");
+    intermediateSymlinkCreated = true;
+  } catch {
+    // Symlinks may require elevated privileges on Windows
+  }
+  if (intermediateSymlinkCreated) {
+    assert.throws(
+      () =>
+        validateRuntimeSpec(
+          { protocol: "acp", command: "node", args: ["sub/adapter.mjs"], env: {} },
+          { pluginDir: symlinkSubdirPlugin, context: "symlink-subdir-fixture" },
+        ),
+      /escapes plugin directory/,
+    );
+  }
+
+  // G09: Duplicate manifest.id and cross-plugin session_prefix / session_prefixes / aliases collisions
   const dupIdRepo = createFixtureRepo([
     {
       folder: "folder-a",
-      manifest: makeValidManifest({ id: "dup_plugin", session_prefix: "dup_a_" }),
+      manifest: makeValidManifest({ id: "dup_plugin", session_prefix: "dup_a_", aliases: ["dup_alpha"] }),
       files: { "adapter.mjs": "export {};\n" },
     },
     {
       folder: "folder-b",
-      manifest: makeValidManifest({ id: "dup_plugin", session_prefix: "dup_b_" }),
+      manifest: makeValidManifest({ id: "dup_plugin", session_prefix: "dup_b_", aliases: ["dup_beta"] }),
       files: { "adapter.mjs": "export {};\n" },
     },
   ]);
   assert.throws(() => buildRegistry({ rootDir: dupIdRepo, write: false }), /Duplicate plugin id/);
+
+  const dupPrefixRepo = createFixtureRepo([
+    {
+      folder: "prefix-a",
+      manifest: makeValidManifest({ id: "prefix_a", session_prefix: "shared_", aliases: ["alias_pa"] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+    {
+      folder: "prefix-b",
+      manifest: makeValidManifest({ id: "prefix_b", session_prefix: "SHARED_", aliases: ["alias_pb"] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+  ]);
+  assert.throws(
+    () => buildRegistry({ rootDir: dupPrefixRepo, write: false }),
+    /Duplicate session prefix.*prefix-b.*prefix-a/,
+  );
+
+  const dupImplicitPrefixRepo = createFixtureRepo([
+    {
+      folder: "imp-a",
+      manifest: (() => {
+        const m = makeValidManifest({ id: "imp_a", aliases: ["alias_ia"] });
+        delete m.session_prefix;
+        return m;
+      })(),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+    {
+      folder: "imp-b",
+      manifest: makeValidManifest({
+        id: "imp_b",
+        session_prefix: "imp_b_",
+        session_prefixes: ["imp_b_", "IMP_A_"],
+        aliases: ["alias_ib"],
+      }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+  ]);
+  assert.throws(
+    () => buildRegistry({ rootDir: dupImplicitPrefixRepo, write: false }),
+    /Duplicate session prefix.*imp-b.*imp-a/,
+  );
+
+  const dupAliasRepo = createFixtureRepo([
+    {
+      folder: "alias-a",
+      manifest: makeValidManifest({ id: "alias_a", session_prefix: "aliasa_", aliases: ["Shared_Alias"] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+    {
+      folder: "alias-b",
+      manifest: makeValidManifest({ id: "alias_b", session_prefix: "aliasb_", aliases: ["shared_alias"] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+  ]);
+  assert.throws(
+    () => buildRegistry({ rootDir: dupAliasRepo, write: false }),
+    /Duplicate alias.*alias-b.*alias-a/,
+  );
+
+  const idCollidesWithPriorAliasRepo = createFixtureRepo([
+    {
+      folder: "alias-collider",
+      manifest: makeValidManifest({ id: "other_tool", session_prefix: "othert_", aliases: ["TARGET_TOOL"] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+    {
+      folder: "id-owner",
+      manifest: makeValidManifest({ id: "target_tool", session_prefix: "targett_", aliases: ["target_cli"] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+  ]);
+  assert.throws(
+    () => buildRegistry({ rootDir: idCollidesWithPriorAliasRepo, write: false }),
+    /Plugin id "target_tool".*id-owner.*collides with alias "TARGET_TOOL".*alias-collider/,
+  );
+
+  const aliasCollidesWithPriorIdRepo = createFixtureRepo([
+    {
+      folder: "a-id-owner",
+      manifest: makeValidManifest({ id: "target_tool", session_prefix: "targett_", aliases: ["target_cli"] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+    {
+      folder: "z-alias-collider",
+      manifest: makeValidManifest({ id: "other_tool", session_prefix: "othert_", aliases: ["TARGET_TOOL"] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+  ]);
+  assert.throws(
+    () => buildRegistry({ rootDir: aliasCollidesWithPriorIdRepo, write: false }),
+    /Duplicate alias "TARGET_TOOL".*z-alias-collider.*collides with plugin id "target_tool".*a-id-owner/,
+  );
 
   // G10: Symlinks inside plugin directory and at plugin folder level
   const symlinkFileRepo = createFixtureRepo([
@@ -8243,12 +8419,12 @@ rl.on("line", async (line) => {
   const orderRepo = createFixtureRepo([
     {
       folder: "a_plugin",
-      manifest: makeValidManifest({ id: "alpha_plugin", session_prefix: "alpha_" }),
+      manifest: makeValidManifest({ id: "alpha_plugin", session_prefix: "alpha_", aliases: ["alpha_cli"] }),
       files: { "adapter.mjs": "export {};\n" },
     },
     {
       folder: "Z_plugin",
-      manifest: makeValidManifest({ id: "zulu_plugin", session_prefix: "zulu_" }),
+      manifest: makeValidManifest({ id: "zulu_plugin", session_prefix: "zulu_", aliases: ["zulu_cli"] }),
       files: { "adapter.mjs": "export {};\n" },
     },
   ]);

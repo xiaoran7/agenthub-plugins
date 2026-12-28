@@ -4,6 +4,7 @@
 
 ### Added & Changed
 
+- `scripts`：同步 AgentHub Runner 运行时安全禁用清单与规范路径校验（`NODE_PATH`、`SSL_KEYLOG_FILE`、`-C`/`--conditions`/`--env-file*`/`--inspect*` 及其 `=` 变体，以及 `validateRuntimeSpec` 的 `realpathSync` 中间目录符号链接逃逸拦截）；要求 `tool`/`gateway` 显式声明全部 6 项布尔能力并拒绝 Runner 拦截的能力，同时在 `buildRegistry()` 阶段校验跨插件 `session_prefix`/`session_prefixes`/`aliases`/`id` 大小写不敏感唯一性，并在 `scripts/validate-plugins.mjs` 补齐对应负向与网关夹具。
 - `scripts`：统一插件验证用的 JSON-RPC 客户端，保留原始响应、通知、审批与批量取消场景。默认限时 15 秒，诊断最多缓存 4 KiB。等待输出流关闭再判定未回复请求，避免丢失退出前的最后一条消息。
 - `magpie`：补充网关用量去重和重试统计，隔离不同账号、Agent 和会话，保留多次失败。新增只读 HTTP 用量与额度读取器，限制凭据来源、过滤诊断原文。尚未接入 ACP 运行时，接入前置条件见插件 README。
 - `kimi_cli`: verify the timeout cancellation log after the next prompt completes instead of reading the fixture's JSON file during an in-progress write.
