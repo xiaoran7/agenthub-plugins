@@ -147,7 +147,7 @@ export function redactSecrets(input) {
     /(\b(?:api[_-]?key|secret|token|password|passwd|private[_-]?key)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
   ];
   for (const re of patterns) {
-    text = text.replace(re, (match, prefix) => (prefix ? `${prefix}[REDACTED]` : "[REDACTED]"));
+    text = text.replace(re, (match, prefix) => typeof prefix === "string" ? `${prefix}[REDACTED]` : "[REDACTED]");
   }
   return text;
 }

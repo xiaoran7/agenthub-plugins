@@ -44,13 +44,11 @@ function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs, i
   const childEnv = {
     ...process.env,
     NO_COLOR: "1",
-    ...(isolatedHome
-      ? {
-          HOME: isolatedHome,
-          USERPROFILE: isolatedHome,
-          XDG_CONFIG_HOME: path.join(isolatedHome, ".config"),
-        }
-      : {}),
+    HOME: isolatedHome,
+    USERPROFILE: isolatedHome,
+    XDG_CONFIG_HOME: isolatedHome,
+    APPDATA: isolatedHome,
+    LOCALAPPDATA: isolatedHome,
   };
   return new Promise((resolve, reject) => {
     const child = spawn(spawnSpec.command, spawnSpec.args, {
@@ -69,22 +67,7 @@ function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs, i
     let settled = false;
 
     const killChild = () => {
-      if (child.killed || child.exitCode !== null) return;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      const forceTimer = setTimeout(() => {
-        if (!child.killed && child.exitCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        }
-      }, 250);
-      forceTimer.unref();
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     };
 
     const timer = setTimeout(() => {
@@ -187,18 +170,14 @@ async function runHistoryPreview(params) {
     };
   }
 
-  const runTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-repomix-"));
+  const tempRoot = fs.realpathSync(os.tmpdir());
+  if (isContainedOrEqual(target.realPath, tempRoot)) {
+    throw new Error("Temporary working directory must be outside the target directory");
+  }
+  const runTempDir = fs.mkdtempSync(path.join(tempRoot, "agenthub-repomix-"));
   let budgetCheck;
   let previewText;
   try {
-    const realTempDir = fs.realpathSync(runTempDir);
-    if (isContainedOrEqual(target.realPath, realTempDir)) {
-      throw {
-        code: -32000,
-        message: "Temporary working directory must be outside the target directory",
-      };
-    }
-
     const outputPath = path.join(runTempDir, "repomix-output.txt");
     const configPath = path.join(runTempDir, "repomix.config.json");
     const isolatedConfig = buildIsolatedRepomixConfig({
@@ -266,12 +245,12 @@ async function runHistoryPreview(params) {
     {
       id: "repomix_summary",
       type: "agentMessage",
-      text: summaryLines.join("\n"),
+      text: redactSecrets(summaryLines.join("\n")),
     },
     {
       id: "repomix_preview",
       type: "agentMessage",
-      text: previewText,
+      text: redactSecrets(previewText),
     },
   ];
 }
@@ -333,6 +312,7 @@ async function handleRequest(msg) {
           const out = spawnSync(probeSpec.command, probeSpec.args, {
             encoding: "utf8",
             timeout: DEFAULT_PROBE_TIMEOUT_MS,
+            killSignal: "SIGKILL",
             maxBuffer: 1024 * 1024,
             ...probeSpec.options,
           });
@@ -347,7 +327,10 @@ async function handleRequest(msg) {
             const { category, hint } = classifyRepomixExitDiagnostics(out.status, null, stderrText);
             probeError = `Repomix CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`;
           } else {
-            version = (out.stdout || "").trim().slice(0, 80) || null;
+            const firstLine = (out.stdout || "").trim().split(/\r?\n/, 1)[0].trim();
+            version = /^(?:repomix\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine)
+              ? firstLine.slice(0, 80)
+              : null;
             available = true;
           }
         }

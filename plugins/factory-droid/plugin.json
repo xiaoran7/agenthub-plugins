@@ -3,7 +3,7 @@
   "id": "factory_droid",
   "name": "Factory Droid",
   "display_name": "Factory Droid",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "Factory Droid ACP 适配插件，通过官方 stream-jsonrpc (1.509.0) 协议驱动 droid exec，支持只读默认策略、多轮流式对话、取消中断、模型列表与双向审批",
   "author": "Tanner",

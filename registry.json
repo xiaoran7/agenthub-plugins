@@ -184,7 +184,7 @@
       "id": "ccusage",
       "name": "ccusage",
       "display_name": "ccusage",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "tool",
       "description": "本地 AI CLI 用量与费用只读报告工具插件（基于 ccusage --json --offline），支持按日、按周、按月与会话维度查看统计",
       "author": "Tanner",
@@ -220,8 +220,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/ccusage/adapter.mjs",
-          "sha256": "31e0403ea95a7c05bbdaf12045734525843d4ae86bb4b58754d8f552906e4cdc",
-          "size": 26940
+          "sha256": "418e14c5475f73efcfe563b88b3f8f9118dde70ef6640bc6e6f240ffe40c9fee",
+          "size": 29566
         },
         {
           "path": "icon.svg",
@@ -232,7 +232,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/ccusage/plugin.json",
-          "sha256": "5a4cf84050027e6756257e30b4ec9e642afc8500709cabd708b004bdb64e8792",
+          "sha256": "da90de72c1b0b332f826275fa6d4fc22d142a2f1f401bc01864efe92fc9c0395",
           "size": 895
         }
       ]
@@ -476,7 +476,7 @@
       "id": "factory_droid",
       "name": "Factory Droid",
       "display_name": "Factory Droid",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Factory Droid ACP 适配插件，通过官方 stream-jsonrpc (1.509.0) 协议驱动 droid exec，支持只读默认策略、多轮流式对话、取消中断、模型列表与双向审批",
       "author": "Tanner",
@@ -513,8 +513,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/factory-droid/adapter.mjs",
-          "sha256": "cd8c933cd7b3d6a6038b140104b9a3dd646f84a641690f9c8d147590077e1b96",
-          "size": 19111
+          "sha256": "bfc4bdd5bc56541ce76c1773c881c6c37506c0ae41a88c3828d08a3fdc3ef62b",
+          "size": 25604
         },
         {
           "path": "icon.svg",
@@ -525,14 +525,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/factory-droid/plugin.json",
-          "sha256": "eb9da7e262930d412558ceade68c7f9bbd9c54ec43ad2992f6c4ed973b38f177",
+          "sha256": "9d384e69cce6cb2e6ef80c5534f60f25c903861bb09d6a7ec0e606000585163e",
           "size": 980
         },
         {
           "path": "support.mjs",
           "url": "plugins/factory-droid/support.mjs",
-          "sha256": "307a9b76c0987f2baa296caaba3bcfdcb9071217d1b5536438779667ab9a5c7e",
-          "size": 15975
+          "sha256": "f15fdabe5492b9b94cc0120b974a1cf17cac31d05dc8a9712a9b049ce6db7ccc",
+          "size": 18903
         }
       ]
     },
@@ -788,7 +788,7 @@
       "id": "hermes_agent",
       "name": "Hermes Agent",
       "display_name": "Nous Hermes Agent",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Nous Research Hermes Agent ACP 适配插件，支持 profile 隔离、多会话并发流式对话、会话恢复与只读状态发现",
       "author": "Tanner",
@@ -825,8 +825,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/hermes-agent/adapter.mjs",
-          "sha256": "2adc3c3f53d86170f31a9b21006c114afc9d4fffa66bf4f8bb66934a5484392b",
-          "size": 18140
+          "sha256": "7c173546a89e0ac077169890f167d2560d14dd3a90788f6c70ebc2169cf96e1d",
+          "size": 28179
         },
         {
           "path": "icon.svg",
@@ -837,14 +837,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/hermes-agent/plugin.json",
-          "sha256": "36cf68e2b722e408d6fdab8a574faf1cabd368e6c3fd5675b5f433e80712b337",
+          "sha256": "67714bff44753be6d24fff579ae1c7e36d38b07bf464ccbccdc7afb1a3502578",
           "size": 923
         },
         {
           "path": "support.mjs",
           "url": "plugins/hermes-agent/support.mjs",
-          "sha256": "84bc1216bac0668646cf6919024fcace09aae951335349f8b649788d1e46abc7",
-          "size": 24411
+          "sha256": "c6d6e26e3cf1116e221442ffdf0b3b4fa7e7cdb69b2849c43a02824ea442023a",
+          "size": 25596
         }
       ]
     },
@@ -1627,8 +1627,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/repomix/adapter.mjs",
-          "sha256": "6d1e87f27d3aff32724a8119d712f8928606ba23127bbe7b0f427cf86c6e1383",
-          "size": 13270
+          "sha256": "e49cbfa2541bebc923a168467bcbb6f5753af0b98934e9bd0778f17333f98506",
+          "size": 13102
         },
         {
           "path": "icon.svg",
@@ -1645,8 +1645,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/repomix/support.mjs",
-          "sha256": "f2dca90e99f3ca917c794fa65d8f8ad6af8fac6fb486d5cf8becd489d707dea6",
-          "size": 24784
+          "sha256": "b6a6989840121caadfbd64eedd0f89b0aaf45091ef839c01091f456f89e724dc",
+          "size": 24802
         }
       ]
     },

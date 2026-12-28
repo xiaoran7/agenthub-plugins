@@ -5,7 +5,9 @@ import path from "node:path";
 import readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 
-export default async function validate({ rootDir, registry, tmpHome, callAdapter }) {
+import { pathToFileURL } from "node:url";
+
+export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Hermes Agent isolated fake-CLI & read-only profile tests
   const hermesEntry = registry.plugins.find((p) => p.id === "hermes_agent");
   assert.ok(hermesEntry, "hermes_agent missing from registry.json");
@@ -39,6 +41,11 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.equal(hMissInit.protocolVersion, "1.0");
   assert.equal(hMissProbe.available, false);
   assert.equal(hMissProbe.binary_path, null);
+  assert.ok(hMissProbe.error.includes("HERMES_BINARY"), `Expected HERMES_BINARY in error: ${hMissProbe.error}`);
+  assert.ok(
+    hMissProbe.error.includes(path.join(tmpHome, "does-not-exist-hermes")),
+    `Expected missing path in error: ${hMissProbe.error}`,
+  );
   assert.deepEqual(hMissDisc.sessions, []);
   assert.deepEqual(hMissModels.models, []);
   assert.deepEqual(hMissHist.items, []);
@@ -678,4 +685,531 @@ rl.on("line", (line) => {
     );
   }
   console.log("PASS: hermes_agent no-gateway-start invariant check");
+
+  // 4c. Hardening: inspectHermesBinary, invalid overrides, EACCES, sanitized exits, timeouts, and hostPermissions cleanup
+  const hermesAdapterMod = await import(pathToFileURL(path.join(hermesPluginDir, "adapter.mjs")).href);
+  assert.equal(typeof hermesAdapterMod.inspectHermesBinary, "function", "adapter.mjs must re-export inspectHermesBinary");
+
+  const hermesDiagDir = path.join(tmpHome, "hermes-diag-fixtures");
+  fs.mkdirSync(hermesDiagDir, { recursive: true });
+
+  const makeFakeHermesBin = (name, scriptSource) => {
+    const scriptPath = path.join(hermesDiagDir, `${name}.mjs`);
+    fs.writeFileSync(scriptPath, scriptSource);
+    if (process.platform === "win32") {
+      const cmdPath = path.join(hermesDiagDir, `${name}.cmd`);
+      fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+      return cmdPath;
+    }
+    const binPath = path.join(hermesDiagDir, name);
+    fs.writeFileSync(binPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+    fs.chmodSync(binPath, 0o755);
+    return binPath;
+  };
+
+  // Unit assertions for inspectHermesBinary (HERMES_BINARY and HERMES_ACP_BINARY)
+  const missingOverridePath = path.join(hermesDiagDir, "no-such-hermes");
+  const inspectMissBin = hermesAdapterMod.inspectHermesBinary({ HERMES_BINARY: missingOverridePath, PATH: "" });
+  assert.equal(inspectMissBin.binary, null);
+  assert.ok(inspectMissBin.error.includes("HERMES_BINARY"));
+  assert.ok(inspectMissBin.error.includes(missingOverridePath));
+
+  const inspectDirAcp = hermesAdapterMod.inspectHermesBinary({ HERMES_ACP_BINARY: hermesDiagDir, PATH: "" });
+  assert.equal(inspectDirAcp.binary, null);
+  assert.ok(inspectDirAcp.error.includes("HERMES_ACP_BINARY"));
+  assert.ok(inspectDirAcp.error.includes(hermesDiagDir));
+
+  // Directory HERMES_BINARY override probe
+  const [hDirProbe] = await callAdapter(
+    hermesPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: hermesDiagDir },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(hDirProbe.available, false);
+  assert.equal(hDirProbe.binary_path, null);
+  assert.equal(hDirProbe.version, null);
+  assert.ok(hDirProbe.error.includes("HERMES_BINARY"));
+  assert.ok(hDirProbe.error.includes(hermesDiagDir));
+
+  // Missing HERMES_ACP_BINARY override probe
+  const [hAcpMissProbe] = await callAdapter(
+    hermesPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PATH: "",
+      HERMES_HOME: hermesEmptyHome,
+      HERMES_BINARY: "",
+      HERMES_ACP_BINARY: missingOverridePath,
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(hAcpMissProbe.available, false);
+  assert.equal(hAcpMissProbe.binary_path, null);
+  assert.ok(hAcpMissProbe.error.includes("HERMES_ACP_BINARY"));
+  assert.ok(hAcpMissProbe.error.includes(missingOverridePath));
+
+  const hermesEmailCanary = "synthetic.hermes+diag@example.invalid";
+  const hermesSecretCanary = "HERMES_PRIVATE_CANARY_9f3c1e";
+
+  // Exit-2 failing probe & child exit fixture (must not leak raw stderr/stdout canaries)
+  const exit2HermesBin = makeFakeHermesBin(
+    "hermes-exit2",
+    `process.stdout.write("STDOUT_LEAK_${hermesSecretCanary}\\n");\nprocess.stderr.write("Unexpected internal failure\\nAccount: ${hermesEmailCanary}\\nSecret: ${hermesSecretCanary}\\n");\nprocess.exit(2);\n`,
+  );
+  const [hExit2Probe] = await callAdapter(
+    hermesPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: exit2HermesBin },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(hExit2Probe.available, false);
+  assert.equal(hExit2Probe.binary_path, exit2HermesBin);
+  assert.equal(hExit2Probe.version, null);
+  assert.ok(hExit2Probe.error.includes("code 2"), `Expected exit code 2 in: ${hExit2Probe.error}`);
+  assert.ok(hExit2Probe.error.includes("process exit error"), `Expected category in: ${hExit2Probe.error}`);
+  const hExit2ProbeSerialized = JSON.stringify(hExit2Probe);
+  assert.ok(!hExit2ProbeSerialized.includes(hermesEmailCanary));
+  assert.ok(!hExit2ProbeSerialized.includes(hermesSecretCanary));
+
+  const noisyHermes = makeFakeHermesBin(
+    "hermes-noisy",
+    `process.stderr.write("Secret: ${hermesSecretCanary}\\n");\n`,
+  );
+  const [noisyProbe] = await callAdapter(
+    hermesPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: noisyHermes },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(noisyProbe.available, true);
+  assert.equal(noisyProbe.version, "unknown");
+  assert.ok(!JSON.stringify(noisyProbe).includes(hermesSecretCanary));
+
+  // Probe timeout fixture (SIGTERM-ignoring binary killed by SIGKILL)
+  const hangHermesBin = makeFakeHermesBin(
+    "hermes-hang",
+    `process.on("SIGTERM", () => {});\nsetInterval(() => {}, 60_000);\n`,
+  );
+  const [hTimeoutProbe] = await callAdapter(
+    hermesPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PATH: "",
+      HERMES_HOME: hermesEmptyHome,
+      HERMES_BINARY: hangHermesBin,
+      HERMES_PROBE_TIMEOUT_MS: "150",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(hTimeoutProbe.available, false);
+  assert.equal(hTimeoutProbe.binary_path, hangHermesBin);
+  assert.equal(hTimeoutProbe.version, null);
+  assert.match(hTimeoutProbe.error || "", /timed out/i);
+  assert.match(hTimeoutProbe.error || "", /probe timeout/i);
+
+  // Invalid / non-positive timeout env vars fall back to defaults
+  const [hFallbackTimeoutProbe] = await callAdapter(
+    hermesPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PATH: "",
+      HERMES_HOME: hermesEmptyHome,
+      HERMES_BINARY: fakeBinPath,
+      HERMES_PROBE_TIMEOUT_MS: "-10",
+      HERMES_ACP_REQUEST_TIMEOUT_MS: "not-a-number",
+      HERMES_ACP_PROMPT_TIMEOUT_MS: "0",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(hFallbackTimeoutProbe.available, true);
+
+  // POSIX-only non-executable (0644 EACCES) and SIGTERM tests
+  if (process.platform !== "win32") {
+    const nonExecHermes = path.join(hermesDiagDir, "hermes-non-exec");
+    fs.writeFileSync(nonExecHermes, "#!/bin/sh\necho hermes-acp 1.1.1\n");
+    fs.chmodSync(nonExecHermes, 0o644);
+
+    const [hNonExecProbe] = await callAdapter(
+      hermesPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: nonExecHermes },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(hNonExecProbe.available, false);
+    assert.equal(hNonExecProbe.binary_path, nonExecHermes);
+    assert.equal(hNonExecProbe.version, null);
+    assert.match(hNonExecProbe.error || "", /EACCES|permission/i);
+    assert.ok(hNonExecProbe.error.includes("HERMES_BINARY"));
+
+    const [hEaccesSpawn, hAliveAfterEacces] = await callAdapterRaw(
+      hermesPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: nonExecHermes },
+      [
+        ["session/new", { cwd: tmpHome }],
+        ["initialize", { protocolVersion: "1.0" }],
+      ],
+    );
+    assert.equal(hEaccesSpawn.error?.code, -32000);
+    assert.match(hEaccesSpawn.error?.message || "", /EACCES|permission denied/i);
+    assert.ok(hEaccesSpawn.error?.message?.includes(nonExecHermes));
+    assert.equal(hAliveAfterEacces.result?.protocolVersion, "1.0");
+
+    const sigtermHermesBin = makeFakeHermesBin(
+      "hermes-sigterm",
+      `process.stderr.write("Account: ${hermesEmailCanary}\\nSecret: ${hermesSecretCanary}\\n");\nprocess.kill(process.pid, "SIGTERM");\n`,
+    );
+    const [hSigtermProbe] = await callAdapter(
+      hermesPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: sigtermHermesBin },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(hSigtermProbe.available, false);
+    assert.equal(hSigtermProbe.binary_path, sigtermHermesBin);
+    assert.equal(hSigtermProbe.version, null);
+    assert.ok(hSigtermProbe.error.includes("SIGTERM"));
+    assert.ok(hSigtermProbe.error.includes("signal termination"));
+    const hSigtermProbeSerialized = JSON.stringify(hSigtermProbe);
+    assert.ok(!hSigtermProbeSerialized.includes(hermesEmailCanary));
+    assert.ok(!hSigtermProbeSerialized.includes(hermesSecretCanary));
+
+    const [hSigtermExitResp] = await callAdapterRaw(
+      hermesPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: sigtermHermesBin },
+      [["session/new", { cwd: tmpHome }]],
+    );
+    assert.equal(hSigtermExitResp.error?.code, -32000);
+    assert.ok(hSigtermExitResp.error?.message?.includes("SIGTERM"));
+    assert.ok(hSigtermExitResp.error?.message?.includes("signal termination"));
+    assert.ok(!JSON.stringify(hSigtermExitResp).includes(hermesEmailCanary));
+    assert.ok(!JSON.stringify(hSigtermExitResp).includes(hermesSecretCanary));
+  }
+
+  // Sanitized child exit classification: auth error (>4 KiB stderr) vs generic exit-2 (no raw stderr leaks)
+  const authFailHermesBin = makeFakeHermesBin(
+    "hermes-auth-fail",
+    `process.stderr.write("Authentication required: please login\\nAccount: ${hermesEmailCanary}\\nSecret: ${hermesSecretCanary}\\n" + "x".repeat(6000));\nprocess.exit(1);\n`,
+  );
+  const [hAuthExitResp] = await callAdapterRaw(
+    hermesPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: authFailHermesBin },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assert.equal(hAuthExitResp.error?.code, -32000);
+  assert.ok(hAuthExitResp.error?.message?.includes("code 1"));
+  assert.ok(hAuthExitResp.error?.message?.includes("authentication error"));
+  assert.ok(!hAuthExitResp.error?.message?.includes("hermes_acp_exited"));
+  const hAuthExitSerialized = JSON.stringify(hAuthExitResp);
+  assert.ok(!hAuthExitSerialized.includes(hermesEmailCanary));
+  assert.ok(!hAuthExitSerialized.includes(hermesSecretCanary));
+
+  const [hGenericExitResp] = await callAdapterRaw(
+    hermesPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: exit2HermesBin },
+    [["session/new", { cwd: tmpHome }]],
+  );
+  assert.equal(hGenericExitResp.error?.code, -32000);
+  assert.ok(hGenericExitResp.error?.message?.includes("code 2"));
+  assert.ok(hGenericExitResp.error?.message?.includes("process exit error"));
+  assert.ok(!hGenericExitResp.error?.message?.includes("hermes_acp_exited"));
+  const hGenericExitSerialized = JSON.stringify(hGenericExitResp);
+  assert.ok(!hGenericExitSerialized.includes(hermesEmailCanary));
+  assert.ok(!hGenericExitSerialized.includes(hermesSecretCanary));
+  assert.notEqual(hAuthExitResp.error?.message, hGenericExitResp.error?.message);
+
+  // Control RPC timeout (HERMES_ACP_REQUEST_TIMEOUT_MS) on hung initialize + clean respawn recovery
+  const initHungMarker = path.join(hermesDiagDir, "hermes-init-hung.marker");
+  const flakyInitHermesBin = makeFakeHermesBin(
+    "hermes-flaky-init",
+    `import fs from "node:fs";
+import readline from "node:readline";
+const marker = ${JSON.stringify(initHungMarker)};
+const out = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    if (!fs.existsSync(marker)) {
+      fs.writeFileSync(marker, String(process.pid));
+      process.on("SIGTERM", () => {});
+      setInterval(() => {}, 60_000);
+      return;
+    }
+    out({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "1.0", agentInfo: { name: "fake-hermes-acp", version: "1.1.1" } },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    out({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "recovered_after_init_timeout" } });
+  }
+});
+`,
+  );
+  const reqTimeoutClient = startHermesInteractiveAdapter(hermesPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    PATH: "",
+    HERMES_HOME: hermesEmptyHome,
+    HERMES_BINARY: flakyInitHermesBin,
+    HERMES_ACP_REQUEST_TIMEOUT_MS: "400",
+  });
+  try {
+    await reqTimeoutClient.rpc("initialize", { protocolVersion: "1.0" });
+    const timedOutNew = await reqTimeoutClient.rpcRaw("session/new", { cwd: tmpHome });
+    assert.equal(timedOutNew.error?.code, -32000);
+    assert.match(timedOutNew.error?.message || "", /timed out/i);
+    assert.match(timedOutNew.error?.message || "", /initialize/i);
+
+    const recoveredNew = await reqTimeoutClient.rpc("session/new", { cwd: tmpHome });
+    assert.equal(recoveredNew.sessionId, "hermes_recovered_after_init_timeout");
+    const hungPid = Number(fs.readFileSync(initHungMarker, "utf8"));
+    assert.ok(Number.isInteger(hungPid) && hungPid > 0);
+    assert.throws(() => process.kill(hungPid, 0), { code: "ESRCH" });
+  } finally {
+    reqTimeoutClient.close();
+  }
+
+  // Prompt timeout (HERMES_ACP_PROMPT_TIMEOUT_MS) + sibling survival + hostPermissions cleanup on cancel/timeout/exit
+  const permEventsLog = path.join(hermesDiagDir, "hermes-perm-events.jsonl");
+  const permHardeningBin = makeFakeHermesBin(
+    "hermes-perm-hardening",
+    `import fs from "node:fs";
+import readline from "node:readline";
+const eventLog = ${JSON.stringify(permEventsLog)};
+const logEvent = (ev) => fs.appendFileSync(eventLog, JSON.stringify({ pid: process.pid, ...ev }) + "\\n");
+const out = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+let sessSeq = 0;
+let permSeq = 0;
+const pendingPerms = new Map();
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.id !== undefined && msg.method === undefined) {
+    logEvent({ kind: "perm_reply", id: msg.id, result: msg.result ?? null });
+    const p = pendingPerms.get(String(msg.id));
+    if (p) {
+      pendingPerms.delete(String(msg.id));
+      p(msg.result ?? null);
+    }
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    logEvent({ kind: "cancel", sessionId: msg.params?.sessionId || "" });
+    return;
+  }
+  const { id, method, params = {} } = msg;
+  if (method === "initialize") {
+    out({ jsonrpc: "2.0", id, result: { protocolVersion: "1.0", agentInfo: { name: "fake-hermes-acp", version: "1.1.1" } } });
+    return;
+  }
+  if (method === "session/new") {
+    sessSeq += 1;
+    out({ jsonrpc: "2.0", id, result: { sessionId: "ph_" + sessSeq, pid: process.pid } });
+    return;
+  }
+  if (method === "session/prompt") {
+    const sid = String(params.sessionId || "");
+    const text = Array.isArray(params.prompt) ? params.prompt.map((p) => p?.text || "").join(" ") : String(params.prompt || "");
+    if (text.includes("HOLD_PERM_TIMEOUT") || text.includes("HOLD_PERM_CANCEL")) {
+      permSeq += 1;
+      const permId = "hp_" + permSeq;
+      pendingPerms.set(permId, (res) => {
+        if (text.includes("HOLD_PERM_CANCEL")) {
+          out({ jsonrpc: "2.0", id, result: { stopReason: "cancelled", permOutcome: res?.outcome?.outcome || "" } });
+        }
+      });
+      out({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: { sessionId: sid, toolCall: { title: "hold_perm" } },
+      });
+      return;
+    }
+    if (text.includes("HOLD_PERM_CRASH")) {
+      permSeq += 1;
+      const permId = "hp_" + permSeq;
+      out({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: { sessionId: sid, toolCall: { title: "crash_perm" } },
+      });
+      setTimeout(() => {
+        process.stderr.write("fatal crash\\nSecret: ${hermesSecretCanary}\\n");
+        process.exit(1);
+      }, 60);
+      return;
+    }
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", pid: process.pid, echo: text } });
+  }
+});
+`,
+  );
+
+  function startManualPermAdapter(pluginDir, envOverrides) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: { ...process.env, ...envOverrides },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    const permQueue = [];
+    const permWaiters = [];
+    let nextId = 1;
+
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+        return;
+      }
+      if (msg.method === "session/request_permission") {
+        if (permWaiters.length > 0) {
+          permWaiters.shift()(msg);
+        } else {
+          permQueue.push(msg);
+        }
+      }
+    });
+
+    const rpcRaw = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+    const rpc = async (method, params = {}) => {
+      const msg = await rpcRaw(method, params);
+      if (msg.error) throw new Error(msg.error.message);
+      return msg.result;
+    };
+    const notify = (method, params = {}) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    };
+    const respondPerm = (id, result) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+    };
+    const waitPerm = () =>
+      new Promise((resolve, reject) => {
+        if (permQueue.length > 0) {
+          resolve(permQueue.shift());
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for permission request")), 4000);
+        permWaiters.push((m) => {
+          clearTimeout(timer);
+          resolve(m);
+        });
+      });
+    const close = () => {
+      rl.close();
+      child.kill();
+    };
+    return { rpc, rpcRaw, notify, respondPerm, waitPerm, close };
+  }
+
+  const permClient = startManualPermAdapter(hermesPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    PATH: "",
+    HERMES_HOME: hermesEmptyHome,
+    HERMES_BINARY: permHardeningBin,
+    HERMES_ACP_PROMPT_TIMEOUT_MS: "220",
+  });
+  try {
+    await permClient.rpc("initialize", { protocolVersion: "1.0" });
+    const s1 = await permClient.rpc("session/new", { cwd: tmpHome });
+    const s2 = await permClient.rpc("session/new", { cwd: tmpHome });
+    assert.equal(s1.pid, s2.pid, "Sibling sessions on same profile should share child process");
+
+    // 1) Prompt timeout sends session/cancel, cleans up hostPermissions, and keeps sibling s2 alive on same PID
+    const timeoutPromptPromise = permClient.rpcRaw("session/prompt", {
+      sessionId: s1.sessionId,
+      prompt: [{ type: "text", text: "HOLD_PERM_TIMEOUT" }],
+    });
+    const permTimeoutReq = await permClient.waitPerm();
+    assert.equal(permTimeoutReq.params.sessionId, s1.sessionId);
+
+    const timeoutResp = await timeoutPromptPromise;
+    assert.equal(timeoutResp.error?.code, -32000);
+    assert.match(timeoutResp.error?.message || "", /timed out/i);
+    assert.match(timeoutResp.error?.message || "", /session\/prompt/i);
+
+    // Stale reply to timed-out permission must be ignored (already cleaned up)
+    permClient.respondPerm(permTimeoutReq.id, { outcome: { outcome: "selected" } });
+
+    const siblingRes = await permClient.rpc("session/prompt", {
+      sessionId: s2.sessionId,
+      prompt: [{ type: "text", text: "sibling-still-healthy" }],
+    });
+    assert.equal(siblingRes.stopReason, "end_turn");
+    assert.equal(siblingRes.pid, s2.pid, "Prompt timeout must not kill healthy sibling session child");
+
+    // 2) session/cancel cleans up hostPermissions for cancelled session
+    const cancelPromptPromise = permClient.rpc("session/prompt", {
+      sessionId: s1.sessionId,
+      prompt: [{ type: "text", text: "HOLD_PERM_CANCEL" }],
+    });
+    const permCancelReq = await permClient.waitPerm();
+    assert.equal(permCancelReq.params.sessionId, s1.sessionId);
+    const cancelRes = await permClient.rpc("session/cancel", { sessionId: s1.sessionId });
+    assert.equal(cancelRes.cancelled, true);
+    const cancelledTurn = await cancelPromptPromise;
+    assert.equal(cancelledTurn.stopReason, "cancelled");
+    assert.equal(cancelledTurn.permOutcome, "cancelled");
+
+    // Stale reply to cancelled permission must be ignored
+    permClient.respondPerm(permCancelReq.id, { outcome: { outcome: "selected" } });
+
+    // Verify logged events show cancel for s1 and no "selected" replies leaked to child
+    await new Promise((r) => setTimeout(r, 30));
+    const eventsBeforeCrash = fs
+      .readFileSync(permEventsLog, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    assert.ok(
+      eventsBeforeCrash.some((e) => e.kind === "cancel" && e.sessionId === "ph_1"),
+      "Expected session/cancel forwarded for timed-out/cancelled native session ph_1",
+    );
+    assert.ok(
+      !eventsBeforeCrash.some((e) => e.kind === "perm_reply" && e.result?.outcome?.outcome === "selected"),
+      "Stale host permission replies after timeout/cancel must not be forwarded to child",
+    );
+
+    // 3) Child exit cleans up hostPermissions and allows clean respawn
+    const crashPromptPromise = permClient.rpcRaw("session/prompt", {
+      sessionId: s2.sessionId,
+      prompt: [{ type: "text", text: "HOLD_PERM_CRASH" }],
+    });
+    const permCrashReq = await permClient.waitPerm();
+    const crashResp = await crashPromptPromise;
+    assert.equal(crashResp.error?.code, -32000);
+    assert.ok(crashResp.error?.message?.includes("code 1"));
+    assert.ok(!JSON.stringify(crashResp).includes(hermesSecretCanary));
+
+    // Stale reply after child exit must not crash adapter
+    permClient.respondPerm(permCrashReq.id, { outcome: { outcome: "selected" } });
+    const afterCrashSess = await permClient.rpc("session/new", { cwd: tmpHome });
+    assert.ok(afterCrashSess.sessionId.startsWith("hermes_"));
+    assert.notEqual(afterCrashSess.pid, s2.pid, "Fresh child process should be spawned after crash");
+  } finally {
+    permClient.close();
+  }
+
+  console.log("PASS: hermes_agent probe, exit diagnostics, timeouts, and hostPermissions hardening tests");
 }

@@ -94,6 +94,7 @@ if (process.env.MOCK_REPOMIX_LOG) {
       args,
       envNoColor: process.env.NO_COLOR || null,
       envHome: process.env.HOME || null,
+      configRoots: [process.env.USERPROFILE, process.env.XDG_CONFIG_HOME, process.env.APPDATA, process.env.LOCALAPPDATA],
       outputPath,
       configPath,
       config: parsedConfig,
@@ -102,6 +103,7 @@ if (process.env.MOCK_REPOMIX_LOG) {
 }
 const sleepMs = Number.parseInt(process.env.MOCK_REPOMIX_SLEEP_MS || "0", 10);
 if (Number.isFinite(sleepMs) && sleepMs > 0) {
+  process.on("SIGTERM", () => {});
   setTimeout(() => process.exit(0), sleepMs);
   return;
 }
@@ -127,6 +129,7 @@ const tokens = process.env.MOCK_REPOMIX_TOKENS || "1200";
 const dirName = path.basename(process.cwd());
 const prefixBytes = Number.parseInt(process.env.MOCK_REPOMIX_PREFIX_BYTES || "0", 10);
 const lines = [];
+if (process.env.MOCK_REPOMIX_PREVIEW_PRIVATE) lines.push("token=" + process.env.MOCK_REPOMIX_PREVIEW_PRIVATE);
 if (Number.isFinite(prefixBytes) && prefixBytes > 0) {
   lines.push("P".repeat(prefixBytes));
 }
@@ -464,6 +467,7 @@ process.stdout.write(lines.join("\\n") + "\\n");
       REPOMIX_EXTRA_IGNORE: "*.secret",
       REPOMIX_TOKEN_BUDGET: "64000",
       MOCK_REPOMIX_LOG: mockRepomixLog,
+      MOCK_REPOMIX_PREVIEW_PRIVATE: "private-preview-canary",
     },
     [
       ["agenthub/history", { sessionId: rDiscRound1.sessions[0].id }],
@@ -478,6 +482,8 @@ process.stdout.write(lines.join("\\n") + "\\n");
   assert.ok(!rHistRound1.items[0].text.includes("SUPER_SECRET_ENV_VALUE"));
   assert.ok(!rHistRound1.items[1].text.includes("SUPER_SECRET_ENV_VALUE"));
   assert.match(rHistRound1.items[1].text, /repo-alpha/);
+  assert.match(rHistRound1.items[1].text, /token=\[REDACTED\]/);
+  assert.doesNotMatch(rHistRound1.items[1].text, /private-preview-canary/);
   assert.equal(rDiscRound2.sessions.length, 2);
   assert.equal(rHistRound2.items.length, 2);
   assert.match(rHistRound2.items[1].text, /repo-beta/);
@@ -517,6 +523,7 @@ process.stdout.write(lines.join("\\n") + "\\n");
     const callTempDir = path.dirname(call.configPath);
     assert.equal(path.dirname(call.outputPath), callTempDir);
     assert.equal(call.envHome, callTempDir, "Child HOME must be isolated to per-run temp directory");
+    assert.ok(call.configRoots.every((root) => root === callTempDir));
     assert.ok(
       callTempDir.startsWith(os.tmpdir()) || callTempDir.startsWith(realTmpBase),
       `Temp dir ${callTempDir} must be inside os.tmpdir()`,
@@ -654,7 +661,7 @@ process.stdout.write(lines.join("\\n") + "\\n");
     { REPOMIX_TOKEN_BUDGET: "500", MOCK_REPOMIX_TOKENS: "999" },
     { REPOMIX_TOKEN_BUDGET: "500", REPOMIX_MAX_STDOUT_BYTES: "80", MOCK_REPOMIX_PREFIX_BYTES: "250", MOCK_REPOMIX_TOKENS: "100" },
     { REPOMIX_TOKEN_BUDGET: "500", MOCK_REPOMIX_OMIT_TOTAL: "1" },
-    { REPOMIX_TIMEOUT_MS: "150", MOCK_REPOMIX_SLEEP_MS: "2000" },
+    { REPOMIX_TIMEOUT_MS: "150", MOCK_REPOMIX_SLEEP_MS: "60000" },
   ];
   for (const extraEnv of errScenarios) {
     const [errResp] = await callAdapterRaw(
