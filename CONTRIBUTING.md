@@ -89,11 +89,15 @@ The harness verifies:
 - **Identifier length & reserved prefixes**: `session_prefix`, every entry in `session_prefixes`, and every entry in `aliases` must be `4..64` characters, cannot match a reserved native ID (with or without trailing `_`), and cannot start with `codex`, `claude_`, `antigravity_`, `acp_`, or `deepseek_harness`.
 - **Safe relative paths**: `icon` and `runtime.args[0]` must be relative paths using `/` separators with no leading `/` or `\`, no `\`, `:`, `\0`, `.`, or `..` segments, and the target file must exist inside the plugin directory.
 - **Portable runtime command**: `runtime.protocol` must be `"acp"` and `runtime.command` must be `"node"` (non-Node native executables are rejected unless `AGENTHUB_ALLOW_NATIVE_PLUGINS=1`). `runtime.args[0]` must end with `.mjs` or `.js`.
-- **Forbidden `runtime.env` keys**: Any key starting with `AGENTHUB_` (case-insensitive), plus the 24 exact keys `NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `PATH`, `PATHEXT`, `COMSPEC`, `SHELL`, `IFS`, `BASH_ENV`, `ENV`, `PYTHONSTARTUP`, `PYTHONPATH`, `RUBYOPT`, `PERL5OPT`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`.
-- **Forbidden Node.js flags in `runtime.args`**: `-e`, `--eval`, `-p`, `--print`, `-r`, `--require`, `--import`, `--loader`, `--experimental-loader`, `--experimental-vm-modules` (and `--<flag>=...` forms).
+- **Registry collisions**: IDs and aliases are case-insensitive across plugins. Within a plugin, list each alias once. Primary and legacy session prefixes cannot equal or overlap another plugin’s prefixes, including the default `<id>_` when only legacy prefixes are declared.
+- **Entrypoint**: `runtime.args[0]` cannot start with `-`. The final file cannot be a symlink, and resolving intermediate directories must stay inside the plugin root.
+- **Forbidden `runtime.env` keys**: `AGENTHUB_*` and the exact keys in `FORBIDDEN_RUNTIME_ENV_KEYS` in [`scripts/registry-contract.mjs`](scripts/registry-contract.mjs), including `NODE_PATH` and `SSL_KEYLOG_FILE`. Matching ignores case and surrounding whitespace.
+- **Forbidden Node.js flags in `runtime.args`**: See `FORBIDDEN_NODE_FLAGS` in the same file. Bare flags and `flag=value` forms are rejected, including `-C`, `--conditions`, `--env-file`, `--env-file-if-exists`, `--inspect`, `--inspect-brk`, `--inspect-port` and `--inspect-wait`.
 - **Windows `.cmd` / `.bat` shim safety**: Under Node.js 22+/24+ on Windows, spawning `.cmd`/`.bat` directly without `shell: true` throws `EINVAL`. Resolve npm `.cmd` shims to their JS entrypoint and invoke `process.execPath` directly; if falling back to `shell: true` + `windowsHide: true`, reject arguments containing `&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, `'`, `\r`, or `\n`.
 
 ## Capability-to-RPC Compatibility Matrix
+
+`tool` and `gateway` plugins must set all six capability flags explicitly. Both require `launch`, `resume` and `approvals` to be `false`; gateways must also set `discover` and `history` to `false`.
 
 Only set a capability flag to `true` in `plugin.json` (and `initialize`) when your adapter implements the corresponding RPC method(s):
 

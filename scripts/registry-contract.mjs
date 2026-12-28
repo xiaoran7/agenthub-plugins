@@ -182,6 +182,11 @@ export function validateCategory(category, context = "") {
   return category;
 }
 
+export const NON_SESSION_BLOCKED_CAPABILITIES = Object.freeze({
+  tool: Object.freeze(["launch", "resume", "approvals"]),
+  gateway: Object.freeze(["launch", "resume", "approvals", "discover", "history"]),
+});
+
 export function validateCapabilities(capabilities, category, context = "") {
   if (capabilities !== undefined && !isPlainObject(capabilities)) {
     throw new Error(formatError(context, "capabilities must be a plain object"));
@@ -204,12 +209,8 @@ export function validateCapabilities(capabilities, category, context = "") {
       }
     }
   }
-  if (category === "tool" || category === "gateway") {
-    const requiredFalseKeys =
-      category === "gateway"
-        ? ["launch", "resume", "discover", "history", "approvals"]
-        : ["launch", "resume", "approvals"];
-    for (const key of requiredFalseKeys) {
+  if (Object.hasOwn(NON_SESSION_BLOCKED_CAPABILITIES, category)) {
+    for (const key of NON_SESSION_BLOCKED_CAPABILITIES[category]) {
       if (caps[key] !== false) {
         throw new Error(
           formatError(
@@ -231,6 +232,40 @@ export function validateCapabilities(capabilities, category, context = "") {
     }
   }
   return caps;
+}
+
+export function getEffectivePrefixes(manifest) {
+  const seen = new Set();
+  const list = [];
+  const add = (value, field) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed && !seen.has(key)) {
+      seen.add(key);
+      list.push({ value: trimmed, key, field });
+    }
+  };
+  if (typeof manifest.session_prefix === "string") add(manifest.session_prefix, "session_prefix");
+  if (!list.length && typeof manifest.id === "string" && manifest.id.trim()) {
+    add(`${manifest.id.trim()}_`, "session_prefix");
+  }
+  if (Array.isArray(manifest.session_prefixes)) {
+    manifest.session_prefixes.forEach((prefix, index) => add(prefix, `session_prefixes[${index}]`));
+  }
+  return list;
+}
+
+function validateAliases(aliases, context) {
+  if (!Array.isArray(aliases)) {
+    throw new Error(formatError(context, "aliases must be an array of strings"));
+  }
+  const seen = new Set();
+  for (const alias of aliases) {
+    const key = validateIdentifierToken(alias, "aliases", context).toLowerCase();
+    if (seen.has(key)) throw new Error(formatError(context, `Duplicate alias "${alias}" within the same plugin`));
+    seen.add(key);
+  }
 }
 
 export function validateIdentifierToken(value, fieldName, context = "") {
@@ -308,12 +343,11 @@ export function validateRuntimeSpec(runtime, options = {}) {
   }
 
   const entrypoint = validateRelativePath(runtime.args[0], "runtime.args[0]", context);
-  const lowerEntrypoint = entrypoint.toLowerCase();
-  if (!lowerEntrypoint.endsWith(".mjs") && !lowerEntrypoint.endsWith(".js")) {
+  if (entrypoint.startsWith("-") || !/\.(mjs|js)$/i.test(entrypoint)) {
     throw new Error(
       formatError(
         context,
-        `Invalid runtime.args[0] "${runtime.args[0]}": Node entrypoint must end with .mjs or .js`,
+        `Invalid runtime.args[0] "${runtime.args[0]}": Node entrypoint must end with .mjs or .js and cannot start with "-"`,
       ),
     );
   }
@@ -446,14 +480,7 @@ export function validatePluginManifest(manifest, options = {}) {
       validateIdentifierToken(prefix, "session_prefixes", context);
     }
   }
-  if (manifest.aliases !== undefined) {
-    if (!Array.isArray(manifest.aliases)) {
-      throw new Error(formatError(context, "aliases must be an array of strings"));
-    }
-    for (const alias of manifest.aliases) {
-      validateIdentifierToken(alias, "aliases", context);
-    }
-  }
+  if (manifest.aliases !== undefined) validateAliases(manifest.aliases, context);
 
   validateRuntimeSpec(manifest.runtime, { pluginDir, context });
 
@@ -491,14 +518,7 @@ export function validateRegistryEntry(entry, options = {}) {
       validateIdentifierToken(prefix, "session_prefixes", context);
     }
   }
-  if (entry.aliases !== undefined) {
-    if (!Array.isArray(entry.aliases)) {
-      throw new Error(formatError(context, "aliases must be an array of strings"));
-    }
-    for (const alias of entry.aliases) {
-      validateIdentifierToken(alias, "aliases", context);
-    }
-  }
+  if (entry.aliases !== undefined) validateAliases(entry.aliases, context);
 
   if (!Array.isArray(entry.files) || entry.files.length < 2) {
     throw new Error(formatError(context, "files must be an array with at least 2 entries"));

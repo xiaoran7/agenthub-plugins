@@ -8119,6 +8119,10 @@ rl.on("line", async (line) => {
     },
   ]);
   assert.throws(() => buildRegistry({ rootDir: badFlagRepo, write: false }), /Forbidden Node runtime flag/);
+  assert.throws(
+    () => validateRuntimeSpec({ protocol: "acp", command: "node", args: ["-adapter.mjs"] }),
+    /Invalid runtime.args\[0\]/,
+  );
 
   // Canonical entrypoint containment: reject symlinked intermediate subdirectory escaping pluginDir
   const symlinkSubdirParent = path.join(fixturesRoot, "symlink-subdir-check");
@@ -8159,6 +8163,27 @@ rl.on("line", async (line) => {
     },
   ]);
   assert.throws(() => buildRegistry({ rootDir: dupIdRepo, write: false }), /Duplicate plugin id/);
+  assert.throws(
+    () => validatePluginManifest(makeValidManifest({ aliases: ["same_alias", " SAME_ALIAS "] })),
+    /Duplicate alias/,
+  );
+
+  const overlapRepo = createFixtureRepo([
+    {
+      folder: "legacy-owner",
+      manifest: makeValidManifest({ id: "legacy_owner", session_prefix: undefined, session_prefixes: ["old_view_"], aliases: [] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+    {
+      folder: "new-owner",
+      manifest: makeValidManifest({ id: "new_owner", session_prefix: "LEGACY_OWNER_child_", aliases: [] }),
+      files: { "adapter.mjs": "export {};\n" },
+    },
+  ]);
+  assert.throws(
+    () => buildRegistry({ rootDir: overlapRepo, write: false }),
+    /Overlapping session prefix.*new-owner.*legacy-owner/,
+  );
 
   const dupPrefixRepo = createFixtureRepo([
     {

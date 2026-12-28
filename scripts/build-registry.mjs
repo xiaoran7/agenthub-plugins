@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   compareCodePoints,
+  getEffectivePrefixes,
   DEFAULT_MIN_RUNNER_VERSION,
   MAX_PLUGIN_FILE_BYTES,
   MAX_PLUGIN_FILES,
@@ -56,7 +57,6 @@ export function buildRegistry(options = {}) {
   const maxRegistryBytes = limits.maxRegistryBytes ?? MAX_REGISTRY_BYTES;
 
   const entries = [];
-  const seenIds = new Map();
   const seenIdOrAlias = new Map();
   const seenPrefixes = new Map();
   const dirEntries = fs
@@ -80,15 +80,13 @@ export function buildRegistry(options = {}) {
     const normalized = validatePluginManifest(manifest, { pluginDir, manifestPath });
 
     const idLower = manifest.id.trim().toLowerCase();
-    if (seenIds.has(idLower)) {
+    const existingIdOrAlias = seenIdOrAlias.get(idLower);
+    if (existingIdOrAlias?.kind === "plugin id") {
       throw new Error(
-        `Duplicate plugin id "${manifest.id}" in ${manifestPath} (already declared in ${seenIds.get(idLower)})`,
+        `Duplicate plugin id "${manifest.id}" in ${manifestPath} (already declared in ${existingIdOrAlias.manifestPath})`,
       );
     }
-    seenIds.set(idLower, manifestPath);
-
-    const existingIdOrAlias = seenIdOrAlias.get(idLower);
-    if (existingIdOrAlias && existingIdOrAlias.manifestPath !== manifestPath) {
+    if (existingIdOrAlias) {
       throw new Error(
         `Plugin id "${manifest.id}" in ${manifestPath} collides with ${existingIdOrAlias.kind} "${existingIdOrAlias.raw}" in ${existingIdOrAlias.manifestPath}`,
       );
@@ -173,28 +171,17 @@ export function buildRegistry(options = {}) {
       }
     }
 
-    const effectivePrefixes = new Map();
-    const registerLocalPrefix = (rawPrefix) => {
-      const trimmed = rawPrefix.trim();
-      const lower = trimmed.toLowerCase();
-      if (!effectivePrefixes.has(lower)) {
-        effectivePrefixes.set(lower, trimmed);
+    for (const { key, value } of getEffectivePrefixes(entry)) {
+      for (const [other, prev] of seenPrefixes) {
+        if (prev.manifestPath === manifestPath) continue;
+        if (key.startsWith(other) || other.startsWith(key)) {
+          const kind = key === other ? "Duplicate" : "Overlapping";
+          throw new Error(
+            `${kind} session prefix "${value}" in ${manifestPath} (collides with "${prev.raw}" in ${prev.manifestPath})`,
+          );
+        }
       }
-    };
-    registerLocalPrefix(entry.session_prefix);
-    if (Array.isArray(entry.session_prefixes)) {
-      for (const prefix of entry.session_prefixes) {
-        registerLocalPrefix(prefix);
-      }
-    }
-    for (const [prefixLower, rawPrefix] of effectivePrefixes) {
-      const prev = seenPrefixes.get(prefixLower);
-      if (prev) {
-        throw new Error(
-          `Duplicate session prefix "${rawPrefix}" in ${manifestPath} (collides with "${prev.raw}" in ${prev.manifestPath})`,
-        );
-      }
-      seenPrefixes.set(prefixLower, { manifestPath, raw: rawPrefix });
+      seenPrefixes.set(key, { manifestPath, raw: value });
     }
 
     entries.push(entry);

@@ -8,10 +8,12 @@ import {
   ALLOWED_CATEGORIES,
   CAPABILITY_KEYS,
   ENV_KEY_RE,
+  NON_SESSION_BLOCKED_CAPABILITIES,
   PLUGIN_ID_RE,
   RESERVED_IDENTIFIER_PREFIXES,
   RESERVED_NATIVE_AGENT_IDS,
   SEMVER_RE,
+  getEffectivePrefixes,
   isForbiddenNodeArg,
   isForbiddenRuntimeEnvKey,
   isReservedNativeAgent,
@@ -171,29 +173,6 @@ function checkContainedFile(pluginDir, realPluginDir, relPosix, manifestDisplay,
   return true;
 }
 
-function getEffectivePrefixes(manifest) {
-  const seen = new Set();
-  const list = [];
-  const add = (value, field) => {
-    if (typeof value !== "string") return;
-    const trimmed = value.trim();
-    if (!trimmed) return;
-    const key = trimmed.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      list.push({ value: trimmed, key, field });
-    }
-  };
-  if (typeof manifest.session_prefix === "string") add(manifest.session_prefix, "session_prefix");
-  if (Array.isArray(manifest.session_prefixes)) {
-    manifest.session_prefixes.forEach((p, idx) => add(p, `session_prefixes[${idx}]`));
-  }
-  if (list.length === 0 && typeof manifest.id === "string" && manifest.id.trim()) {
-    add(`${manifest.id.trim()}_`, "session_prefix");
-  }
-  return list;
-}
-
 function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, errors) {
   const manifestPath = path.join(pluginDir, "plugin.json");
   if (!fs.existsSync(manifestPath)) {
@@ -342,8 +321,8 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
       canProbeRpc = false;
     } else {
       const firstArg = rt.args[0];
-      if (typeof firstArg !== "string" || !/\.(mjs|js)$/i.test(firstArg.trim())) {
-        addError(errors, manifestDisplay, "runtime.args[0]", `Invalid Node.js entrypoint "${firstArg}" (must end with .mjs or .js)`, 'Set runtime.args[0] to a relative .mjs or .js file such as "adapter.mjs"');
+      if (typeof firstArg !== "string" || firstArg.trim().startsWith("-") || !/\.(mjs|js)$/i.test(firstArg.trim())) {
+        addError(errors, manifestDisplay, "runtime.args[0]", `Invalid Node.js entrypoint "${firstArg}" (must end with .mjs or .js and cannot start with "-")`, 'Set runtime.args[0] to a relative .mjs or .js file such as "adapter.mjs"');
         canProbeRpc = false;
       } else if (!checkContainedFile(pluginDir, realPluginDir, firstArg, manifestDisplay, "runtime.args[0]", "entrypoint", errors)) {
         canProbeRpc = false;
@@ -385,17 +364,20 @@ function validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, error
             manifestDisplay,
             `capabilities.${key}`,
             `Invalid capability value for "${key}" (${JSON.stringify(val)}, expected boolean)`,
-            `Set capabilities.${key} to true or false (or omit it to use the default)`
+            `Set capabilities.${key} to true or false`
           );
         }
       }
     }
   }
 
-  if (manifest.category === "tool" || manifest.category === "gateway") {
-    for (const key of ["launch", "resume"]) {
-      if (manifest.capabilities?.[key] !== false) {
-        addError(errors, manifestDisplay, `capabilities.${key}`, `Invalid ${manifest.category} capability`, `Set capabilities.${key} explicitly to false`);
+  if (Object.hasOwn(NON_SESSION_BLOCKED_CAPABILITIES, manifest.category)) {
+    const blocked = NON_SESSION_BLOCKED_CAPABILITIES[manifest.category];
+    for (const key of CAPABILITY_KEYS) {
+      const value = manifest.capabilities?.[key];
+      if (typeof value !== "boolean" || (blocked.includes(key) && value)) {
+        const expected = blocked.includes(key) ? "false" : "true or false";
+        addError(errors, manifestDisplay, `capabilities.${key}`, `Invalid ${manifest.category} capability`, `Set capabilities.${key} explicitly to ${expected}`);
         canProbeRpc = false;
       }
     }
@@ -834,6 +816,8 @@ async function runSelfTest() {
     const colRes = await auditRepo(colRepo);
     expect("defect-2-alias-collision", hasDiag(colRes.errors, "plugins/gamma/plugin.json:aliases[0]"), colRes.errors.join("; "));
     expect("defect-2-prefix-overlap", hasDiag(colRes.errors, "plugins/gamma/plugin.json:session_prefix"), colRes.errors.join("; "));
+    const implicitPrefixes = getEffectivePrefixes({ id: "delta", session_prefixes: ["legacy_"] });
+    expect("implicit-prefix-with-legacy", implicitPrefixes.map(({ key }) => key).join(",") === "delta_,legacy_");
 
     // 3. Defect Class 3: Runner identifier bounds, reserved ID, unsafe path, symlink escape, hash/size mismatch
     const parityRepo = path.join(tmpRoot, "parity-repo");
@@ -922,8 +906,17 @@ async function runSelfTest() {
       const dir = path.join(tmpRoot, `bad-${category}`);
       writeFixturePlugin(dir, baseManifest({ category, capabilities: { launch: true } }));
       const { errors } = await auditSinglePluginDir(dir, tmpRoot);
-      for (const key of ["launch", "resume"]) {
+      for (const key of CAPABILITY_KEYS) {
         expect(`${category}-${key}`, hasDiag(errors, `plugin.json:capabilities.${key}`), errors.join("; "));
+      }
+      const enabled = Object.fromEntries(CAPABILITY_KEYS.map((key) => [key, true]));
+      writeFixturePlugin(dir, baseManifest({ category, capabilities: enabled }));
+      const blocked = await auditSinglePluginDir(dir, tmpRoot);
+      const requiredFalse = category === "tool"
+        ? ["launch", "resume", "approvals"]
+        : ["launch", "resume", "approvals", "discover", "history"];
+      for (const key of requiredFalse) {
+        expect(`${category}-blocked-${key}`, hasDiag(blocked.errors, `plugin.json:capabilities.${key}`), blocked.errors.join("; "));
       }
     }
 
