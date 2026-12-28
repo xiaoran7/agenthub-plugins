@@ -38,6 +38,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `factory_droid` | [Factory Droid](plugins/factory-droid) | `agent` | `droid_` | launch, resume, models, approvals |
 | `qwen_code` | [Qwen Code](plugins/qwen-code) | `agent` | `qwen_` | discover, launch, resume, models, history, approvals |
 | `fast_agent` | [Fast Agent](plugins/fast-agent) | `agent` | `fastagent_` | discover, launch, resume, history, approvals |
+| `gitleaks` | [Gitleaks Secret Scanner](plugins/gitleaks) | `tool` | `gitleaks_` | discover, history |
 
 ### Pi Coding Agent (`pi_coding_agent`) Usage Notes
 
@@ -120,6 +121,8 @@ Every plugin adapter speaks line-delimited JSON-RPC 2.0 over stdin/stdout:
 ## Registry Generation & Validation
 
 For local validation, use Node.js 24 or newer (the ZCode adapter and validation fixtures use `node:sqlite`).
+
+Use `scripts/adapter-rpc-client.mjs` for stdio fixtures. `rpcRaw` returns the JSON-RPC envelope; `rpc` returns the result or throws. Each request has a 15-second default deadline. Use `writeBatch` for a prompt and immediate cancellation, and call `close()` in `finally` to signal EOF. The helper is for tests only.
 
 ```bash
 node scripts/check-syntax.mjs

@@ -5,7 +5,7 @@ Zero-dependency AgentHub ACP adapter for [Qoder CLI](https://www.npmjs.com/packa
 ## Features
 
 - **Stdio ACP Bridging (`--acp`)**:
-  - Sends integer `protocolVersion: 1` during `initialize` (upstream `@qoder-ai/qodercli@1.2.6` rejects string versions such as `"1.0"` with `-32602`).
+  - Negotiates integer `protocolVersion: 1` during `initialize`. An incompatible response terminates the child; a later request starts a fresh one.
   - Supports `session/new`, `session/load`, `session/prompt`, `session/cancel` notifications, `session/request_permission` bidirectional approvals, and streaming `session/update` notifications.
   - Maps `qoder_`-prefixed AgentHub session IDs cleanly to and from native Qoder session IDs.
 - **Fast Offline Metadata (`agenthub/probe`, `agenthub/discover`, `agenthub/history`)**:
@@ -13,6 +13,11 @@ Zero-dependency AgentHub ACP adapter for [Qoder CLI](https://www.npmjs.com/packa
   - Resolves Qoder config root in upstream precedence order: `QODER_CONFIG_DIR`, `QODER_CLI_HOME/.qoder`, then `~/.qoder`.
   - Reads local JSONL transcripts under `<configDir>/projects/<sanitizedProjectDir>/<sessionId>.jsonl`, extracts the true `cwd` from JSONL records (avoiding lossy folder-name reversal for spaces and CJK paths), and applies title precedence: `customTitle` > `aiTitle` > `lastPrompt` > `summary` > first user message.
   - Enforces strict `nativeId` validation and `realpathSync` containment checks to prevent path traversal and symlink escape.
+- **Hardened Probes, Sanitized Diagnostics & Bounded Timeouts**:
+  - Validates explicit `QODER_BINARY` overrides (missing paths, directories, and POSIX `X_OK` executability) and enforces `X_OK` during `PATH` lookup while preferring `qodercli` over `qoder`.
+  - Uses offline version metadata only from `@qoder-ai/qodercli`. Otherwise runs `--version` with a 1 MiB output cap. An unrecognized success message yields `version: null`; failed probes omit the host path and raw diagnostics.
+  - Captures up to 4 KiB of child `stderr` locally to classify authentication, permission, missing binary/dependency, network/rate-limit, signal, and generic exits into sanitized guidance without echoing raw `stderr`.
+  - Terminates stalled control requests and starts a fresh child on retry. Prompt timeouts send `session/cancel` for the native session only. Pending approvals expire on cancellation, timeout or completion of the session’s last active turn.
 - **Windows `.cmd` npm Shim Support**:
   - Prefers `qodercli` with fallback to `qoder` (and supports `QODER_BINARY` override for isolated testing).
   - Resolves Windows `.cmd` npm shims directly to their JavaScript target and spawns `process.execPath` with `windowsHide: true` and without `shell: true`, preserving spaces and CJK characters in arguments and working directories.
@@ -28,6 +33,9 @@ Zero-dependency AgentHub ACP adapter for [Qoder CLI](https://www.npmjs.com/packa
    - `QODER_BINARY`: explicit path to the `qodercli` or `qoder` binary.
    - `QODER_CONFIG_DIR`: explicit Qoder config directory (highest precedence).
    - `QODER_CLI_HOME`: base home directory containing `.qoder/` (used when `QODER_CONFIG_DIR` is unset).
+   - `QODER_PROBE_TIMEOUT_MS`: timeout in milliseconds for `agenthub/probe` version checks (default: `2500`).
+   - `QODER_REQUEST_TIMEOUT_MS`: timeout in milliseconds for control RPCs (`initialize`, `session/new`, `session/load`; default: `30000`).
+   - `QODER_PROMPT_TIMEOUT_MS`: timeout in milliseconds for `session/prompt` turns (default: `600000`).
 
 ## Capabilities
 
@@ -42,14 +50,18 @@ Zero-dependency AgentHub ACP adapter for [Qoder CLI](https://www.npmjs.com/packa
 
 ## Verification Matrix (`@qoder-ai/qodercli@1.2.6`)
 
-### Verified (Automated in `scripts/validate-plugins.mjs`)
+### Verified (Automated in `scripts/validate-plugins.mjs` & `scripts/validate-qoder-cli.mjs`)
 
 - Manifest v1 schema, unique `qoder_` session prefix, and SHA-256 / byte-length registry determinism.
 - Integer `protocolVersion: 1` handshake with fake CLI enforcing integer-only `protocolVersion`.
-- Missing CLI handling: `agenthub/probe` returns `available: false` with install guidance; `session/new` returns a structured JSON-RPC error without crashing.
-- Binary preference: `qodercli` preferred over `qoder` on `PATH`.
+- Missing CLI and invalid `QODER_BINARY` override handling (missing path, directory, and `0644` `EACCES`): `agenthub/probe` returns `available: false` with sanitized diagnostics; `session/new` returns a structured JSON-RPC error without crashing.
+- Fail-closed probe hardening: non-zero exit (code 2), signal termination (`SIGTERM`), `SIGTERM`-ignoring timed-out probes (`QODER_PROBE_TIMEOUT_MS` + `SIGKILL`), offline `package.json` fast path gated on executability and valid `.cmd` shims, and non-leakage of raw `stderr` or host paths.
+- Bounded 4 KiB child `stderr` exit classification (authentication, permission, missing dependency, network/rate-limit, signal, and generic exits) with secret canary non-leak checks.
+- Control RPC timeout (`QODER_REQUEST_TIMEOUT_MS`) terminating hung children and recovering on the next request while ignoring stale `close` events from replaced children.
+- Prompt timeout (`QODER_PROMPT_TIMEOUT_MS`) forwarding `session/cancel` with the native session ID and session-scoped `hostPermissions` cleanup (dropping stale replies for cancelled/timed-out sessions without affecting other active sessions).
+- Binary preference: `qodercli` preferred over `qoder` on `PATH` with POSIX `X_OK` executability checks.
 - Two-turn streaming conversation (`session/update` chunks), bidirectional `session/request_permission`, `session/load`, and `session/cancel` notification forwarding with `qoder_` prefix stripping.
-- Offline `agenthub/discover` and `agenthub/history` with a space-and-CJK working directory, full 5-level title precedence, `QODER_CLI_HOME` fallback, and path traversal + symlink escape rejection.
+- Offline `agenthub/discover` and `agenthub/history` with a space-and-CJK working directory, full 5-level title precedence, `QODER_CLI_HOME` fallback, async transcript summary caching, and path traversal + symlink escape rejection.
 - Windows `.cmd` npm shim resolution and execution in a space-and-CJK path via `process.execPath` with `windowsHide: true` and without `shell: true`, plus rejection of unresolvable `.cmd` shims.
 
 ### Untested / Not Verified in CI

@@ -20,6 +20,7 @@ export {
 
 export const QUOTA_UNKNOWN = "unknown";
 export const CROSS_SOURCE_WINDOW_MS = 15_000;
+export const RETRY_WINDOW_MS = 600_000;
 export const DAY_MS = 86_400_000;
 export const HOUR_MS = 3_600_000;
 
@@ -61,6 +62,10 @@ export const ALLOWED_SOURCE_ERROR_SUMMARIES = Object.freeze({
   EAI_AGAIN: "usage source lookup failed",
   INVALID_SOURCE: "unsupported read-only usage source",
   INVALID_JSON: "usage source returned invalid JSON",
+  HTTP_UNAUTHORIZED: "usage source authentication rejected",
+  HTTP_FORBIDDEN: "usage source access forbidden",
+  REDIRECT_REJECTED: "usage source redirect rejected",
+  RESPONSE_TOO_LARGE: "usage source response too large",
   SOURCE_UNAVAILABLE: "usage source unavailable",
 });
 
@@ -264,7 +269,9 @@ export function parseUsageRow(raw, options = {}) {
     rawProvider && rawProvider !== "session-unknown" ? rawProvider : QUOTA_UNKNOWN;
 
   const account = normalizeAccountId(clean.account_id ?? clean.account ?? defaultAccount);
-  const error = failed ? (errCandidate ?? "http_error") : null;
+  const error = failed
+    ? (typeof clean.err_type === "string" && /^[a-z][a-z0-9_]{0,47}$/.test(clean.err_type) ? clean.err_type : "http_error")
+    : null;
   const cost = failed
     ? 0.0
     : calcCostSplit(normalizedModel, input, output, cacheRead, cacheWrite, modelPrices);
@@ -285,6 +292,8 @@ export function parseUsageRow(raw, options = {}) {
     ttft_ms: ttftMs,
     error,
     cost,
+    retried: false,
+    recovered: false,
     cache_hit_ratio: calcCacheHitRatio({ input, cache_read: cacheRead, cache_write: cacheWrite }),
   };
 }
@@ -392,7 +401,7 @@ export function dedupeExactRecords(records) {
   const out = [];
   for (const r of records) {
     if (!r || typeof r !== "object") continue;
-    const key = `${normalizeAccountId(r.account)}\0${r.t}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}\0${r.cache_write}`;
+    const key = `${normalizeAccountId(r.account)}\0${r.t}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}\0${r.cache_write}\0${normalizeRealSession(r.session)}\0${r.error ?? ""}`;
     if (!seen.has(key)) {
       seen.add(key);
       out.push(r);
@@ -413,13 +422,14 @@ export function dedupeCrossSourceRecords(localRecords, gatewayRecords, options =
     typeof options.windowMs === "number" && Number.isFinite(options.windowMs) && options.windowMs >= 0
       ? options.windowMs
       : CROSS_SOURCE_WINDOW_MS;
+  const dedupeSurvivors = options.dedupeSurvivors ?? true;
 
   const merged = Array.isArray(localRecords) ? [...localRecords] : [];
   if (!Array.isArray(gatewayRecords) || gatewayRecords.length === 0) return merged;
 
   const index = new Map();
   const keyOf = (r) =>
-    `${normalizeAccountId(r.account)}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}`;
+    `${normalizeAccountId(r.account)}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}\0${r.error ?? ""}`;
 
   for (const local of merged) {
     const key = keyOf(local);
@@ -441,10 +451,60 @@ export function dedupeCrossSourceRecords(localRecords, gatewayRecords, options =
           Math.abs(entry.t - gw.t) <= windowMs,
       );
     if (!matched) {
+      if (dedupeSurvivors && !gw.error) {
+        const entry = { session: gwSession, t: gw.t };
+        if (entries) entries.push(entry);
+        else index.set(key, [entry]);
+      }
       merged.push(gw);
     }
   }
   return merged;
+}
+
+export function markRetries(records, options = {}) {
+  if (!Array.isArray(records) || records.length === 0) return [];
+  const retryWindowMs =
+    typeof options.retryWindowMs === "number" &&
+    Number.isFinite(options.retryWindowMs) &&
+    options.retryWindowMs >= 0
+      ? options.retryWindowMs
+      : RETRY_WINDOW_MS;
+
+  const out = records.map((r) =>
+    r && typeof r === "object" ? { ...r, retried: false, recovered: false } : r,
+  );
+  const order = [];
+  for (let i = 0; i < out.length; i += 1) {
+    const rec = out[i];
+    if (rec && typeof rec === "object" && typeof rec.t === "number" && Number.isFinite(rec.t)) {
+      order.push(i);
+    }
+  }
+  order.sort((a, b) => out[a].t - out[b].t);
+
+  const lastFailure = new Map();
+  for (const i of order) {
+    const rec = out[i];
+    const session = normalizeRealSession(rec.session);
+    if (!session) continue;
+    const sessionKey = `${normalizeAccountId(rec.account)}\0${rec.agent}\0${session}`;
+    if (rec.error) {
+      lastFailure.set(sessionKey, i);
+      continue;
+    }
+    const failedAt = lastFailure.get(sessionKey);
+    if (failedAt !== undefined) {
+      lastFailure.delete(sessionKey);
+      const gap = rec.t - out[failedAt].t;
+      if (gap >= 0 && gap <= retryWindowMs) {
+        out[failedAt].recovered = true;
+        rec.retried = true;
+      }
+    }
+  }
+
+  return out;
 }
 
 export function periodSinceMs(period, nowMs, tzOffsetMinutes = 0) {
@@ -502,6 +562,8 @@ export function bucketRecordsByLocalDay(records, options = {}) {
         start_ms: bucketStartMs(r.t, "day", tzOffsetMinutes),
         calls: 0,
         failed_calls: 0,
+        recovered_calls: 0,
+        retried_calls: 0,
         input: 0,
         output: 0,
         cache_read: 0,
@@ -513,7 +575,9 @@ export function bucketRecordsByLocalDay(records, options = {}) {
       buckets.set(day, agg);
     }
     agg.calls += 1;
-    if (r.error) agg.failed_calls += 1;
+    if (r.error && !r.recovered) agg.failed_calls += 1;
+    if (r.recovered) agg.recovered_calls += 1;
+    if (r.retried) agg.retried_calls += 1;
     agg.input += r.input;
     agg.output += r.output;
     agg.cache_read += r.cache_read;
@@ -647,6 +711,8 @@ export function aggregateMagpieUsage(input = {}, options = {}) {
   const period = options.period ?? "all";
   const nowMs = options.nowMs ?? Date.now();
   const windowMs = options.windowMs ?? CROSS_SOURCE_WINDOW_MS;
+  const dedupeSurvivors = options.dedupeSurvivors ?? true;
+  const retryWindowMs = options.retryWindowMs ?? RETRY_WINDOW_MS;
   const sinceMs = periodSinceMs(period, nowMs, tzOffsetMinutes);
 
   const localByAccount = new Map();
@@ -673,14 +739,16 @@ export function aggregateMagpieUsage(input = {}, options = {}) {
     quotaByAccount.set(summary.account, summary);
   }
 
-  const accounts = {};
+  const accounts = Object.create(null);
   for (const accountId of Array.from(accountIds).sort()) {
     const crossDeduped = dedupeCrossSourceRecords(
       localByAccount.get(accountId) ?? [],
       gatewayByAccount.get(accountId) ?? [],
-      { windowMs },
+      { windowMs, dedupeSurvivors },
     );
-    const exactDeduped = dedupeExactRecords(crossDeduped)
+    const exactDeduped = dedupeExactRecords(crossDeduped);
+    const retryMarked = markRetries(exactDeduped, { retryWindowMs });
+    const filteredRecords = retryMarked
       .filter((r) => r.t >= sinceMs)
       .sort((a, b) => b.t - a.t);
 
@@ -690,15 +758,19 @@ export function aggregateMagpieUsage(input = {}, options = {}) {
     let cacheWrite = 0;
     let cost = 0;
     let failedCalls = 0;
-    const byModel = {};
+    let recoveredCalls = 0;
+    let retriedCalls = 0;
+    const byModel = Object.create(null);
 
-    for (const r of exactDeduped) {
+    for (const r of filteredRecords) {
       inputTokens += r.input;
       outputTokens += r.output;
       cacheRead += r.cache_read;
       cacheWrite += r.cache_write;
       cost += r.cost;
-      if (r.error) failedCalls += 1;
+      if (r.error && !r.recovered) failedCalls += 1;
+      if (r.recovered) recoveredCalls += 1;
+      if (r.retried) retriedCalls += 1;
 
       const modelKey = r.model || QUOTA_UNKNOWN;
       if (!byModel[modelKey]) {
@@ -729,8 +801,10 @@ export function aggregateMagpieUsage(input = {}, options = {}) {
 
     accounts[accountId] = {
       account: accountId,
-      calls: exactDeduped.length,
+      calls: filteredRecords.length,
       failed_calls: failedCalls,
+      recovered_calls: recoveredCalls,
+      retried_calls: retriedCalls,
       input: inputTokens,
       output: outputTokens,
       cache_read: cacheRead,
@@ -743,9 +817,9 @@ export function aggregateMagpieUsage(input = {}, options = {}) {
         cache_write: cacheWrite,
       }),
       by_model: byModel,
-      daily_buckets: bucketRecordsByLocalDay(exactDeduped, { tzOffsetMinutes, period, nowMs }),
+      daily_buckets: bucketRecordsByLocalDay(filteredRecords, { tzOffsetMinutes, period, nowMs }),
       quota: quotaByAccount.get(accountId) ?? summarizeQuotaState(null, { account: accountId }),
-      records: exactDeduped,
+      records: filteredRecords,
     };
   }
 

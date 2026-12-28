@@ -4,7 +4,10 @@
 
 ### Added & Changed
 
+- `scripts`：统一插件验证用的 JSON-RPC 客户端，保留原始响应、通知、审批与批量取消场景。默认限时 15 秒，诊断最多缓存 4 KiB。等待输出流关闭再判定未回复请求，避免丢失退出前的最后一条消息。
+- `magpie`：补充网关用量去重和重试统计，隔离不同账号、Agent 和会话，保留多次失败。新增只读 HTTP 用量与额度读取器，限制凭据来源、过滤诊断原文。尚未接入 ACP 运行时，接入前置条件见插件 README。
 - `kimi_cli`: verify the timeout cancellation log after the next prompt completes instead of reading the fixture's JSON file during an in-progress write.
+- **`gitleaks` (`plugins/gitleaks`)**：为明确允许的本地目录提供只读工作树和暂存区扫描，只展示脱敏元数据。隔离外部 Git 路径，拒绝扫描模式错配、远端路径与符号链接；取消、超时和宿主关闭时回收扫描进程。
 
 - `cline_cli`: cap probe and RPC timeouts, force-stop probes and stalled control processes even when they ignore SIGTERM, and retry with a fresh process. Bound stderr diagnostics to 4 KiB and report categories, not raw stderr. A prompt timeout sends a native-session cancellation request.
 - Share Runner manifest checks across the registry, adapter contract and auditor. Reject unsafe environment overrides, malformed arguments and unknown v1 capabilities. Tools and gateways must explicitly disable launch and resume.
@@ -60,6 +63,7 @@
 
 ### Fixed & Improved
 
+- **`qoder_cli` (`1.0.1`)**：离线版本只认 Qoder 包，探测与退出诊断不回显私有输出。校验 ACP v1，控制超时后重建进程，提示词超时取消对应会话，结束后丢弃过期审批。
 - **`openclaw` (`1.0.1`)**：探测失败不返回命令路径，版本字段不回显诊断。校验 ACP v1；控制请求超时、握手不兼容或关闭时回收子进程。提示词超时仅取消对应会话，丢弃过期审批。补并发恢复、超时与脱敏回归。
 - **`copilot_cli` (`1.0.1`)**：检查命令路径及 ACP 版本，拒绝不兼容的初始化；探测回收子进程后再返回，避免泄露版本、登录与探测错误中的私有数据。补齐超时、重试、审批清理与协议回归。
 - **`cursor_cli` (`1.0.1`)**：二进制路径检查、限时探测与脱敏诊断。初始化超时或关闭时回收子进程；提示词超时只取消当前会话，完成后清除遗留审批。补充正常退出却输出私有诊断的探测回归。

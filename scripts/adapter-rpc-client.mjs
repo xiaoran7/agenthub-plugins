@@ -9,14 +9,12 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
     args: customArgs,
     cwd = pluginDir,
     env: explicitEnv,
-    defaultTimeoutMs = 0,
+    defaultTimeoutMs = 15000,
     suppressStderrInError = false,
-    onLine,
     onNonJsonLine,
     onRawMessage,
     onRequest: initialOnRequest,
     onNotification: initialOnNotification,
-    onStderr,
     onExit,
     onError,
   } = options;
@@ -42,17 +40,16 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
   if (typeof initialOnRequest === "function") requestHandlers.push(initialOnRequest);
   if (typeof initialOnNotification === "function") notificationHandlers.push(initialOnNotification);
 
-  let adapterStderr = "";
+  const stderr = Buffer.alloc(4096);
+  const getStderr = () => stderr.subarray(0, stderrBytes).toString("utf8");
   let stderrBytes = 0;
   let exited = false;
   let exitError = null;
   let nextId = 1;
 
   child.stderr.on("data", (chunk) => {
+    if (stderrBytes < stderr.length) chunk.copy(stderr, stderrBytes);
     stderrBytes += chunk.length;
-    const text = chunk.toString("utf8");
-    if (adapterStderr.length < 4096) adapterStderr += text;
-    if (typeof onStderr === "function") onStderr(chunk, text);
   });
 
   const rejectAllPending = (err) => {
@@ -64,7 +61,6 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
   };
 
   rl.on("line", (line) => {
-    if (typeof onLine === "function") onLine(line);
     const t = line.trim();
     if (!t) return;
     if (!t.startsWith("{")) {
@@ -112,8 +108,14 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
     if (typeof onError === "function") onError(err);
   });
 
-  child.on("exit", (code, signal) => {
+  child.stdin.on("error", (err) => {
+    if (err.code !== "EPIPE") rejectAllPending(err);
+  });
+
+  child.on("close", (code, signal) => {
+    if (exited) return;
     exited = true;
+    const adapterStderr = getStderr();
     const detail = suppressStderrInError
       ? stderrBytes > 0
         ? `, stderr=${stderrBytes} bytes suppressed`
@@ -136,8 +138,8 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
       timer = setTimeout(() => {
         pending.delete(key);
         const stderrNote =
-          !suppressStderrInError && adapterStderr.trim()
-            ? ` (stderr: ${adapterStderr.trim()})`
+          !suppressStderrInError && getStderr().trim()
+            ? ` (stderr: ${getStderr().trim()})`
             : "";
         reject(new Error(`RPC "${method}" timed out after ${effectiveTimeout}ms${stderrNote}`));
       }, effectiveTimeout);
@@ -248,35 +250,15 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
     };
   };
 
-  const waitForNotification = (predicate, timeoutMs = 5000) => {
-    const existing = notifications.find(predicate);
+  const waitFor = (messages, subscribe, kind) => (predicate, timeoutMs = 5000) => {
+    const existing = messages.find(predicate);
     if (existing) return Promise.resolve(existing);
     return new Promise((resolve, reject) => {
-      let unsubscribe = () => {};
       const timer = setTimeout(() => {
         unsubscribe();
-        reject(new Error("Timed out waiting for adapter notification"));
+        reject(new Error(`Timed out waiting for adapter ${kind}`));
       }, timeoutMs);
-      unsubscribe = onNotification((msg) => {
-        if (predicate(msg)) {
-          clearTimeout(timer);
-          unsubscribe();
-          resolve(msg);
-        }
-      });
-    });
-  };
-
-  const waitForRequest = (predicate, timeoutMs = 5000) => {
-    const existing = incomingRequests.find(predicate);
-    if (existing) return Promise.resolve(existing);
-    return new Promise((resolve, reject) => {
-      let unsubscribe = () => {};
-      const timer = setTimeout(() => {
-        unsubscribe();
-        reject(new Error("Timed out waiting for adapter request"));
-      }, timeoutMs);
-      unsubscribe = onRequest((msg) => {
+      const unsubscribe = subscribe((msg) => {
         if (predicate(msg)) {
           clearTimeout(timer);
           unsubscribe();
@@ -287,14 +269,11 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
   };
 
   const close = () => {
-    rl.close();
-    if (!child.killed) {
-      try {
-        child.kill();
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+    if (exited || child.stdin.writableEnded) return;
+    child.stdin.end();
+    const force = setTimeout(() => child.kill("SIGKILL"), 1000);
+    force.unref();
+    child.once("close", () => clearTimeout(force));
   };
 
   return {
@@ -307,11 +286,11 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
     writeBatch,
     onRequest,
     onNotification,
-    waitForNotification,
-    waitForRequest,
+    waitForNotification: waitFor(notifications, onNotification, "notification"),
+    waitForRequest: waitFor(incomingRequests, onRequest, "request"),
     notifications,
     incomingRequests,
-    getStderr: () => adapterStderr,
+    getStderr,
     close,
   };
 }

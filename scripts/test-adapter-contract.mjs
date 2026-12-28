@@ -181,7 +181,6 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
   const duplicateResponses = [];
   const notificationWaiters = [];
   const nonJsonLines = [];
-  let stderrBuf = "";
   let exited = false;
   let exitInfo = null;
 
@@ -191,9 +190,8 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
     if (nonJsonLines.length > 0) {
       parts.push(`stdout=${JSON.stringify(nonJsonLines.slice(0, 3).join(" | ").slice(0, 200))}`);
     }
-    if (stderrBuf.trim()) {
-      parts.push(`stderr=${JSON.stringify(stderrBuf.trim().slice(0, 300))}`);
-    }
+    const stderr = session.getStderr().trim();
+    if (stderr) parts.push(`stderr=${JSON.stringify(stderr.slice(0, 300))}`);
     return parts.length > 0 ? ` (${parts.join(", ")})` : "";
   };
 
@@ -204,11 +202,8 @@ function createAdapterSession(pluginDir, manifest, envOverrides) {
       ...(manifest.runtime.env || {}),
       ...envOverrides,
     },
-    onStderr: (_chunk, text) => {
-      stderrBuf += text;
-    },
     onNonJsonLine: (trimmed) => {
-      nonJsonLines.push(trimmed);
+      if (nonJsonLines.length < 3) nonJsonLines.push(trimmed.slice(0, 200));
     },
     onRawMessage: (msg) => {
       if (msg.id !== undefined && msg.method === undefined) {
