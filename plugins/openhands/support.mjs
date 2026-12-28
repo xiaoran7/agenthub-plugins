@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -6,8 +7,58 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const SESSION_PREFIX = "openhands_";
 const DEFAULT_SANDBOX_ROOT = "/workspace";
 const DEFAULT_KILL_GRACE_MS = 500;
+const DISCOVERY_IO_CONCURRENCY = 16;
+const METADATA_CANDIDATES = ["base_state.json", "metadata.json", "state.json"];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Canonical-path caches validated by (mtimeMs, size, ctimeMs) or directory/file stat signatures.
+const eventRecordCache = new Map();
+const metadataFileCache = new Map();
+const conversationSummaryCache = new Map();
+
+async function runWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function isMissingPathError(err) {
+  return Boolean(err && (err.code === "ENOENT" || err.code === "ENOTDIR"));
+}
+
+function isSameStat(cached, stat) {
+  return Boolean(
+    cached &&
+      stat &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size &&
+      cached.ctimeMs === stat.ctimeMs,
+  );
+}
+
+function clearDiscoveryCaches() {
+  eventRecordCache.clear();
+  metadataFileCache.clear();
+  conversationSummaryCache.clear();
+}
+
+function pruneCacheKeys(cache, seenKeys) {
+  for (const key of cache.keys()) {
+    if (!seenKeys.has(key)) {
+      cache.delete(key);
+    }
+  }
+}
 
 function homeDir() {
   return process.env.USERPROFILE || process.env.HOME || os.homedir();
@@ -345,6 +396,20 @@ function readJsonSafe(filePath) {
   }
 }
 
+async function readJsonSafeAsync(filePath) {
+  let raw;
+  try {
+    raw = await fsp.readFile(filePath, "utf8");
+  } catch (err) {
+    return { ok: false, transient: !isMissingPathError(err), data: null };
+  }
+  try {
+    return { ok: true, transient: false, data: JSON.parse(raw) };
+  } catch {
+    return { ok: true, transient: false, data: null };
+  }
+}
+
 function parseTimeMs(val) {
   if (typeof val === "number" && Number.isFinite(val)) {
     return val > 1e12 ? Math.floor(val) : Math.floor(val * 1000);
@@ -378,40 +443,53 @@ function extractText(content) {
   return "";
 }
 
-function resolveContainedConversationDir(conversationsDir, nativeId) {
+async function resolveContainedConversationDir(
+  conversationsDir,
+  nativeId,
+  realConversationsDir = null,
+) {
   if (!isValidSessionUuid(nativeId)) {
-    return { status: "invalid", dir: null };
-  }
-  if (!fs.existsSync(conversationsDir)) {
-    return { status: "missing", dir: null };
+    return { status: "invalid", dir: null, stat: null };
   }
   const resolvedRoot = path.resolve(conversationsDir);
+  let realRoot = realConversationsDir;
+  if (!realRoot) {
+    try {
+      const rootStat = await fsp.stat(resolvedRoot);
+      if (!rootStat.isDirectory()) {
+        return { status: "missing", dir: null, stat: null };
+      }
+      realRoot = await fsp.realpath(resolvedRoot);
+    } catch {
+      return { status: "missing", dir: null, stat: null };
+    }
+  }
   const candidate = path.resolve(resolvedRoot, nativeId);
   if (!isContainedPath(resolvedRoot, candidate)) {
-    return { status: "escaped", dir: null };
+    return { status: "escaped", dir: null, stat: null };
   }
   let lstat;
   try {
-    lstat = fs.lstatSync(candidate);
+    lstat = await fsp.lstat(candidate);
   } catch {
-    return { status: "missing", dir: null };
+    return { status: "missing", dir: null, stat: null };
+  }
+  if (lstat.isSymbolicLink()) {
+    // Reject symlinked conversation directories even if they exist to fail closed.
+    return { status: "escaped", dir: null, stat: null };
   }
   try {
-    const realRoot = fs.realpathSync(resolvedRoot);
-    const realCandidate = fs.realpathSync(candidate);
+    const realCandidate = await fsp.realpath(candidate);
     if (!isContainedPath(realRoot, realCandidate)) {
-      return { status: "escaped", dir: null };
+      return { status: "escaped", dir: null, stat: null };
     }
-    if (lstat.isSymbolicLink()) {
-      // Reject symlinked conversation directories even if they exist to fail closed.
-      return { status: "escaped", dir: null };
+    const stat = realCandidate === candidate ? lstat : await fsp.stat(realCandidate);
+    if (!stat.isDirectory()) {
+      return { status: "missing", dir: null, stat: null };
     }
-    if (!fs.statSync(realCandidate).isDirectory()) {
-      return { status: "missing", dir: null };
-    }
-    return { status: "ok", dir: realCandidate };
+    return { status: "ok", dir: realCandidate, stat };
   } catch {
-    return { status: "escaped", dir: null };
+    return { status: "escaped", dir: null, stat: null };
   }
 }
 
@@ -420,11 +498,11 @@ function eventSortKey(fileName) {
   return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
 }
 
-function listContainedEventFiles(convDir) {
+async function listContainedEventFiles(convDir, concurrency = DISCOVERY_IO_CONCURRENCY) {
   const eventsDir = path.join(convDir, "events");
   let lstat;
   try {
-    lstat = fs.lstatSync(eventsDir);
+    lstat = await fsp.lstat(eventsDir);
   } catch {
     return [];
   }
@@ -432,15 +510,21 @@ function listContainedEventFiles(convDir) {
   let realConvDir;
   let realEventsDir;
   try {
-    realConvDir = fs.realpathSync(convDir);
-    realEventsDir = fs.realpathSync(eventsDir);
+    realConvDir = await fsp.realpath(convDir);
+    realEventsDir = await fsp.realpath(eventsDir);
   } catch {
     return [];
   }
   if (!isContainedPath(realConvDir, realEventsDir)) return [];
 
-  const entries = fs
-    .readdirSync(realEventsDir, { withFileTypes: true })
+  let rawEntries;
+  try {
+    rawEntries = await fsp.readdir(realEventsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const entries = rawEntries
     .filter(
       (entry) =>
         !entry.isSymbolicLink() &&
@@ -453,51 +537,105 @@ function listContainedEventFiles(convDir) {
       return diff !== 0 ? diff : a.name.localeCompare(b.name);
     });
 
-  const out = [];
-  for (const entry of entries) {
+  const resolved = await runWithConcurrency(entries, concurrency, async (entry) => {
     const full = path.join(realEventsDir, entry.name);
+    if (!isContainedPath(realEventsDir, full)) return null;
     try {
-      const realFile = fs.realpathSync(full);
-      if (isContainedPath(realEventsDir, realFile) && fs.statSync(realFile).isFile()) {
-        out.push(realFile);
-      }
+      const entryLstat = await fsp.lstat(full);
+      if (entryLstat.isSymbolicLink() || !entryLstat.isFile()) return null;
+      return { realPath: full, stat: entryLstat };
     } catch {
       // ignore unreadable or escaping file
+      return null;
+    }
+  });
+  return resolved.filter(Boolean);
+}
+
+async function listContainedMetadataFiles(convDir) {
+  const out = [];
+  for (const name of METADATA_CANDIDATES) {
+    const full = path.join(convDir, name);
+    try {
+      const lstat = await fsp.lstat(full);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) continue;
+      const realFile = await fsp.realpath(full);
+      if (!isContainedPath(convDir, realFile)) continue;
+      const stat = realFile === full ? lstat : await fsp.stat(realFile);
+      if (!stat.isFile()) continue;
+      out.push({ name, realPath: realFile, stat });
+    } catch {
+      continue;
     }
   }
   return out;
 }
 
-function readConversationMetadata(convDir) {
-  const candidates = ["base_state.json", "metadata.json", "state.json"];
-  let cwd = null;
-  let title = null;
-  let model = null;
-  for (const name of candidates) {
-    const full = path.join(convDir, name);
-    try {
-      if (!fs.existsSync(full) || fs.lstatSync(full).isSymbolicLink()) continue;
-    } catch {
-      continue;
-    }
-    const data = readJsonSafe(full);
-    if (!data || typeof data !== "object") continue;
-    if (!cwd) {
-      cwd =
-        data.workspace?.working_dir ||
-        data.workspace_dir ||
-        data.working_dir ||
-        data.cwd ||
-        null;
-    }
-    if (!title && typeof data.title === "string" && data.title.trim()) {
-      title = data.title.trim().slice(0, 160);
-    }
-    if (!model) {
-      model = data.agent?.llm?.model || data.llm?.model || data.model || null;
-    }
+function extractMetadataFields(data) {
+  if (!data || typeof data !== "object") {
+    return { cwd: null, title: null, model: null };
   }
+  const cwd =
+    data.workspace?.working_dir ||
+    data.workspace_dir ||
+    data.working_dir ||
+    data.cwd ||
+    null;
+  const title =
+    typeof data.title === "string" && data.title.trim() ? data.title.trim().slice(0, 160) : null;
+  const model = data.agent?.llm?.model || data.llm?.model || data.model || null;
   return { cwd, title, model };
+}
+
+async function readMetadataFileCached(realPath, stat) {
+  const cached = metadataFileCache.get(realPath);
+  if (isSameStat(cached, stat)) {
+    return { fields: cached.fields, hadTransientError: false };
+  }
+  metadataFileCache.delete(realPath);
+  const res = await readJsonSafeAsync(realPath);
+  if (!res.ok) {
+    return { fields: null, hadTransientError: res.transient };
+  }
+  const fields = extractMetadataFields(res.data);
+  metadataFileCache.set(realPath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    ctimeMs: stat.ctimeMs,
+    fields,
+  });
+  return { fields, hadTransientError: false };
+}
+
+async function readParsedEventCached(realPath, stat) {
+  const cached = eventRecordCache.get(realPath);
+  if (isSameStat(cached, stat)) {
+    return { parsed: cached.parsed, hadTransientError: false };
+  }
+  eventRecordCache.delete(realPath);
+  const res = await readJsonSafeAsync(realPath);
+  if (!res.ok) {
+    return { parsed: null, hadTransientError: res.transient };
+  }
+  const parsed = parseEventRecord(res.data);
+  eventRecordCache.set(realPath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    ctimeMs: stat.ctimeMs,
+    parsed,
+  });
+  return { parsed, hadTransientError: false };
+}
+
+function buildConversationSignature(dirStat, metaFiles, eventFiles) {
+  const parts = [`d:${Math.floor(dirStat?.mtimeMs || 0)}`];
+  for (const m of metaFiles) {
+    parts.push(`m:${m.name}\0${m.realPath}\0${m.stat.mtimeMs}\0${m.stat.size}\0${m.stat.ctimeMs}`);
+  }
+  for (const e of eventFiles) {
+    parts.push(`e:${e.realPath}\0${e.stat.mtimeMs}\0${e.stat.size}\0${e.stat.ctimeMs}`);
+  }
+  return parts.join("\n");
 }
 
 function parseEventRecord(ev) {
@@ -584,55 +722,179 @@ function listModels() {
   return models;
 }
 
-function discoverSessions() {
+async function discoverSessions() {
   const conversationsDir = path.join(getPersistenceDir(), "conversations");
-  if (!fs.existsSync(conversationsDir) || !fs.statSync(conversationsDir).isDirectory()) {
+  let realConversationsDir;
+  let dirEntries;
+  try {
+    const convStat = await fsp.stat(conversationsDir);
+    if (!convStat.isDirectory()) {
+      clearDiscoveryCaches();
+      return [];
+    }
+    realConversationsDir = await fsp.realpath(conversationsDir);
+    dirEntries = await fsp.readdir(conversationsDir, { withFileTypes: true });
+  } catch {
+    clearDiscoveryCaches();
     return [];
   }
 
   const defaultModels = listModels();
   const fallbackModel = defaultModels[0]?.id || null;
   const resumable = Boolean(inspectOpenHandsBinary().binary);
-  const sessions = [];
+  const candidateEntries = dirEntries.filter(
+    (entry) => !entry.isSymbolicLink() && entry.isDirectory(),
+  );
 
-  for (const entry of fs.readdirSync(conversationsDir, { withFileTypes: true })) {
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    const nativeId = entry.name;
-    const resolved = resolveContainedConversationDir(conversationsDir, nativeId);
-    if (resolved.status !== "ok" || !resolved.dir) continue;
+  const seenConvDirs = new Set();
+  const seenMetaPaths = new Set();
+  const seenEventPaths = new Set();
 
-    const meta = readConversationMetadata(resolved.dir);
-    const eventFiles = listContainedEventFiles(resolved.dir);
-    let title = meta.title;
-    let model = meta.model;
-    let cwd = meta.cwd;
-    let lastMs = Math.floor(fs.statSync(resolved.dir).mtimeMs || 0);
-    let requests = 0;
+  const perConvFileConcurrency =
+    candidateEntries.length > 0
+      ? Math.max(
+          1,
+          Math.floor(
+            DISCOVERY_IO_CONCURRENCY / Math.min(DISCOVERY_IO_CONCURRENCY, candidateEntries.length),
+          ),
+        )
+      : DISCOVERY_IO_CONCURRENCY;
 
-    for (const filePath of eventFiles) {
-      const statMs = Math.floor(fs.statSync(filePath).mtimeMs || 0);
-      if (statMs > lastMs) lastMs = statMs;
-      const ev = readJsonSafe(filePath);
-      const parsed = parseEventRecord(ev);
-      if (!parsed) continue;
-      if (parsed.timestampMs > lastMs) lastMs = parsed.timestampMs;
-      if (!cwd && parsed.cwd) cwd = String(parsed.cwd);
-      if (parsed.model) model = String(parsed.model);
-      if (parsed.role === "user" && !title && parsed.text) {
-        title = parsed.text.slice(0, 160);
+  const inspected = await runWithConcurrency(
+    candidateEntries,
+    DISCOVERY_IO_CONCURRENCY,
+    async (entry) => {
+      const nativeId = entry.name;
+      const resolved = await resolveContainedConversationDir(
+        conversationsDir,
+        nativeId,
+        realConversationsDir,
+      );
+      if (resolved.status !== "ok" || !resolved.dir) return null;
+
+      seenConvDirs.add(resolved.dir);
+      const metaFiles = await listContainedMetadataFiles(resolved.dir);
+      for (const m of metaFiles) {
+        seenMetaPaths.add(m.realPath);
       }
-      if (parsed.role === "assistant") {
-        requests += 1;
+      const eventFiles = await listContainedEventFiles(resolved.dir, perConvFileConcurrency);
+      for (const e of eventFiles) {
+        seenEventPaths.add(e.realPath);
       }
+
+      const signature = buildConversationSignature(resolved.stat, metaFiles, eventFiles);
+      const cachedSummary = conversationSummaryCache.get(resolved.dir);
+      if (cachedSummary && cachedSummary.signature === signature) {
+        return { nativeId, dir: resolved.dir, summary: cachedSummary.summary };
+      }
+      conversationSummaryCache.delete(resolved.dir);
+      return {
+        nativeId,
+        dir: resolved.dir,
+        dirStat: resolved.stat,
+        metaFiles,
+        eventFiles,
+        signature,
+        summary: null,
+      };
+    },
+  );
+
+  const uncachedConvs = inspected.filter((item) => item && !item.summary);
+  if (uncachedConvs.length > 0) {
+    const fileTasks = [];
+    for (const conv of uncachedConvs) {
+      conv.metaResults = new Array(conv.metaFiles.length);
+      conv.eventResults = new Array(conv.eventFiles.length);
+      conv.metaFiles.forEach((file, idx) => {
+        fileTasks.push({ kind: "meta", conv, idx, file });
+      });
+      conv.eventFiles.forEach((file, idx) => {
+        fileTasks.push({ kind: "event", conv, idx, file });
+      });
     }
 
+    await runWithConcurrency(fileTasks, DISCOVERY_IO_CONCURRENCY, async (task) => {
+      if (task.kind === "meta") {
+        task.conv.metaResults[task.idx] = await readMetadataFileCached(
+          task.file.realPath,
+          task.file.stat,
+        );
+      } else {
+        task.conv.eventResults[task.idx] = await readParsedEventCached(
+          task.file.realPath,
+          task.file.stat,
+        );
+      }
+    });
+
+    for (const conv of uncachedConvs) {
+      let cwd = null;
+      let title = null;
+      let model = null;
+      let hadTransientError = false;
+
+      for (const metaRes of conv.metaResults) {
+        if (!metaRes) continue;
+        if (metaRes.hadTransientError) {
+          hadTransientError = true;
+          continue;
+        }
+        const fields = metaRes.fields;
+        if (!fields) continue;
+        if (!cwd && fields.cwd) cwd = fields.cwd;
+        if (!title && fields.title) title = fields.title;
+        if (!model && fields.model) model = fields.model;
+      }
+
+      let lastMs = Math.floor(conv.dirStat?.mtimeMs || 0);
+      let requests = 0;
+
+      for (let i = 0; i < conv.eventFiles.length; i += 1) {
+        const statMs = Math.floor(conv.eventFiles[i].stat.mtimeMs || 0);
+        if (statMs > lastMs) lastMs = statMs;
+        const evRes = conv.eventResults[i];
+        if (!evRes) continue;
+        if (evRes.hadTransientError) {
+          hadTransientError = true;
+          continue;
+        }
+        const parsed = evRes.parsed;
+        if (!parsed) continue;
+        if (parsed.timestampMs > lastMs) lastMs = parsed.timestampMs;
+        if (!cwd && parsed.cwd) cwd = String(parsed.cwd);
+        if (parsed.model) model = String(parsed.model);
+        if (parsed.role === "user" && !title && parsed.text) {
+          title = parsed.text.slice(0, 160);
+        }
+        if (parsed.role === "assistant") {
+          requests += 1;
+        }
+      }
+
+      const summary = { cwd, title, model, requests, lastMs };
+      conv.summary = summary;
+      if (!hadTransientError) {
+        conversationSummaryCache.set(conv.dir, { signature: conv.signature, summary });
+      }
+    }
+  }
+
+  pruneCacheKeys(conversationSummaryCache, seenConvDirs);
+  pruneCacheKeys(metadataFileCache, seenMetaPaths);
+  pruneCacheKeys(eventRecordCache, seenEventPaths);
+
+  const sessions = [];
+  for (const item of inspected) {
+    if (!item || !item.summary) continue;
+    const { nativeId, summary } = item;
     sessions.push({
       id: toPrefixedId(nativeId),
-      cwd: String(cwd || homeDir()),
-      title: title || null,
-      model: model || fallbackModel,
-      request_count: Math.max(1, requests),
-      last_activity_at_ms: lastMs,
+      cwd: String(summary.cwd || homeDir()),
+      title: summary.title || null,
+      model: summary.model || fallbackModel,
+      request_count: Math.max(1, summary.requests),
+      last_activity_at_ms: summary.lastMs,
       resumable,
       status: { type: "idle" },
     });
@@ -642,10 +904,10 @@ function discoverSessions() {
   return sessions.slice(0, 200);
 }
 
-function loadHistory(sessionId) {
+async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
   const conversationsDir = path.join(getPersistenceDir(), "conversations");
-  const resolved = resolveContainedConversationDir(conversationsDir, nativeId);
+  const resolved = await resolveContainedConversationDir(conversationsDir, nativeId);
   if (resolved.status === "invalid" || resolved.status === "escaped") {
     const err = new Error(`Invalid or escaping OpenHands sessionId: ${sessionId}`);
     err.code = -32602;
@@ -655,13 +917,17 @@ function loadHistory(sessionId) {
     return [];
   }
 
-  const eventFiles = listContainedEventFiles(resolved.dir);
+  const eventFiles = await listContainedEventFiles(resolved.dir);
+  const parsedResults = await runWithConcurrency(
+    eventFiles,
+    DISCOVERY_IO_CONCURRENCY,
+    ({ realPath, stat }) => readParsedEventCached(realPath, stat),
+  );
   const items = [];
   let idx = 0;
 
-  for (const filePath of eventFiles) {
-    const ev = readJsonSafe(filePath);
-    const parsed = parseEventRecord(ev);
+  for (const res of parsedResults) {
+    const parsed = res?.parsed;
     if (!parsed) continue;
     if (parsed.thought) {
       idx += 1;

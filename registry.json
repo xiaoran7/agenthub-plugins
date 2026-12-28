@@ -1447,8 +1447,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/openhands/adapter.mjs",
-          "sha256": "f4c424aae101feb68eae456cb908ac864a9e05cf2883750874e8419b23d6a4fb",
-          "size": 26461
+          "sha256": "5193ed176f652a8b41afca925ae6f426f7821032bfcd0b4d8f6501b49482a88b",
+          "size": 26473
         },
         {
           "path": "icon.svg",
@@ -1465,8 +1465,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/openhands/support.mjs",
-          "sha256": "43870e1979d666a18b8045506376a382b635f46370d8b02767ebd0e03da2c643",
-          "size": 25300
+          "sha256": "4da774e7cb1f2a5f3674c9c42e8609473830d3a37c1b5ce5c522a3c74033e337",
+          "size": 33573
         }
       ]
     },
