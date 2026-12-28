@@ -965,7 +965,7 @@
       "id": "kiro_cli",
       "name": "Kiro CLI",
       "display_name": "Kiro CLI",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Kiro CLI V3 ACP adapter supporting workspace trust controls, streaming sessions, bidirectional permissions, session discovery, models, and history replay.",
       "author": "Tanner",
@@ -1002,8 +1002,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/kiro-cli/adapter.mjs",
-          "sha256": "e35232609e87ded360b447589dde8a013dd74934ad5be485263ea15eec3947e6",
-          "size": 26290
+          "sha256": "b7319653f89232818d70f366c666a6724decf8b6fd2024658d71975b42c75012",
+          "size": 36034
         },
         {
           "path": "icon.svg",
@@ -1014,14 +1014,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/kiro-cli/plugin.json",
-          "sha256": "cc3342c82b91ad56a7a5bc0ea814243727306416b5970e2a440831779362b3a6",
+          "sha256": "e0414e3a85b2225e9539f6463844f810d865fc61bcff0d2b1bd74803e1cb4a8f",
           "size": 923
         },
         {
           "path": "support.mjs",
           "url": "plugins/kiro-cli/support.mjs",
-          "sha256": "426ae266a6eb65802fe058e2bc2963d03146d41b1aa5cc89f5cccf7474c68f9b",
-          "size": 14318
+          "sha256": "3169c169dbb6ac6711646936e41c7d3386d19b4c1685a949da1a8e0bd447e993",
+          "size": 16325
         }
       ]
     },

@@ -3,7 +3,7 @@
   "id": "kiro_cli",
   "name": "Kiro CLI",
   "display_name": "Kiro CLI",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "Kiro CLI V3 ACP adapter supporting workspace trust controls, streaming sessions, bidirectional permissions, session discovery, models, and history replay.",
   "author": "Tanner",
