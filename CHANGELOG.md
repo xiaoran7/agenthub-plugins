@@ -61,6 +61,7 @@
 ### Fixed & Improved
 
 - **`qoder_cli` (`1.0.1`)**: Added `inspectQoderBinary` and `probeQoderBinary` (`QODER_PROBE_TIMEOUT_MS`, default `2500` ms, `SIGKILL`, 1 MiB `maxBuffer`) so invalid `QODER_BINARY` overrides, `0644` non-executable files, broken `.cmd` shims, signals, non-zero exits, and hung probes fail closed with sanitized diagnostics; captured bounded 4 KiB child `stderr` with `proc`-scoped single-fire `error`/`close` handlers and `stdin` error guards; enforced `QODER_REQUEST_TIMEOUT_MS` (`30000` ms, with restart recovery) and `QODER_PROMPT_TIMEOUT_MS` (`600000` ms, forwarding native `session/cancel`); scoped `hostPermissions` by session ID; and added isolated regression fixtures in `scripts/validate-qoder-cli.mjs`.
+- **`openclaw` (`1.0.1`)**：探测失败不返回命令路径，版本字段不回显诊断。校验 ACP v1；控制请求超时、握手不兼容或关闭时回收子进程。提示词超时仅取消对应会话，丢弃过期审批。补并发恢复、超时与脱敏回归。
 - **`copilot_cli` (`1.0.1`)**：检查命令路径及 ACP 版本，拒绝不兼容的初始化；探测回收子进程后再返回，避免泄露版本、登录与探测错误中的私有数据。补齐超时、重试、审批清理与协议回归。
 - **`cursor_cli` (`1.0.1`)**：二进制路径检查、限时探测与脱敏诊断。初始化超时或关闭时回收子进程；提示词超时只取消当前会话，完成后清除遗留审批。补充正常退出却输出私有诊断的探测回归。
 - **`kiro_cli` (`1.0.1`)**：校验二进制路径与版本，探测异常不回显命令输出。控制超时回收阻塞进程，退出时限时清理；提示词超时同时取消对应审批，保留后续排队轮次。覆盖超时后续用和异常诊断回归。

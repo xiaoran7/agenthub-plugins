@@ -1231,7 +1231,7 @@
       "id": "openclaw",
       "name": "OpenClaw",
       "display_name": "OpenClaw",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "OpenClaw local Gateway ACP bridge plugin supporting session discovery, launch, resume, streaming, cancellation, and tool approvals",
       "author": "Tanner",
@@ -1266,8 +1266,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/openclaw/adapter.mjs",
-          "sha256": "7b63bf3b6dc48002e0ff0d13964fe7cad6f9d52afb9baf7f1fa24b09aa0b39ea",
-          "size": 18403
+          "sha256": "80980ae825b183196d60a7a0447d7add2be878af637e263a95835d50a9bec27c",
+          "size": 25819
         },
         {
           "path": "icon.svg",
@@ -1278,7 +1278,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/openclaw/plugin.json",
-          "sha256": "9da28477ad3fe2352f645cf7952d62022c4728dadceabc621f69ab657471f070",
+          "sha256": "2f1994d7a7f02e0f52a748fb1d96b27b018709a4d3dd4f8cc3f71527a3ab48f2",
           "size": 868
         }
       ]

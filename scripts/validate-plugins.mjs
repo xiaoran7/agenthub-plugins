@@ -5851,26 +5851,74 @@ rl.on("line", (line) => {
     );
   }
 
-  // 5b2. Spawn error sanitization (non-executable binary on POSIX must not leak local binary path)
+  // 5b2. Non-executable OPENCLAW_BINARY & spawn error sanitization (POSIX must not leak local binary path)
   if (process.platform !== "win32") {
     const nonExecBin = path.join(tmpHome, "non-exec-openclaw-fixture");
     fs.writeFileSync(nonExecBin, "#!/bin/sh\nexit 0\n", "utf8");
     fs.chmodSync(nonExecBin, 0o644);
-    const [ocSpawnErrList] = await callAdapterRaw(
+    const [ocNonExecProbe, ocNonExecList] = await callAdapterRaw(
       openclawDir,
       {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         OPENCLAW_BINARY: nonExecBin,
       },
-      [["session/list", { cwd: "." }]],
+      [
+        ["agenthub/probe", {}],
+        ["session/list", { cwd: "." }],
+      ],
     );
-    assert.ok(ocSpawnErrList.error, "non-executable binary should fail with spawn error");
-    assert.match(ocSpawnErrList.error.message, /^openclaw_acp_spawn_error \(EACCES\):/);
+    assert.equal(ocNonExecProbe.result?.available, false);
+    assert.equal(ocNonExecProbe.result?.binary_path, null);
+    assert.equal(ocNonExecProbe.result?.version, null);
+    assert.match(ocNonExecProbe.result?.error || "", /OPENCLAW_BINARY.*non-executable/i);
+    assert.ok(
+      !JSON.stringify(ocNonExecProbe).includes(nonExecBin) &&
+        !JSON.stringify(ocNonExecProbe).includes("non-exec-openclaw-fixture"),
+      "non-executable probe error must not leak local binary path",
+    );
+
+    assert.ok(ocNonExecList.error, "non-executable binary should fail session/list");
+    assert.match(ocNonExecList.error.message, /OPENCLAW_BINARY.*non-executable file \(EACCES\)/i);
+    const serializedNonExecErr = JSON.stringify(ocNonExecList);
+    assert.ok(
+      !serializedNonExecErr.includes(nonExecBin) &&
+        !serializedNonExecErr.includes("non-exec-openclaw-fixture"),
+      "non-executable RPC error must not leak local binary path",
+    );
+
+    const badInterpBin = path.join(tmpHome, "bad-interp-openclaw-fixture");
+    fs.writeFileSync(badInterpBin, "#!/nonexistent-openclaw-interp-xyz\nexit 0\n", "utf8");
+    fs.chmodSync(badInterpBin, 0o755);
+    const [ocBadInterpProbe, ocSpawnErrList] = await callAdapterRaw(
+      openclawDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        OPENCLAW_BINARY: badInterpBin,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["session/list", { cwd: "." }],
+      ],
+    );
+    assert.equal(ocBadInterpProbe.result?.available, false);
+    assert.equal(ocBadInterpProbe.result?.binary_path, null);
+    assert.equal(ocBadInterpProbe.result?.version, null);
+    assert.match(ocBadInterpProbe.result?.error || "", /^openclaw_probe_spawn_error/);
+    assert.ok(
+      !(ocBadInterpProbe.result?.error || "").includes(badInterpBin) &&
+        !(ocBadInterpProbe.result?.error || "").includes("bad-interp-openclaw-fixture"),
+      "probe spawn error must not leak local binary path",
+    );
+
+    assert.ok(ocSpawnErrList.error, "bad-interpreter binary should fail with spawn error");
+    assert.match(ocSpawnErrList.error.message, /^openclaw_acp_spawn_error \(ENOENT\):/);
     assert.match(ocSpawnErrList.error.message, /local OpenClaw Gateway is running/i);
     const serializedSpawnErr = JSON.stringify(ocSpawnErrList);
     assert.ok(
-      !serializedSpawnErr.includes(nonExecBin) && !serializedSpawnErr.includes("non-exec-openclaw-fixture"),
+      !serializedSpawnErr.includes(badInterpBin) &&
+        !serializedSpawnErr.includes("bad-interp-openclaw-fixture"),
       "spawn error response must not leak local binary path",
     );
   }
@@ -6208,6 +6256,418 @@ rl.on("line", (line) => {
     sessionKey: "explicit-override",
     sessionLabel: "Env Session Label",
   });
+
+  // 5e. Hardened probe fail-closed diagnostics (missing, directory, exit non-zero, signal, timeout)
+  const ocHardeningDir = path.join(tmpHome, "openclaw-hardening");
+  fs.mkdirSync(ocHardeningDir, { recursive: true });
+
+  // Missing override must not leak host path
+  const missingOcOverride = path.join(ocHardeningDir, "secret-missing-openclaw-bin");
+  const [ocMissingOverrideProbe] = await callAdapter(
+    openclawDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", OPENCLAW_BINARY: missingOcOverride },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocMissingOverrideProbe.available, false);
+  assert.equal(ocMissingOverrideProbe.binary_path, null);
+  assert.match(ocMissingOverrideProbe.error || "", /OPENCLAW_BINARY.*does not exist/i);
+  assert.ok(!JSON.stringify(ocMissingOverrideProbe).includes("secret-missing-openclaw-bin"));
+
+  // Directory override must not leak host path
+  const dirOcOverride = path.join(ocHardeningDir, "secret-dir-openclaw");
+  fs.mkdirSync(dirOcOverride, { recursive: true });
+  const [ocDirOverrideProbe] = await callAdapter(
+    openclawDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", OPENCLAW_BINARY: dirOcOverride },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocDirOverrideProbe.available, false);
+  assert.equal(ocDirOverrideProbe.binary_path, null);
+  assert.match(ocDirOverrideProbe.error || "", /OPENCLAW_BINARY.*directory/i);
+  assert.ok(!JSON.stringify(ocDirOverrideProbe).includes("secret-dir-openclaw"));
+
+  // Failing / signal / timed-out --version probe fixture
+  const ocProbeFailScript = path.join(ocHardeningDir, "probe-fail.mjs");
+  fs.writeFileSync(
+    ocProbeFailScript,
+    [
+      'const mode = process.env.FAKE_OC_PROBE_MODE || "exit1";',
+      'if (mode === "noisy") {',
+      '  process.stdout.write("SYNTHETIC_PRIVATE_ENV=/private/config\\n");',
+      '} else if (mode === "exit1") {',
+      '  process.stderr.write("SYNTHETIC_PROBE_STDERR_SECRET /private/openclaw.key\\n");',
+      '  process.exit(1);',
+      '} else if (mode === "signal") {',
+      '  process.stderr.write("SYNTHETIC_PROBE_SIGNAL_SECRET /private/signal.key\\n");',
+      '  process.kill(process.pid, "SIGTERM");',
+      '} else if (mode === "timeout") {',
+      '  process.on("SIGTERM", () => {});',
+      '  process.stderr.write("SYNTHETIC_PROBE_TIMEOUT_SECRET\\n");',
+      '  setInterval(() => {}, 1000);',
+      '}',
+      '',
+    ].join("\n"),
+    "utf8",
+  );
+  const ocProbeFailBin = path.join(
+    ocHardeningDir,
+    process.platform === "win32" ? "probe-fail.cmd" : "probe-fail",
+  );
+  if (process.platform === "win32") {
+    fs.writeFileSync(
+      ocProbeFailBin,
+      `@echo off\r\n"${process.execPath}" "${ocProbeFailScript}" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    fs.writeFileSync(
+      ocProbeFailBin,
+      `#!/bin/sh\nexec "${process.execPath}" "${ocProbeFailScript}" "$@"\n`,
+      "utf8",
+    );
+    fs.chmodSync(ocProbeFailBin, 0o755);
+  }
+
+  const [ocNoisyProbe] = await callAdapter(
+    openclawDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCLAW_BINARY: ocProbeFailBin, FAKE_OC_PROBE_MODE: "noisy" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocNoisyProbe.version, null);
+  assert.ok(!JSON.stringify(ocNoisyProbe).includes("SYNTHETIC_PRIVATE_ENV"));
+
+  const [ocExit1Probe] = await callAdapter(
+    openclawDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCLAW_BINARY: ocProbeFailBin, FAKE_OC_PROBE_MODE: "exit1" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocExit1Probe.available, false);
+  assert.equal(ocExit1Probe.binary_path, null);
+  assert.equal(ocExit1Probe.version, null);
+  assert.match(ocExit1Probe.error || "", /^openclaw_probe_failed:.*exited with code 1/);
+  assert.ok(!(ocExit1Probe.error || "").includes("SYNTHETIC_PROBE_STDERR_SECRET"));
+  assert.ok(!(ocExit1Probe.error || "").includes("/private/openclaw.key"));
+  assert.ok(!(ocExit1Probe.error || "").includes(ocProbeFailBin));
+
+  if (process.platform !== "win32") {
+    const [ocSigProbe] = await callAdapter(
+      openclawDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENCLAW_BINARY: ocProbeFailBin, FAKE_OC_PROBE_MODE: "signal" },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ocSigProbe.available, false);
+    assert.equal(ocSigProbe.binary_path, null);
+    assert.equal(ocSigProbe.version, null);
+    assert.match(ocSigProbe.error || "", /^openclaw_probe_failed:.*signal SIGTERM/);
+    assert.ok(!(ocSigProbe.error || "").includes("SYNTHETIC_PROBE_SIGNAL_SECRET"));
+  }
+
+  const probeTimeoutStart = Date.now();
+  const [ocTimeoutProbe] = await callAdapter(
+    openclawDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCLAW_BINARY: ocProbeFailBin,
+      OPENCLAW_PROBE_TIMEOUT_MS: "150",
+      FAKE_OC_PROBE_MODE: "timeout",
+    },
+    [["agenthub/probe", {}]],
+  );
+  const probeElapsed = Date.now() - probeTimeoutStart;
+  assert.equal(ocTimeoutProbe.available, false);
+  assert.equal(ocTimeoutProbe.binary_path, null);
+  assert.equal(ocTimeoutProbe.version, null);
+  assert.match(ocTimeoutProbe.error || "", /^openclaw_probe_timeout:.*timed out/);
+  assert.ok(!(ocTimeoutProbe.error || "").includes("SYNTHETIC_PROBE_TIMEOUT_SECRET"));
+  assert.ok(!(ocTimeoutProbe.error || "").includes(ocProbeFailBin));
+  assert.ok(probeElapsed < 4000, `probe timeout should be reaped quickly (took ${probeElapsed}ms)`);
+
+  // 5f. Hung control RPC timeout, SIGKILL reaping, respawn recovery, and stale-child exit isolation
+  const ocTimeoutCountFile = path.join(ocHardeningDir, "timeout-spawns.txt");
+  const ocTimeoutScript = path.join(ocHardeningDir, "oc-timeout.mjs");
+  fs.writeFileSync(
+    ocTimeoutScript,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'process.on("SIGTERM", () => {});',
+      'const countFile = process.env.FAKE_OC_SPAWN_COUNT_FILE;',
+      'const spawnNum = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8").trim() || "0") : 0) + 1;',
+      'fs.writeFileSync(countFile, String(spawnNum), "utf8");',
+      'const stallMethod = process.env.FAKE_OC_STALL_METHOD || "initialize";',
+      'const initDelayMs = Number(process.env.FAKE_OC_SECOND_INIT_DELAY_MS || "0");',
+      'let initialized = false;',
+      'const logFile = process.env.FAKE_OC_LOG;',
+      'const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed.startsWith("{")) return;',
+      '  const msg = JSON.parse(trimmed);',
+      '  if (msg.method === "session/cancel") {',
+      '    if (logFile) fs.appendFileSync(logFile, JSON.stringify({ type: "cancel", sessionId: msg.params?.sessionId }) + "\\n");',
+      '    return;',
+      '  }',
+      '  if (msg.method === stallMethod && spawnNum === 1) {',
+      '    return;',
+      '  }',
+      '  if (msg.method === "initialize") {',
+      '    if (initialized) throw new Error("double initialization");',
+      '    initialized = true;',
+      '    const protocolVersion = spawnNum === 1 && stallMethod === "wrong-version" ? 2 : 1;',
+      '    const reply = () => write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion, agentInfo: { name: "openclaw-acp-fake", version: "2026.12.21" } } });',
+      '    if (spawnNum >= 2 && initDelayMs > 0) setTimeout(reply, initDelayMs);',
+      '    else reply();',
+      '  } else if (msg.method === "session/list") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessions: [{ sessionId: "oc_recovered_1", cwd: msg.params.cwd, title: "Recovered Session", updatedAt: "2026-12-21T10:00:00Z" }] } });',
+      '  } else if (msg.method === "session/new") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: `oc_timeout_${spawnNum}` } });',
+      '  }',
+      '});',
+      '',
+    ].join("\n"),
+    "utf8",
+  );
+  const ocTimeoutBin = path.join(
+    ocHardeningDir,
+    process.platform === "win32" ? "oc-timeout.cmd" : "oc-timeout",
+  );
+  if (process.platform === "win32") {
+    fs.writeFileSync(
+      ocTimeoutBin,
+      `@echo off\r\n"${process.execPath}" "${ocTimeoutScript}" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    fs.writeFileSync(
+      ocTimeoutBin,
+      `#!/bin/sh\nexec "${process.execPath}" "${ocTimeoutScript}" "$@"\n`,
+      "utf8",
+    );
+    fs.chmodSync(ocTimeoutBin, 0o755);
+  }
+
+  fs.writeFileSync(ocTimeoutCountFile, "0", "utf8");
+  await withOpenClawSession(
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCLAW_BINARY: ocTimeoutBin,
+      FAKE_OC_SPAWN_COUNT_FILE: ocTimeoutCountFile,
+      FAKE_OC_STALL_METHOD: "wrong-version",
+    },
+    async ({ rpcRaw, rpc }) => {
+      const failed = await rpcRaw("session/new", { cwd: "." });
+      assert.match(failed.error?.message || "", /expected ACP protocol version 1/);
+      const [created, listed] = await Promise.all([rpc("session/new"), rpc("session/list")]);
+      assert.equal(created.sessionId, "openclaw_oc_timeout_2");
+      assert.equal(listed.sessions[0].sessionId, "openclaw_oc_recovered_1");
+      assert.equal(Number(fs.readFileSync(ocTimeoutCountFile, "utf8")), 2);
+    },
+  );
+
+  // Stalled initialize -> timeout, force-kill, immediate respawn with delayed init (stale-child exit isolation)
+  fs.writeFileSync(ocTimeoutCountFile, "0", "utf8");
+  await withOpenClawSession(
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCLAW_BINARY: ocTimeoutBin,
+      OPENCLAW_REQUEST_TIMEOUT_MS: "200",
+      FAKE_OC_SPAWN_COUNT_FILE: ocTimeoutCountFile,
+      FAKE_OC_STALL_METHOD: "initialize",
+      FAKE_OC_SECOND_INIT_DELAY_MS: "80",
+    },
+    async ({ rpcRaw, rpc }) => {
+      const firstTry = await rpcRaw("session/new", { cwd: ".", mcpServers: [] });
+      assert.equal(firstTry.error?.code, -32000);
+      assert.match(firstTry.error?.message || "", /^openclaw_acp_timeout:.*initialize.*timed out/);
+
+      // Immediately issue next request while stale child's async exit event arrives
+      const secondTry = await rpc("session/new", { cwd: ".", mcpServers: [] });
+      assert.equal(secondTry.sessionId, "openclaw_oc_timeout_2");
+      assert.equal(Number(fs.readFileSync(ocTimeoutCountFile, "utf8").trim()), 2);
+    },
+  );
+
+  // Stalled session/list -> agenthub/discover degrades to { sessions: [] } and next call respawns cleanly
+  fs.writeFileSync(ocTimeoutCountFile, "0", "utf8");
+  await withOpenClawSession(
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCLAW_BINARY: ocTimeoutBin,
+      OPENCLAW_REQUEST_TIMEOUT_MS: "200",
+      FAKE_OC_SPAWN_COUNT_FILE: ocTimeoutCountFile,
+      FAKE_OC_STALL_METHOD: "session/list",
+    },
+    async ({ rpc }) => {
+      const firstDisc = await rpc("agenthub/discover", { cwd: "." });
+      assert.deepEqual(firstDisc.sessions, []);
+
+      const secondDisc = await rpc("agenthub/discover", { cwd: "." });
+      assert.equal(secondDisc.sessions.length, 1);
+      assert.equal(secondDisc.sessions[0].id, "openclaw_oc_recovered_1");
+      assert.equal(Number(fs.readFileSync(ocTimeoutCountFile, "utf8").trim()), 2);
+    },
+  );
+
+  // 5g. Hung session/prompt timeout sends session/cancel and clears session-scoped pending permissions
+  const ocPermTimeoutLog = path.join(ocHardeningDir, "perm-timeout.jsonl");
+  const ocPermTimeoutScript = path.join(ocHardeningDir, "oc-perm-timeout.mjs");
+  fs.writeFileSync(
+    ocPermTimeoutScript,
+    [
+      'import fs from "node:fs";',
+      'import readline from "node:readline";',
+      'const logFile = process.env.FAKE_OC_LOG;',
+      'const logEvent = (e) => { if (logFile) fs.appendFileSync(logFile, JSON.stringify(e) + "\\n"); };',
+      'const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+      'let sessSeq = 0;',
+      'let permSeq = 700;',
+      'const pendingPerms = new Map();',
+      'const pendingPrompts = new Map();',
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed.startsWith("{")) return;',
+      '  const msg = JSON.parse(trimmed);',
+      '  if (msg.id !== undefined && msg.method === undefined) {',
+      '    const entry = pendingPerms.get(String(msg.id));',
+      '    if (entry) {',
+      '      pendingPerms.delete(String(msg.id));',
+      '      logEvent({ type: "permission_result", sessionId: entry.sessionId, result: msg.result });',
+      '      write({ jsonrpc: "2.0", id: entry.promptId, result: { stopReason: "end_turn", permissionResult: msg.result } });',
+      '    }',
+      '    return;',
+      '  }',
+      '  if (msg.method === "session/cancel") {',
+      '    const sid = msg.params?.sessionId;',
+      '    logEvent({ type: "cancel", sessionId: sid });',
+      '    const pId = pendingPrompts.get(sid);',
+      '    if (pId !== undefined) {',
+      '      pendingPrompts.delete(sid);',
+      '      write({ jsonrpc: "2.0", id: pId, result: { stopReason: "cancelled" } });',
+      '    }',
+      '    return;',
+      '  }',
+      '  if (msg.method === "initialize") {',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "openclaw-acp-fake", version: "2026.12.21" } } });',
+      '  } else if (msg.method === "session/new") {',
+      '    sessSeq += 1;',
+      '    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: `oc_perm_${sessSeq}` } });',
+      '  } else if (msg.method === "session/prompt") {',
+      '    const sid = msg.params.sessionId;',
+      '    pendingPrompts.set(sid, msg.id);',
+      '    const reqId = permSeq++;',
+      '    pendingPerms.set(String(reqId), { sessionId: sid, promptId: msg.id });',
+      '    write({ jsonrpc: "2.0", id: reqId, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: "tc_perm" }, options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }] } });',
+      '    if (msg.params.prompt[0].text === "completed") write({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
+      '  }',
+      '});',
+      '',
+    ].join("\n"),
+    "utf8",
+  );
+  const ocPermTimeoutBin = path.join(
+    ocHardeningDir,
+    process.platform === "win32" ? "oc-perm-timeout.cmd" : "oc-perm-timeout",
+  );
+  if (process.platform === "win32") {
+    fs.writeFileSync(
+      ocPermTimeoutBin,
+      `@echo off\r\n"${process.execPath}" "${ocPermTimeoutScript}" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    fs.writeFileSync(
+      ocPermTimeoutBin,
+      `#!/bin/sh\nexec "${process.execPath}" "${ocPermTimeoutScript}" "$@"\n`,
+      "utf8",
+    );
+    fs.chmodSync(ocPermTimeoutBin, 0o755);
+  }
+
+  const ocHeldPerms = new Map();
+  let ocBothReadyResolve = null;
+  const ocBothReady = new Promise((resolve) => {
+    ocBothReadyResolve = resolve;
+  });
+  const ocPermClient = createInteractiveAdapter(
+    openclawDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCLAW_BINARY: ocPermTimeoutBin,
+      OPENCLAW_PROMPT_TIMEOUT_MS: "250",
+      FAKE_OC_LOG: ocPermTimeoutLog,
+    },
+    (req, respond) => {
+      if (req.method === "session/request_permission") {
+        ocHeldPerms.set(req.params.sessionId, { req, respond });
+        if (ocHeldPerms.size === 2 && ocBothReadyResolve) {
+          ocBothReadyResolve();
+        }
+      }
+    },
+  );
+  try {
+    const sA = await ocPermClient.rpc("session/new", { cwd: ".", mcpServers: [] });
+    const sB = await ocPermClient.rpc("session/new", { cwd: ".", mcpServers: [] });
+    const sidA = sA.result.sessionId;
+    const sidB = sB.result.sessionId;
+
+    const pA = ocPermClient.rpc("session/prompt", {
+      sessionId: sidA,
+      prompt: [{ type: "text", text: "wait-perm-a" }],
+    });
+    const pB = ocPermClient.rpc("session/prompt", {
+      sessionId: sidB,
+      prompt: [{ type: "text", text: "wait-perm-b" }],
+    });
+    await ocBothReady;
+
+    // Cancel session A -> clears A's pending permission without affecting B
+    ocPermClient.notify("session/cancel", { sessionId: sidA });
+    const resA = await pA;
+    assert.equal(resA.result?.stopReason, "cancelled");
+
+    // Stale permission reply for cancelled A must be ignored; B must still succeed
+    ocHeldPerms.get(sidA).respond({ result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+    ocHeldPerms.get(sidB).respond({ result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+    const resB = await pB;
+    assert.equal(resB.result?.stopReason, "end_turn");
+
+    // Trigger prompt timeout on session B -> sends session/cancel and clears B's pending permission
+    const timedOutB = await ocPermClient.rpc("session/prompt", {
+      sessionId: sidB,
+      prompt: [{ type: "text", text: "timeout-perm-b" }],
+    });
+    assert.equal(timedOutB.error?.code, -32000);
+    assert.match(timedOutB.error?.message || "", /^openclaw_acp_timeout:.*session\/prompt.*timed out/);
+    const cancelEvts = await waitForLogEvent(
+      ocPermTimeoutLog,
+      (e) => e.type === "cancel" && e.sessionId === "oc_perm_2",
+    );
+    assert.ok(cancelEvts.some((e) => e.type === "cancel" && e.sessionId === "oc_perm_2"));
+
+    // Late permission reply after prompt timeout must be ignored
+    ocHeldPerms.get(sidB).respond({ result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+    ocHeldPerms.delete(sidB);
+    const completed = await ocPermClient.rpc("session/prompt", {
+      sessionId: sidB,
+      prompt: [{ type: "text", text: "completed" }],
+    });
+    assert.equal(completed.result?.stopReason, "end_turn");
+    ocHeldPerms.get(sidB).respond({ result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+    await ocPermClient.rpc("session/new", { cwd: ".", mcpServers: [] });
+    const permEvts = readJsonl(ocPermTimeoutLog).filter((e) => e.type === "permission_result");
+    assert.equal(permEvts.length, 1);
+    assert.equal(permEvts[0].sessionId, "oc_perm_2");
+  } finally {
+    ocPermClient.close();
+  }
   console.log("PASS: openclaw ACP plugin fixture test");
 
   // 6. Augment Code ACP plugin offline fake-CLI & local discovery contract tests
