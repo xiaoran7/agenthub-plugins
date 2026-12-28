@@ -11,94 +11,251 @@ import {
   resolveSpawnSpec,
   buildHermesCliArgs,
   buildChildEnv,
-  discoverHermesBinary,
+  inspectHermesBinary,
   listModels,
   discoverSessions,
   loadHistory,
   externalToRoute,
   makeInvalidParamsError,
 } from "./support.mjs";
-export { toPrefixedId, toNativeId, isValidNativeSessionId, isValidProfileName, resolveProfileContext, makeExternalSessionId, parseExternalSessionId, resolveSpawnSpec, buildHermesCliArgs, discoverHermesBinary, parseConfigYamlModels } from "./support.mjs";
+export { toPrefixedId, toNativeId, isValidNativeSessionId, isValidProfileName, resolveProfileContext, makeExternalSessionId, parseExternalSessionId, resolveSpawnSpec, buildHermesCliArgs, inspectHermesBinary, discoverHermesBinary, parseConfigYamlModels } from "./support.mjs";
 
 
 const PLUGIN_NAME = "agenthub-hermes-agent-acp";
-const PLUGIN_VERSION = "1.0.0";
-const PROBE_TIMEOUT_MS = 2000;
+const PLUGIN_VERSION = "1.0.1";
+const STDERR_CAPTURE_LIMIT = 4096;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = String(process.env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
+
+function formatHermesSpawnError(bin, err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES" || code === "EPERM") {
+    return new Error(
+      `Failed to launch Hermes CLI (${bin}): permission denied (${code}). Ensure the binary is executable (for example, chmod +x) or update HERMES_BINARY.`,
+    );
+  }
+  if (code === "ENOENT") {
+    return new Error(
+      `Failed to launch Hermes CLI (${bin}): executable or interpreter not found (ENOENT). Verify that Hermes CLI is installed properly or update HERMES_BINARY.`,
+    );
+  }
+  if (code === "ENOEXEC") {
+    return new Error(
+      `Failed to launch Hermes CLI (${bin}): invalid executable format (ENOEXEC). Verify that HERMES_BINARY points to a runnable executable.`,
+    );
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  return new Error(
+    `Failed to launch Hermes CLI (${bin}): ${detail}. Verify that Hermes CLI is installed and HERMES_BINARY points to a valid executable.`,
+  );
+}
+
+function classifyHermesExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'hermes acp --check' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Verify your Hermes provider credentials or run 'hermes acp --check' in a terminal to sign in.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'hermes acp --check' in a terminal to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found)\b/i.test(text)
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Hermes CLI is installed properly or update HERMES_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'hermes acp --check' in a terminal to inspect local diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'hermes acp --check' in a terminal to inspect local diagnostics and check your installation or profile configuration.",
+  };
+}
+
+function formatHermesExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyHermesExitDiagnostics(code, signal, stderrText);
+  return new Error(`Hermes CLI ACP process ${status} (${category}). ${hint}`);
+}
+
+function classifyHermesProbeSpawnError(probeLabel, err, timeoutMs) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "ETIMEDOUT") {
+    return `Hermes CLI ${probeLabel} timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'hermes acp --check' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Hermes CLI ${probeLabel} failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update HERMES_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return `Hermes CLI ${probeLabel} failed (missing binary or dependency: ENOENT). Verify that Hermes CLI is installed properly or update HERMES_BINARY.`;
+  }
+  if (code === "ENOEXEC") {
+    return `Hermes CLI ${probeLabel} failed (invalid executable: ENOEXEC). Verify that HERMES_BINARY points to a runnable executable.`;
+  }
+  return `Hermes CLI ${probeLabel} failed (spawn error${code ? `: ${code}` : ""}). Verify that Hermes CLI is installed and HERMES_BINARY points to a valid executable.`;
+}
+
+function runProbeStep(bin, subArgs, profileCtx, childEnv, probeTimeoutMs, probeLabel) {
+  let spec;
+  try {
+    spec = resolveSpawnSpec(bin, buildHermesCliArgs(bin, subArgs, profileCtx));
+  } catch {
+    return {
+      ok: false,
+      fatal: true,
+      error: `Hermes CLI ${probeLabel} failed (invalid executable specification). Verify HERMES_BINARY points to a valid executable.`,
+    };
+  }
+  const out = spawnSync(spec.command, spec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
+    maxBuffer: 1024 * 1024,
+    env: childEnv,
+    ...spec.options,
+  });
+  if (out.error) {
+    return {
+      ok: false,
+      fatal: true,
+      error: classifyHermesProbeSpawnError(probeLabel, out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyHermesExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      ok: false,
+      fatal: false,
+      error: `Hermes CLI ${probeLabel} terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyHermesExitDiagnostics(out.status, null, stderrText);
+    return {
+      ok: false,
+      fatal: false,
+      error: `Hermes CLI ${probeLabel} exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  return {
+    ok: true,
+    fatal: false,
+    stdout: out.stdout || "",
+    stderr: out.stderr || "",
+    error: null,
+  };
+}
 
 function runProbe(profileCtx) {
-  const bin = discoverHermesBinary();
+  const { binary: bin, error: inspectError } = inspectHermesBinary();
   if (!bin) {
     return {
       available: false,
       binary_path: null,
       version: null,
-      error: "hermes CLI 未在 PATH 或 ~/.local/bin 中找到",
+      error: inspectError,
     };
   }
 
+  const probeTimeoutMs = resolveTimeoutMs("HERMES_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
   const childEnv = buildChildEnv(profileCtx);
+
+  const versionStep = runProbeStep(bin, ["--version"], profileCtx, childEnv, probeTimeoutMs, "version probe");
+  if (!versionStep.ok && versionStep.fatal) {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: versionStep.error,
+    };
+  }
+
   let version = null;
-  let versionStatus = null;
-  let versionErr = "";
-
-  try {
-    const versionArgs = buildHermesCliArgs(bin, ["--version"], profileCtx);
-    const versionSpec = resolveSpawnSpec(bin, versionArgs);
-    const out = spawnSync(versionSpec.command, versionSpec.args, {
-      encoding: "utf8",
-      timeout: PROBE_TIMEOUT_MS,
-      env: childEnv,
-      ...versionSpec.options,
-    });
-    versionStatus = out.status;
-    if (out.status === 0) {
-      version = (out.stdout || out.stderr || "").trim().split(/\r?\n/)[0]?.slice(0, 80) || null;
-    } else if (out.error) {
-      versionErr = out.error.message;
-    } else {
-      versionErr = (out.stderr || out.stdout || "").trim().slice(0, 200);
-    }
-  } catch (err) {
-    versionErr = err instanceof Error ? err.message : String(err);
+  if (versionStep.ok) {
+    const firstLine = (versionStep.stdout || versionStep.stderr || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean);
+    version = firstLine ? firstLine.slice(0, 80) : null;
   }
 
-  let checkOk = false;
-  let checkErr = "";
-  try {
-    const checkArgs = buildHermesCliArgs(bin, ["--check"], profileCtx);
-    const checkSpec = resolveSpawnSpec(bin, checkArgs);
-    const out = spawnSync(checkSpec.command, checkSpec.args, {
-      encoding: "utf8",
-      timeout: PROBE_TIMEOUT_MS,
-      env: childEnv,
-      ...checkSpec.options,
-    });
-    if (out.status === 0) {
-      checkOk = true;
-    } else if (out.error) {
-      checkErr = out.error.message;
-    } else {
-      checkErr = (out.stderr || out.stdout || `hermes acp --check exited with status ${out.status}`)
-        .trim()
-        .slice(0, 200);
-    }
-  } catch (err) {
-    checkErr = err instanceof Error ? err.message : String(err);
-  }
-
-  if (!checkOk) {
+  const checkStep = runProbeStep(bin, ["--check"], profileCtx, childEnv, probeTimeoutMs, "health check probe");
+  if (!checkStep.ok) {
     return {
       available: false,
       binary_path: bin,
       version,
-      error: checkErr || versionErr || "hermes acp --check failed",
+      error: checkStep.error || versionStep.error || "Hermes CLI health check probe failed.",
     };
   }
 
   return {
     available: true,
     binary_path: bin,
-    version: version || (versionStatus === 0 ? "unknown" : null),
+    version: version || (versionStep.ok ? "unknown" : null),
     error: null,
   };
 }
@@ -122,10 +279,57 @@ let permCounter = 0;
 
 function getRunningChild(profileKey) {
   const state = childStates.get(profileKey);
-  if (state && state.proc && !state.proc.killed && state.proc.exitCode === null) {
+  if (
+    state &&
+    state.proc &&
+    !state.proc.killed &&
+    state.proc.exitCode === null &&
+    state.proc.signalCode === null
+  ) {
     return state;
   }
   return null;
+}
+
+function writeToChild(state, msg) {
+  if (
+    !state?.proc ||
+    state.proc.killed ||
+    state.proc.exitCode !== null ||
+    state.proc.signalCode !== null ||
+    !state.proc.stdin?.writable
+  ) {
+    return false;
+  }
+  try {
+    state.proc.stdin.write(JSON.stringify(msg) + "\n");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearHostPermissionsForChild(state) {
+  for (const [hostReqId, entry] of Array.from(hostPermissions.entries())) {
+    if (entry.state === state) {
+      hostPermissions.delete(hostReqId);
+    }
+  }
+}
+
+function clearHostPermissionsForSession(state, nativeSessionId, { notifyCancelled = false } = {}) {
+  for (const [hostReqId, entry] of Array.from(hostPermissions.entries())) {
+    if (entry.state !== state) continue;
+    if (nativeSessionId && entry.nativeSessionId !== nativeSessionId) continue;
+    hostPermissions.delete(hostReqId);
+    if (notifyCancelled) {
+      writeToChild(state, {
+        jsonrpc: "2.0",
+        id: entry.childReqId,
+        result: { outcome: { outcome: "cancelled" } },
+      });
+    }
+  }
 }
 
 function registerSessionRoute(profileCtx, nativeId, externalId) {
@@ -164,13 +368,19 @@ function unregisterSessionRoute(profileKey, nativeId) {
 
 function ensureChildState(profileCtx, extraMeta = {}) {
   const existing = childStates.get(profileCtx.key);
-  if (existing && existing.proc && !existing.proc.killed && existing.proc.exitCode === null) {
+  if (
+    existing &&
+    existing.proc &&
+    !existing.proc.killed &&
+    existing.proc.exitCode === null &&
+    existing.proc.signalCode === null
+  ) {
     return existing;
   }
 
-  const bin = discoverHermesBinary();
+  const { binary: bin, error: inspectError } = inspectHermesBinary();
   if (!bin) {
-    throw new Error("hermes CLI 未在 PATH 或 ~/.local/bin 中找到");
+    throw new Error(inspectError);
   }
 
   const cliArgs = buildHermesCliArgs(bin, [], profileCtx);
@@ -181,9 +391,14 @@ function ensureChildState(profileCtx, extraMeta = {}) {
     ...spec.options,
   });
 
-  // Drain stderr so child never blocks on a full pipe buffer
+  const stderrCollector = createStderrCollector();
   if (proc.stderr) {
-    proc.stderr.resume();
+    proc.stderr.on("data", (chunk) => stderrCollector.append(chunk));
+  }
+  if (proc.stdin) {
+    proc.stdin.on("error", () => {
+      // Handled by proc error/close listeners
+    });
   }
 
   const state = {
@@ -197,6 +412,35 @@ function ensureChildState(profileCtx, extraMeta = {}) {
     sessions: new Map(),
   };
 
+  let closed = false;
+  const handleChildExit = (err) => {
+    if (closed) return;
+    closed = true;
+    const exitErr =
+      err instanceof Error ? err : new Error(err || "Hermes CLI ACP process exited unexpectedly.");
+    for (const [, p] of Array.from(state.pending.entries())) {
+      if (p.timer) clearTimeout(p.timer);
+      p.reject(exitErr);
+    }
+    state.pending.clear();
+    clearHostPermissionsForChild(state);
+    for (const nativeSid of state.sessions.keys()) {
+      const byProfile = nativeToRoutes.get(nativeSid);
+      if (byProfile) {
+        byProfile.delete(profileCtx.key);
+        if (byProfile.size === 0) {
+          nativeToRoutes.delete(nativeSid);
+        }
+      }
+    }
+    state.sessions.clear();
+    state.initialized = false;
+    state.initPromise = null;
+    if (childStates.get(profileCtx.key) === state) {
+      childStates.delete(profileCtx.key);
+    }
+  };
+
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -208,11 +452,16 @@ function ensureChildState(profileCtx, extraMeta = {}) {
       return;
     }
     if (msg.id !== undefined && msg.method === undefined) {
-      const p = state.pending.get(String(msg.id));
+      const key = String(msg.id);
+      const p = state.pending.get(key);
       if (p) {
-        state.pending.delete(String(msg.id));
+        state.pending.delete(key);
+        if (p.timer) clearTimeout(p.timer);
         if (msg.error) {
-          const err = new Error(msg.error.message || "hermes_acp_error");
+          const err = new Error(
+            msg.error.message ||
+              "Hermes CLI ACP returned an unspecified error. Check your Hermes CLI configuration and try again.",
+          );
           if (typeof msg.error.code === "number") err.code = msg.error.code;
           p.reject(err);
         } else {
@@ -230,12 +479,12 @@ function ensureChildState(profileCtx, extraMeta = {}) {
       return;
     }
     if (msg.method === "session/request_permission") {
+      const nativeSid = msg.params?.sessionId ? toNativeId(String(msg.params.sessionId)) : "";
       permCounter += 1;
       const hostReqId = `hermesperm_${Date.now()}_${permCounter}`;
-      hostPermissions.set(hostReqId, { state, childReqId: msg.id });
+      hostPermissions.set(hostReqId, { state, childReqId: msg.id, nativeSessionId: nativeSid });
       const forwarded = { ...msg, id: hostReqId };
       if (forwarded.params?.sessionId) {
-        const nativeSid = toNativeId(String(forwarded.params.sessionId));
         const externalSid =
           state.sessions.get(nativeSid) || makeExternalSessionId(state.profileCtx, nativeSid);
         forwarded.params = {
@@ -247,53 +496,75 @@ function ensureChildState(profileCtx, extraMeta = {}) {
     }
   });
 
-  proc.on("exit", () => {
-    for (const [, p] of state.pending.entries()) {
-      p.reject(new Error("hermes_acp_exited"));
-    }
-    state.pending.clear();
-    for (const nativeSid of state.sessions.keys()) {
-      const byProfile = nativeToRoutes.get(nativeSid);
-      if (byProfile) {
-        byProfile.delete(profileCtx.key);
-        if (byProfile.size === 0) {
-          nativeToRoutes.delete(nativeSid);
-        }
-      }
-    }
-    state.sessions.clear();
-    state.initialized = false;
-    state.initPromise = null;
-    if (childStates.get(profileCtx.key) === state) {
-      childStates.delete(profileCtx.key);
-    }
+  proc.on("error", (err) => {
+    handleChildExit(formatHermesSpawnError(bin, err));
+  });
+
+  proc.on("close", (code, signal) => {
+    handleChildExit(formatHermesExitError(code, signal, stderrCollector.getText()));
   });
 
   childStates.set(profileCtx.key, state);
   return state;
 }
 
-function childRequest(state, method, params) {
+function childRequest(state, method, params, timeoutMs) {
   const id = state.nextId++;
+  const key = String(id);
+  const effectiveTimeoutMs =
+    timeoutMs !== undefined
+      ? timeoutMs
+      : method === "session/prompt"
+        ? resolveTimeoutMs("HERMES_ACP_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS)
+        : resolveTimeoutMs("HERMES_ACP_REQUEST_TIMEOUT_MS", DEFAULT_CONTROL_TIMEOUT_MS);
+
   return new Promise((resolve, reject) => {
-    state.pending.set(String(id), { resolve, reject });
-    try {
-      state.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    } catch (err) {
-      state.pending.delete(String(id));
-      reject(err);
+    let timer = null;
+    if (effectiveTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (!state.pending.has(key)) return;
+        state.pending.delete(key);
+        if (method === "initialize" && !state.initialized) {
+          clearHostPermissionsForChild(state);
+          if (state.proc && !state.proc.killed) {
+            try {
+              state.proc.kill("SIGTERM");
+            } catch {
+              // ignore
+            }
+          }
+          state.initialized = false;
+          state.initPromise = null;
+          if (childStates.get(state.key) === state) {
+            childStates.delete(state.key);
+          }
+        } else if (method === "session/prompt") {
+          const nativeSid = params?.sessionId ? toNativeId(String(params.sessionId)) : "";
+          if (nativeSid) {
+            clearHostPermissionsForSession(state, nativeSid, { notifyCancelled: true });
+            childNotify(state, "session/cancel", { sessionId: nativeSid });
+          }
+        }
+        reject(
+          new Error(
+            `Hermes CLI request '${method}' timed out after ${formatDuration(effectiveTimeoutMs)}. Run 'hermes acp --check' in a terminal to verify the CLI is responsive.`,
+          ),
+        );
+      }, effectiveTimeoutMs);
+    }
+
+    state.pending.set(key, { resolve, reject, timer });
+    const ok = writeToChild(state, { jsonrpc: "2.0", id, method, params });
+    if (!ok) {
+      state.pending.delete(key);
+      if (timer) clearTimeout(timer);
+      reject(new Error("Hermes CLI ACP stdin is not writable. Retry or restart the session."));
     }
   });
 }
 
 function childNotify(state, method, params) {
-  if (!state?.proc || state.proc.killed || state.proc.exitCode !== null) return false;
-  try {
-    state.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    return true;
-  } catch {
-    return false;
-  }
+  return writeToChild(state, { jsonrpc: "2.0", method, params });
 }
 
 async function ensureChildInit(profileCtx, extraMeta = {}) {
@@ -473,6 +744,9 @@ async function handleRequest(msg) {
       }
       case "session/cancel": {
         const route = resolveSessionRoute(params.sessionId, params);
+        if (route.state) {
+          clearHostPermissionsForSession(route.state, route.nativeId, { notifyCancelled: true });
+        }
         const sent = route.state
           ? childNotify(route.state, "session/cancel", { ...params, sessionId: route.nativeId })
           : false;
@@ -481,6 +755,9 @@ async function handleRequest(msg) {
       }
       case "session/close": {
         const route = resolveSessionRoute(params.sessionId, params);
+        if (route.state) {
+          clearHostPermissionsForSession(route.state, route.nativeId, { notifyCancelled: true });
+        }
         unregisterSessionRoute(route.profileCtx.key, route.nativeId);
         if (route.state) {
           const res = await childRequest(route.state, "session/close", {
@@ -513,6 +790,7 @@ function shutdownChildren() {
       }
     }
   }
+  hostPermissions.clear();
   childStates.clear();
 }
 
@@ -536,12 +814,10 @@ if (isMain) {
       if (pendingPerm) {
         hostPermissions.delete(String(msg.id));
         const { state, childReqId } = pendingPerm;
-        if (state.proc && !state.proc.killed && state.proc.exitCode === null) {
-          const reply = msg.error
-            ? { jsonrpc: "2.0", id: childReqId, error: msg.error }
-            : { jsonrpc: "2.0", id: childReqId, result: msg.result };
-          state.proc.stdin.write(JSON.stringify(reply) + "\n");
-        }
+        const reply = msg.error
+          ? { jsonrpc: "2.0", id: childReqId, error: msg.error }
+          : { jsonrpc: "2.0", id: childReqId, result: msg.result };
+        writeToChild(state, reply);
       }
       return;
     }
@@ -549,6 +825,7 @@ if (isMain) {
       try {
         const route = resolveSessionRoute(msg.params?.sessionId, msg.params || {});
         if (route.state) {
+          clearHostPermissionsForSession(route.state, route.nativeId, { notifyCancelled: true });
           childNotify(route.state, "session/cancel", {
             ...(msg.params || {}),
             sessionId: route.nativeId,
