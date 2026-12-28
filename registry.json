@@ -1529,8 +1529,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/pi-coding-agent/support.mjs",
-          "sha256": "bae47a2b164b482d6d842028197132d6ef17e1720877afe4dad75c30a2e85280",
-          "size": 38261
+          "sha256": "326484d0d70f9e9cd07172b491c16d5fa94df3c0e1fa2d8e94d9cba1d7da92a4",
+          "size": 38423
         }
       ]
     },

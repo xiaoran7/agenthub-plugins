@@ -1182,9 +1182,9 @@ process.stdin.on("data", (chunk) => {
     await stalled.closeGracefully();
   }
 
-  // 4h. Async session scanning, (mtimeMs, size) transcript cache, nativeId index,
-  //     header-ID mismatch fallback, duplicate mtime selection, moved/deleted eviction,
-  //     transient read-error recovery, and symlink escape rejection
+  // 4h. Async session scanning, (mtimeMs, size, ctimeMs, ino) transcript cache, nativeId index,
+  //     same-length atomic replacement invalidation, header-ID mismatch fallback, duplicate mtime
+  //     selection, moved/deleted eviction, transient read-error recovery, and symlink escape rejection
   const {
     discoverSessions: piDiscoverSessions,
     findSessionRecord: piFindSessionRecord,
@@ -1274,7 +1274,7 @@ process.stdin.on("data", (chunk) => {
       return origReadFile.call(this, filePath, ...rest);
     };
 
-    // 1) Warm discoverSessions hits (mtimeMs, size) cache; transcript update invalidates cache
+    // 1) Warm discoverSessions hits (mtimeMs, size, ctimeMs, ino) cache; transcript update invalidates cache
     process.env.PI_CODING_AGENT_SESSION_DIR = sessionsRootA;
     readCounts.clear();
     const discCold = await piDiscoverSessions();
@@ -1306,6 +1306,92 @@ process.stdin.on("data", (chunk) => {
     const fastHistUpdated = await piLoadHistory("pi_agent_s_fast_1");
     assert.deepEqual(fastHistUpdated, [{ id: "pi_hist_1", type: "userMessage", text: "fast msg v2 updated" }]);
     assert.equal(readCounts.get(realFastFile), 2, "Indexed loadHistory should reuse cached parsed transcript");
+
+    // 1b) Same-length atomic replacement preserving mtime must invalidate cache via (ino, ctimeMs)
+    const replaceFile = path.join(groupA, "2026-12-26T12-00-06-000Z_replace_slot.jsonl");
+    const replaceTmp = path.join(groupA, ".replace_slot.tmp");
+    const tReplaceFixed = new Date("2026-12-26T12:06:00.000Z");
+    const contentReplaceA = makePiTranscript({
+      id: "s_replace_a",
+      title: "Replace A",
+      userText: "replace body A",
+      ts: "2026-12-26T12:06:00.000Z",
+    });
+    const contentReplaceB = makePiTranscript({
+      id: "s_replace_b",
+      title: "Replace B",
+      userText: "replace body B",
+      ts: "2026-12-26T12:06:00.000Z",
+    });
+    const contentReplaceC = makePiTranscript({
+      id: "s_replace_c",
+      title: "Replace C",
+      userText: "replace body C",
+      ts: "2026-12-26T12:06:00.000Z",
+    });
+    assert.equal(
+      Buffer.byteLength(contentReplaceA, "utf8"),
+      Buffer.byteLength(contentReplaceB, "utf8"),
+      "Synthetic replacement fixtures A and B must have identical byte length",
+    );
+    assert.equal(
+      Buffer.byteLength(contentReplaceB, "utf8"),
+      Buffer.byteLength(contentReplaceC, "utf8"),
+      "Synthetic replacement fixtures B and C must have identical byte length",
+    );
+
+    fs.writeFileSync(replaceFile, contentReplaceA);
+    fs.utimesSync(replaceFile, tReplaceFixed, tReplaceFixed);
+    const statReplaceA = fs.statSync(replaceFile);
+    const realReplaceFile = fs.realpathSync(replaceFile);
+
+    const foundReplaceA = await piFindSessionRecord("s_replace_a");
+    assert.equal(foundReplaceA?.filePath, realReplaceFile);
+    assert.equal(foundReplaceA?.parsed?.nativeId, "s_replace_a");
+    const readsAfterA = readCounts.get(realReplaceFile) || 0;
+    assert.equal(readsAfterA, 1);
+
+    // Warm lookup of A hits cache
+    const foundReplaceAWarm = await piFindSessionRecord("s_replace_a");
+    assert.equal(foundReplaceAWarm?.parsed?.nativeId, "s_replace_a");
+    assert.equal(readCounts.get(realReplaceFile), readsAfterA, "Warm lookup of session A should hit cache");
+
+    // Atomically replace path with equal-length session B preserving mtime
+    fs.writeFileSync(replaceTmp, contentReplaceB);
+    fs.utimesSync(replaceTmp, tReplaceFixed, tReplaceFixed);
+    fs.renameSync(replaceTmp, replaceFile);
+    const statReplaceB = fs.statSync(replaceFile);
+    assert.equal(statReplaceB.size, statReplaceA.size, "Replaced file B must match size of A");
+    assert.equal(statReplaceB.mtimeMs, statReplaceA.mtimeMs, "Replaced file B must preserve mtimeMs of A");
+
+    // Query B first -> must hit new session B; then query A -> must miss (invalidated)
+    const foundReplaceB = await piFindSessionRecord("s_replace_b");
+    assert.equal(foundReplaceB?.filePath, realReplaceFile, "findSessionRecord(B) must find equal-length replaced session");
+    assert.equal(foundReplaceB?.parsed?.nativeId, "s_replace_b");
+    const histReplaceB = await piLoadHistory("pi_agent_s_replace_b");
+    assert.deepEqual(histReplaceB, [{ id: "pi_hist_1", type: "userMessage", text: "replace body B" }]);
+    assert.equal(
+      await piFindSessionRecord("s_replace_a"),
+      null,
+      "findSessionRecord(A) must not return stale session after equal-length atomic replacement",
+    );
+    const discAfterReplaceB = await piDiscoverSessions();
+    assert.ok(discAfterReplaceB.some((s) => s.id === "pi_agent_s_replace_b" && s.title === "Replace B"));
+    assert.ok(!discAfterReplaceB.some((s) => s.id === "pi_agent_s_replace_a"));
+
+    // Reverse query order: replace B with equal-length C preserving mtime, query old B first then new C
+    fs.writeFileSync(replaceTmp, contentReplaceC);
+    fs.utimesSync(replaceTmp, tReplaceFixed, tReplaceFixed);
+    fs.renameSync(replaceTmp, replaceFile);
+    assert.equal(
+      await piFindSessionRecord("s_replace_b"),
+      null,
+      "Querying old session B first after equal-length atomic replacement must invalidate cache",
+    );
+    const foundReplaceC = await piFindSessionRecord("s_replace_c");
+    assert.equal(foundReplaceC?.filePath, realReplaceFile);
+    assert.equal(foundReplaceC?.parsed?.nativeId, "s_replace_c");
+    fs.unlinkSync(replaceFile);
 
     // 2) Duplicate nativeId selects newest mtimeMs, and reflects mtime updates
     const dupFound1 = await piFindSessionRecord("s_dup_1");

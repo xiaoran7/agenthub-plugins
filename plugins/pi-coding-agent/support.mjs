@@ -11,7 +11,7 @@ const DEFAULT_PROBE_TIMEOUT_MS = 2500;
 const STDERR_CAPTURE_LIMIT = 4096;
 const TRANSCRIPT_IO_CONCURRENCY = 16;
 
-// Parsed transcript cache keyed by canonical filePath -> { mtimeMs, size, parsed }.
+// Parsed transcript cache keyed by canonical filePath -> { mtimeMs, size, ctimeMs, ino, parsed }.
 const parsedSessionCache = new Map();
 // Index from nativeId -> Array<{ filePath, groupName }> for O(1) indexed lookups.
 const sessionPathIndex = new Map();
@@ -556,7 +556,13 @@ async function parseSessionFile(filePath, stat = null) {
   }
 
   const cached = parsedSessionCache.get(filePath);
-  if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+  if (
+    cached &&
+    cached.mtimeMs === fileStat.mtimeMs &&
+    cached.size === fileStat.size &&
+    cached.ctimeMs === fileStat.ctimeMs &&
+    cached.ino === fileStat.ino
+  ) {
     return cached.parsed;
   }
 
@@ -621,6 +627,8 @@ async function parseSessionFile(filePath, stat = null) {
   parsedSessionCache.set(filePath, {
     mtimeMs: fileStat.mtimeMs,
     size: fileStat.size,
+    ctimeMs: fileStat.ctimeMs,
+    ino: fileStat.ino,
     parsed,
   });
   return parsed;
