@@ -285,10 +285,32 @@ function isRegularFilePath(filePath) {
   }
 }
 
-function discoverOpenHandsBinary() {
+const MISSING_CLI_HINT =
+  "openhands CLI not found in OPENHANDS_BINARY, ~/.local/bin, or PATH. Install OpenHands CLI or set OPENHANDS_BINARY.";
+
+function inspectOpenHandsBinary() {
   const override = (process.env.OPENHANDS_BINARY || "").trim();
   if (override) {
-    return isRegularFilePath(override) ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `OPENHANDS_BINARY points to a path that does not exist: ${override}. Update or unset OPENHANDS_BINARY to use default OpenHands CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `OPENHANDS_BINARY must point to a file, not a directory: ${override}. Update or unset OPENHANDS_BINARY to use default OpenHands CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `OPENHANDS_BINARY cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset OPENHANDS_BINARY and try again.`,
+      };
+    }
   }
   const home = homeDir();
   const candidates = [
@@ -298,17 +320,20 @@ function discoverOpenHandsBinary() {
     path.join(home, "AppData", "Roaming", "npm", "openhands.cmd"),
   ];
   for (const c of candidates) {
-    if (isRegularFilePath(c)) return c;
+    if (isRegularFilePath(c)) return { binary: c, error: null };
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `openhands${ext}`);
-      if (isRegularFilePath(full)) return full;
+      if (isRegularFilePath(full)) return { binary: full, error: null };
     }
   }
-  return null;
+  return {
+    binary: null,
+    error: MISSING_CLI_HINT,
+  };
 }
 
 function readJsonSafe(filePath) {
@@ -567,7 +592,7 @@ function discoverSessions() {
 
   const defaultModels = listModels();
   const fallbackModel = defaultModels[0]?.id || null;
-  const resumable = Boolean(discoverOpenHandsBinary());
+  const resumable = Boolean(inspectOpenHandsBinary().binary);
   const sessions = [];
 
   for (const entry of fs.readdirSync(conversationsDir, { withFileTypes: true })) {
@@ -705,6 +730,7 @@ function unregisterTurn(nativeId, turn) {
 function rejectAllPending(reason) {
   const err = new Error(reason);
   for (const [, pending] of childPending.entries()) {
+    if (pending.timer) clearTimeout(pending.timer);
     pending.reject(err);
   }
   childPending.clear();
@@ -729,4 +755,4 @@ function requireValidUuid(sessionId) {
   return nativeId;
 }
 
-export { getSandboxRoot, getKillGraceMs, toPrefixedId, toNativeId, mapPromptItemsToSandbox, mapLocationsToHost, discoverOpenHandsBinary, listModels, discoverSessions, loadHistory, childPending, hostPermissions, activeTurns, cleanupTimers, registerTurn, unregisterTurn, rejectAllPending, clearAllTimers, requireValidUuid };
+export { getSandboxRoot, getKillGraceMs, toPrefixedId, toNativeId, mapPromptItemsToSandbox, mapLocationsToHost, inspectOpenHandsBinary, listModels, discoverSessions, loadHistory, childPending, hostPermissions, activeTurns, cleanupTimers, registerTurn, unregisterTurn, rejectAllPending, clearAllTimers, requireValidUuid };
