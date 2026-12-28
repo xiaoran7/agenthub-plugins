@@ -476,7 +476,7 @@
       "id": "factory_droid",
       "name": "Factory Droid",
       "display_name": "Factory Droid",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Factory Droid ACP 适配插件，通过官方 stream-jsonrpc (1.509.0) 协议驱动 droid exec，支持只读默认策略、多轮流式对话、取消中断、模型列表与双向审批",
       "author": "Tanner",
@@ -513,8 +513,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/factory-droid/adapter.mjs",
-          "sha256": "cd8c933cd7b3d6a6038b140104b9a3dd646f84a641690f9c8d147590077e1b96",
-          "size": 19111
+          "sha256": "bfc4bdd5bc56541ce76c1773c881c6c37506c0ae41a88c3828d08a3fdc3ef62b",
+          "size": 25604
         },
         {
           "path": "icon.svg",
@@ -525,14 +525,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/factory-droid/plugin.json",
-          "sha256": "eb9da7e262930d412558ceade68c7f9bbd9c54ec43ad2992f6c4ed973b38f177",
+          "sha256": "9d384e69cce6cb2e6ef80c5534f60f25c903861bb09d6a7ec0e606000585163e",
           "size": 980
         },
         {
           "path": "support.mjs",
           "url": "plugins/factory-droid/support.mjs",
-          "sha256": "307a9b76c0987f2baa296caaba3bcfdcb9071217d1b5536438779667ab9a5c7e",
-          "size": 15975
+          "sha256": "f15fdabe5492b9b94cc0120b974a1cf17cac31d05dc8a9712a9b049ce6db7ccc",
+          "size": 18903
         }
       ]
     },

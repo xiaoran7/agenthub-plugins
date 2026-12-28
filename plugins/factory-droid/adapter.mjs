@@ -9,7 +9,12 @@ import {
   toNativeId,
   isValidNativeSessionId,
   resolveSpawnSpec,
+  inspectDroidBinary,
   discoverDroidBinary,
+  parseBoundedTimeoutMs,
+  getProbeTimeoutMs,
+  getRequestTimeoutMs,
+  getPromptTimeoutMs,
   mapPermissionModeToAutonomyLevel,
   mapFactoryRpcError,
   mapExitCodeToError,
@@ -23,12 +28,28 @@ import {
   listModels,
   cancelSession,
 } from "./support.mjs";
-export { toPrefixedId, toNativeId, isValidNativeSessionId, resolveSpawnSpec, discoverDroidBinary, mapPermissionModeToAutonomyLevel, mapFactoryRpcError, mapExitCodeToError, listModelsFromSettings } from "./support.mjs";
+export {
+  toPrefixedId,
+  toNativeId,
+  isValidNativeSessionId,
+  resolveSpawnSpec,
+  inspectDroidBinary,
+  discoverDroidBinary,
+  parseBoundedTimeoutMs,
+  getProbeTimeoutMs,
+  getRequestTimeoutMs,
+  getPromptTimeoutMs,
+  mapPermissionModeToAutonomyLevel,
+  mapFactoryRpcError,
+  mapExitCodeToError,
+  listModelsFromSettings,
+} from "./support.mjs";
 
 
 const PLUGIN_NAME = "agenthub-factory-droid-acp";
-const PLUGIN_VERSION = "1.0.0";
-const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const PLUGIN_VERSION = "1.0.1";
+const CHILD_KILL_GRACE_MS = 200;
+const activeChildren = new Set();
 
 /**
  * LF-only line reader using StringDecoder.
@@ -113,6 +134,7 @@ function handleDroidPermissionRequest(session, msg) {
   const hostReqId = `droid_perm_${hostPermCounter++}`;
   hostPendingPermissions.set(hostReqId, {
     session,
+    turn: session.activeTurn,
     childReqId: reqId,
     allowOptionId,
   });
@@ -137,15 +159,103 @@ function handleDroidPermissionRequest(session, msg) {
   });
 }
 
-function spawnDroidProcess(session) {
-  const binary = discoverDroidBinary();
-  if (!binary) {
-    throw new RpcError(
-      -32004,
-      "Factory Droid CLI (droid) not found. Set DROID_BINARY or install droid@1.42.0 in PATH or ~/.local/bin.",
-      { reason: "binary_not_found" },
-    );
+function isChildAlive(child) {
+  return Boolean(child && child.exitCode === null && child.signalCode === null);
+}
+
+function reapChildProcess(child, { graceMs = CHILD_KILL_GRACE_MS } = {}) {
+  if (!child) return Promise.resolve();
+  try {
+    child.stdin?.end();
+  } catch {
+    // ignore
   }
+  if (!isChildAlive(child)) {
+    activeChildren.delete(child);
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let killTimer;
+    let doneTimer;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      clearTimeout(doneTimer);
+      activeChildren.delete(child);
+      resolve();
+    };
+    child.once("exit", finish);
+    child.once("close", finish);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      finish();
+      return;
+    }
+    killTimer = setTimeout(() => {
+      if (isChildAlive(child)) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }, graceMs);
+    killTimer.unref?.();
+    doneTimer = setTimeout(finish, graceMs + 150);
+    doneTimer.unref?.();
+  });
+}
+
+function terminateSessionChild(
+  session,
+  { graceMs = CHILD_KILL_GRACE_MS, closeGracefully = false, reasonError = null } = {},
+) {
+  if (!session) return Promise.resolve();
+  const child = session.child;
+
+  if (closeGracefully && child && isChildAlive(child)) {
+    try {
+      writeDroidMessage(session, {
+        id: `close_${session.nextRpcId++}`,
+        method: "droid.close_session",
+        params: { sessionId: session.nativeId },
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  session.child = null;
+  session.initialized = false;
+
+  for (const [hostReqId, entry] of hostPendingPermissions) {
+    if (entry.session === session) {
+      hostPendingPermissions.delete(hostReqId);
+    }
+  }
+
+  const pendingErr =
+    reasonError || new RpcError(-32005, "Factory Droid process terminated", { category: "disconnected" });
+  for (const [, pending] of session.pendingRequests) {
+    clearTimeout(pending.timer);
+    pending.reject(pendingErr);
+  }
+  session.pendingRequests.clear();
+
+  return reapChildProcess(child, { graceMs });
+}
+
+function spawnDroidProcess(session) {
+  const inspection = inspectDroidBinary();
+  if (!inspection.binary) {
+    throw new RpcError(-32004, inspection.error, {
+      reason: inspection.reason || "binary_not_found",
+    });
+  }
+  const binary = inspection.binary;
 
   const cwd = session.cwd && fs.existsSync(session.cwd) ? session.cwd : process.cwd();
   const args = [
@@ -164,6 +274,11 @@ function spawnDroidProcess(session) {
     ...spawnSpec.options,
   });
 
+  activeChildren.add(child);
+  child.once("exit", () => activeChildren.delete(child));
+  child.once("close", () => activeChildren.delete(child));
+  child.stdin.on("error", () => {});
+
   session.child = child;
   session.initialized = false;
 
@@ -171,6 +286,7 @@ function spawnDroidProcess(session) {
   child.stderr.resume();
 
   createLfLineReader(child.stdout, (line) => {
+    if (session.child !== child) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -197,6 +313,10 @@ function spawnDroidProcess(session) {
 
     // Bidirectional request from droid->adapter
     if (msg.id !== undefined && msg.method === "droid.request_permission") {
+      if (!session.activeTurn || session.activeTurn.cancelled) {
+        droidRespond(session, msg.id, { selectedOption: "cancel", reason: "user_declined" });
+        return;
+      }
       handleDroidPermissionRequest(session, msg);
       return;
     }
@@ -208,6 +328,9 @@ function spawnDroidProcess(session) {
   });
 
   child.on("error", (err) => {
+    if (session.child !== child) return;
+    session.child = null;
+    session.initialized = false;
     const rpcErr = new RpcError(-32000, `Failed to spawn Factory Droid: ${err.message}`);
     for (const [, pending] of session.pendingRequests) {
       clearTimeout(pending.timer);
@@ -215,14 +338,12 @@ function spawnDroidProcess(session) {
     }
     session.pendingRequests.clear();
     settleActiveTurn(session, null, rpcErr);
-    if (session.child === child) session.child = null;
   });
 
   child.on("close", (code, signal) => {
-    if (session.child === child) {
-      session.child = null;
-      session.initialized = false;
-    }
+    if (session.child !== child) return;
+    session.child = null;
+    session.initialized = false;
 
     // Clean up any pending permissions tied to this exited session
     for (const [hostReqId, entry] of hostPendingPermissions) {
@@ -269,21 +390,27 @@ function createSessionState({ nativeId, cwd, model, permissionMode }) {
 }
 
 async function ensureSessionLoaded(session) {
-  if (session.child && !session.child.killed && session.initialized) {
+  if (isChildAlive(session.child)) {
+    if (!session.initialized) throw new RpcError(-32006, "Factory Droid session is already loading");
     return;
   }
-  spawnDroidProcess(session);
-  const res = await droidRequest(session, "droid.load_session", {
-    sessionId: session.nativeId,
-    cwd: session.cwd,
-    interactionMode: "auto",
-    autonomyLevel: session.autonomyLevel,
-    ...(session.model ? { modelId: session.model } : {}),
-  });
-  if (res?.sessionId && isValidNativeSessionId(String(res.sessionId))) {
-    session.nativeId = String(res.sessionId);
+  const child = spawnDroidProcess(session);
+  try {
+    const res = await droidRequest(session, "droid.load_session", {
+      sessionId: session.nativeId,
+      cwd: session.cwd,
+      interactionMode: "auto",
+      autonomyLevel: session.autonomyLevel,
+      ...(session.model ? { modelId: session.model } : {}),
+    });
+    if (res?.sessionId && isValidNativeSessionId(String(res.sessionId))) {
+      session.nativeId = String(res.sessionId);
+    }
+    session.initialized = true;
+  } catch (err) {
+    if (session.child === child) await terminateSessionChild(session, { reasonError: err });
+    throw err;
   }
-  session.initialized = true;
 }
 
 async function handleRequest(msg) {
@@ -317,26 +444,80 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const binary = discoverDroidBinary();
-        let version = null;
-        if (binary) {
-          const probeSpec = resolveSpawnSpec(binary, ["--version"]);
-          const out = spawnSync(probeSpec.command, probeSpec.args, {
-            encoding: "utf8",
-            timeout: 2_500,
-            ...probeSpec.options,
+        const inspection = inspectDroidBinary();
+        if (!inspection.binary) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error: inspection.error,
           });
-          if (out.status === 0) {
-            version = (out.stdout || "").trim().slice(0, 80) || null;
-          }
+          break;
         }
+        const binary = inspection.binary;
+        const probeTimeoutMs = getProbeTimeoutMs();
+        let probeSpec;
+        try {
+          probeSpec = resolveSpawnSpec(binary, ["--version"]);
+        } catch {
+          sendResult(id, {
+            available: false,
+            binary_path: binary,
+            version: null,
+            error: "Factory Droid CLI binary path could not be safely resolved for probing.",
+          });
+          break;
+        }
+        const out = spawnSync(probeSpec.command, probeSpec.args, {
+          encoding: "utf8",
+          timeout: probeTimeoutMs,
+          maxBuffer: 1024 * 1024,
+          killSignal: "SIGKILL",
+          ...probeSpec.options,
+        });
+        if (out.error) {
+          const code = out.error.code || "spawn_error";
+          const error =
+            code === "ETIMEDOUT"
+              ? `Factory Droid CLI probe timed out after ${probeTimeoutMs}ms. Verify the droid binary responds to '--version'.`
+              : code === "EACCES"
+                ? "Factory Droid CLI binary is not executable (EACCES). Check file permissions or DROID_BINARY."
+                : `Failed to execute Factory Droid CLI probe (${code}). Verify the droid binary installation.`;
+          sendResult(id, {
+            available: false,
+            binary_path: binary,
+            version: null,
+            error,
+          });
+          break;
+        }
+        if (out.signal) {
+          sendResult(id, {
+            available: false,
+            binary_path: binary,
+            version: null,
+            error: `Factory Droid CLI probe was terminated by signal ${out.signal}. Verify the droid binary installation.`,
+          });
+          break;
+        }
+        if (out.status !== 0) {
+          sendResult(id, {
+            available: false,
+            binary_path: binary,
+            version: null,
+            error: `Factory Droid CLI probe failed with exit code ${out.status}. Run 'droid --version' to verify local CLI health.`,
+          });
+          break;
+        }
+        const firstLine = (out.stdout || "").trim().split(/\r?\n/, 1)[0].trim();
+        const version = /^(?:(?:factory )?droid\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine)
+          ? firstLine.slice(0, 80)
+          : null;
         sendResult(id, {
-          available: Boolean(binary),
+          available: true,
           binary_path: binary,
           version,
-          error: binary
-            ? null
-            : "Factory Droid CLI (droid) not found. Set DROID_BINARY or install droid@1.42.0 in PATH or ~/.local/bin.",
+          error: null,
         });
         break;
       }
@@ -364,12 +545,18 @@ async function handleRequest(msg) {
           permissionMode: meta.permissionMode || "readOnly",
         });
         spawnDroidProcess(session);
-        const res = await droidRequest(session, "droid.initialize_session", {
-          cwd,
-          interactionMode: "auto",
-          autonomyLevel: session.autonomyLevel,
-          ...(session.model ? { modelId: session.model } : {}),
-        });
+        let res;
+        try {
+          res = await droidRequest(session, "droid.initialize_session", {
+            cwd,
+            interactionMode: "auto",
+            autonomyLevel: session.autonomyLevel,
+            ...(session.model ? { modelId: session.model } : {}),
+          });
+        } catch (err) {
+          await terminateSessionChild(session, { reasonError: err });
+          throw err;
+        }
         const returnedId = String(res?.sessionId || res?.session?.id || provisionalId).trim();
         session.nativeId = isValidNativeSessionId(returnedId) ? returnedId : provisionalId;
         session.initialized = true;
@@ -439,12 +626,19 @@ async function handleRequest(msg) {
           .join("\n");
 
         let turn;
+        const promptTimeoutMs = getPromptTimeoutMs();
         const turnPromise = new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             if (session.activeTurn === turn) {
-              settleActiveTurn(session, null, new RpcError(-32000, "Factory Droid prompt timeout"));
+              session.activeTurn = null;
+              if (turn.timer) clearTimeout(turn.timer);
+              if (turn.cancelEscalationTimer) clearTimeout(turn.cancelEscalationTimer);
+              const timeoutErr = new RpcError(-32000, "Factory Droid prompt timeout");
+              void terminateSessionChild(session, { reasonError: timeoutErr }).finally(() => {
+                reject(timeoutErr);
+              });
             }
-          }, DEFAULT_PROMPT_TIMEOUT_MS);
+          }, promptTimeoutMs);
           turn = {
             resolve,
             reject,
@@ -492,6 +686,9 @@ async function handleRequest(msg) {
           });
         } catch (err) {
           if (session.activeTurn === turn) {
+            if (err?.data?.category === "request_timeout") {
+              await terminateSessionChild(session, { reasonError: err });
+            }
             if (err?.code === -32800 && turn.cancelled) {
               settleActiveTurn(session, { stopReason: "cancelled" });
             } else {
@@ -510,7 +707,9 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid sessionId");
           break;
         }
-        const cancelled = await cancelSession(nativeId);
+        const cancelled = await cancelSession(nativeId, (targetSession) => {
+          void terminateSessionChild(targetSession);
+        });
         sendResult(id, { cancelled });
         break;
       }
@@ -527,25 +726,19 @@ async function handleRequest(msg) {
   }
 }
 
-function shutdownAllSessions() {
+async function shutdownAllSessions() {
+  const tasks = [];
+  const unbound = new Set(activeChildren);
   for (const session of sessions.values()) {
-    if (session.child && !session.child.killed) {
-      try {
-        writeDroidMessage(session, {
-          id: `close_${session.nextRpcId++}`,
-          method: "droid.close_session",
-          params: { sessionId: session.nativeId },
-        });
-      } catch {
-        // ignore
-      }
-      try {
-        session.child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
+    if (session.child) {
+      unbound.delete(session.child);
+      tasks.push(terminateSessionChild(session, { closeGracefully: true }));
     }
   }
+  for (const child of unbound) {
+    tasks.push(reapChildProcess(child));
+  }
+  await Promise.allSettled(tasks);
 }
 
 const isMain =
@@ -572,7 +765,8 @@ if (isMain) {
           hostPendingPermissions.delete(String(msg.id));
           const outcome = msg.result?.outcome || {};
           const optId = String(outcome.optionId || "");
-          const allow = outcome.outcome === "selected" && !optId.startsWith("reject");
+          const allow = outcome.outcome === "selected" && optId === "allow_once" &&
+            pendingPerm.session.activeTurn === pendingPerm.turn && !pendingPerm.turn.cancelled;
           if (allow) {
             droidRespond(pendingPerm.session, pendingPerm.childReqId, {
               selectedOption: pendingPerm.allowOptionId,
@@ -591,7 +785,9 @@ if (isMain) {
       if (msg.method === "session/cancel" && msg.id === undefined) {
         const nativeId = toNativeId(typeof msg.params?.sessionId === "string" ? msg.params.sessionId : "");
         if (isValidNativeSessionId(nativeId)) {
-          void cancelSession(nativeId);
+          void cancelSession(nativeId, (targetSession) => {
+            void terminateSessionChild(targetSession);
+          });
         }
         return;
       }
@@ -601,8 +797,34 @@ if (isMain) {
       }
     },
     () => {
-      shutdownAllSessions();
-      process.exit(0);
+      shutdownAndExit(0);
     },
   );
+
+  let shuttingDown = false;
+  function shutdownAndExit(exitCode = 0) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void shutdownAllSessions().finally(() => {
+      process.exit(exitCode);
+    });
+  }
+
+  process.on("SIGINT", () => {
+    shutdownAndExit(0);
+  });
+  process.on("SIGTERM", () => {
+    shutdownAndExit(0);
+  });
+  process.on("exit", () => {
+    for (const child of activeChildren) {
+      if (isChildAlive(child)) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
 }
