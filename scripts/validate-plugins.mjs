@@ -1463,7 +1463,6 @@ try {
     resolveDshSpawn,
     resolveOpenClawSpawn,
     resolveGooseSpawn,
-    resolveFastAgentSpawn,
     resolveRepomixSpawn,
     resolveVibeSpawn,
     resolveClineSpawn,
@@ -1481,6 +1480,19 @@ try {
     assert.equal(fallback.options.windowsHide, true);
     assert.throws(() => resolver(plainCmd, ["--version&calc"], "win32"));
   }
+  const fastAgentShimResolved = resolveFastAgentSpawn(cmdShim, ["--version"], "win32");
+  assert.equal(fastAgentShimResolved.command, process.execPath);
+  assert.deepEqual(fastAgentShimResolved.args, [jsTarget, "--version"]);
+  assert.equal(fastAgentShimResolved.options.shell, undefined);
+  assert.equal(fastAgentShimResolved.options.windowsHide, true);
+  const fastAgentPlainCmd = path.join(shimDir, "fast-agent-plain.cmd");
+  fs.writeFileSync(fastAgentPlainCmd, "@echo off\r\nfast-agent.exe %*\r\n");
+  const fastAgentFallback = resolveFastAgentSpawn(fastAgentPlainCmd, ["--version"], "win32");
+  assert.equal(fastAgentFallback.command, "cmd.exe");
+  assert.deepEqual(fastAgentFallback.args, ["/d", "/s", "/c", fastAgentPlainCmd, "--version"]);
+  assert.equal(fastAgentFallback.options.shell, undefined);
+  assert.equal(fastAgentFallback.options.windowsHide, true);
+  assert.throws(() => resolveFastAgentSpawn(fastAgentPlainCmd, ["--version&calc"], "win32"));
   const resolvedRepomix = resolveRepomixSpawn(repomixCmdShim, ["--version"], "win32");
   assert.equal(resolvedRepomix.command, process.execPath);
   assert.deepEqual(resolvedRepomix.args, [repomixCjsTarget, "--version"]);

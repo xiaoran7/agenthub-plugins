@@ -540,7 +540,7 @@
       "id": "fast_agent",
       "name": "Fast Agent",
       "display_name": "Fast Agent",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Fast Agent native ACP stdio adapter supporting session discovery, replay history, streaming prompts, and interactive tool approvals",
       "author": "Tanner",
@@ -581,8 +581,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/fast-agent/adapter.mjs",
-          "sha256": "cdbb53770cf442fee239b241d17d67d8c716a2baf157ad8dd3a3065ebaee0ed4",
-          "size": 26967
+          "sha256": "2be895611466e0a10fa9c48326e8cbb6bf074f90873cb97e85947ccd481b394f",
+          "size": 35360
         },
         {
           "path": "icon.svg",
@@ -593,14 +593,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/fast-agent/plugin.json",
-          "sha256": "95f186433945dc5df640cd38eebb682724f843c4226f2722cda2b8f92026413a",
+          "sha256": "4ab7fd7c09496dc020a37c0495de99ef0564ba660151eac6f187c761dbc39b2f",
           "size": 994
         },
         {
           "path": "support.mjs",
           "url": "plugins/fast-agent/support.mjs",
-          "sha256": "29ac132ad13b88b8d6e42983ca0f8fe5fd3d32c2599b838f566f925d6abf4ddc",
-          "size": 10774
+          "sha256": "deae6fd0a25f600e53dc0b2f9dfed4ee22412b176f421c7242bad8adf92d694f",
+          "size": 12433
         }
       ]
     },
