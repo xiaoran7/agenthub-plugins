@@ -1,17 +1,23 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 import {
   DEFAULT_TOP_FILES_LEN,
   parsePositiveInt,
+  isContainedOrEqual,
   resolveSpawnSpec,
   discoverRepomixBinary,
   redactSecrets,
   resolveTargetDirectory,
   collectIgnorePatterns,
   preflightDirectory,
+  detectLegacyRepopackFiles,
+  buildIsolatedRepomixConfig,
   buildRepomixArgs,
+  sanitizeTempPaths,
   evaluateTokenBudget,
   classifyRepomixExitDiagnostics,
   formatRepomixExitError,
@@ -19,11 +25,11 @@ import {
   classifyRepomixProbeSpawnError,
   discoverEntries,
 } from "./support.mjs";
-export { DEFAULT_TOP_FILES_LEN, DEFAULT_SENSITIVE_IGNORE_PATTERNS, FORBIDDEN_CLI_FLAGS, resolveSpawnSpec, discoverRepomixBinary, redactSecrets, loadAllowlistedDirectories, buildRepomixArgs, evaluateTokenBudget, classifyRepomixExitDiagnostics, formatRepomixExitError } from "./support.mjs";
+export { DEFAULT_TOP_FILES_LEN, DEFAULT_SENSITIVE_IGNORE_PATTERNS, FORBIDDEN_CLI_FLAGS, LEGACY_REPOPACK_FILES, resolveSpawnSpec, discoverRepomixBinary, redactSecrets, loadAllowlistedDirectories, detectLegacyRepopackFiles, buildIsolatedRepomixConfig, buildRepomixArgs, stripAnsi, sanitizeTempPaths, parseTotalTokens, evaluateTokenBudget, classifyRepomixExitDiagnostics, formatRepomixExitError } from "./support.mjs";
 
 
 const PLUGIN_NAME = "agenthub-repomix-tool";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 
 export const DEFAULT_TOKEN_BUDGET = 128_000;
 export const DEFAULT_MAX_FILE_BYTES = 1_048_576;
@@ -33,11 +39,21 @@ export const DEFAULT_TIMEOUT_MS = 4_500;
 const STDERR_CAPTURE_LIMIT = 4_096;
 const DEFAULT_PROBE_TIMEOUT_MS = 2_500;
 
-function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs }) {
+function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs, isolatedHome }) {
   const spawnSpec = resolveSpawnSpec(binary, args);
+  const childEnv = {
+    ...process.env,
+    NO_COLOR: "1",
+    HOME: isolatedHome,
+    USERPROFILE: isolatedHome,
+    XDG_CONFIG_HOME: isolatedHome,
+    APPDATA: isolatedHome,
+    LOCALAPPDATA: isolatedHome,
+  };
   return new Promise((resolve, reject) => {
     const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: targetDir,
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
       ...spawnSpec.options,
     });
@@ -51,22 +67,7 @@ function runRepomixLocal(binary, targetDir, args, { maxStdoutBytes, timeoutMs })
     let settled = false;
 
     const killChild = () => {
-      if (child.killed || child.exitCode !== null) return;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      const forceTimer = setTimeout(() => {
-        if (!child.killed && child.exitCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        }
-      }, 250);
-      forceTimer.unref();
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     };
 
     const timer = setTimeout(() => {
@@ -141,6 +142,14 @@ async function runHistoryPreview(params) {
   const timeoutMs = parsePositiveInt(process.env.REPOMIX_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
   const ignorePatterns = collectIgnorePatterns();
 
+  const legacyRepopackFiles = detectLegacyRepopackFiles(target.realPath);
+  if (legacyRepopackFiles.length > 0) {
+    throw {
+      code: -32000,
+      message: `Legacy Repopack files detected in target directory (${legacyRepopackFiles.join(", ")}). Repomix may prompt interactively to migrate them; remove or migrate these legacy files manually before previewing.`,
+    };
+  }
+
   const preflight = preflightDirectory(target.realPath, { maxFileBytes, ignorePatterns });
   if (preflight.oversizedFiles.length > 0) {
     const sample = preflight.oversizedFiles
@@ -161,34 +170,63 @@ async function runHistoryPreview(params) {
     };
   }
 
-  const cliArgs = buildRepomixArgs({
-    ignorePatterns,
-    tokenBudget,
-    topFilesLen: DEFAULT_TOP_FILES_LEN,
-  });
+  const tempRoot = fs.realpathSync(os.tmpdir());
+  if (isContainedOrEqual(target.realPath, tempRoot)) {
+    throw new Error("Temporary working directory must be outside the target directory");
+  }
+  const runTempDir = fs.mkdtempSync(path.join(tempRoot, "agenthub-repomix-"));
+  let budgetCheck;
+  let previewText;
+  try {
+    const outputPath = path.join(runTempDir, "repomix-output.txt");
+    const configPath = path.join(runTempDir, "repomix.config.json");
+    const isolatedConfig = buildIsolatedRepomixConfig({
+      outputPath,
+      ignorePatterns,
+      tokenBudget,
+      maxFileBytes,
+      topFilesLen: DEFAULT_TOP_FILES_LEN,
+    });
+    fs.writeFileSync(configPath, JSON.stringify(isolatedConfig, null, 2) + "\n", "utf8");
 
-  const outcome = await runRepomixLocal(binary, target.realPath, cliArgs, {
-    maxStdoutBytes,
-    timeoutMs,
-  });
+    const cliArgs = buildRepomixArgs({
+      outputPath,
+      configPath,
+      ignorePatterns,
+      tokenBudget,
+      topFilesLen: DEFAULT_TOP_FILES_LEN,
+    });
 
-  const budgetCheck = evaluateTokenBudget({
-    stdout: outcome.stdout,
-    stdoutTruncated: outcome.stdoutTruncated,
-    tokenBudget,
-    maxStdoutBytes,
-  });
-  if (budgetCheck.status !== "verified") {
-    throw {
-      code: -32000,
-      message: budgetCheck.reason,
-    };
+    const outcome = await runRepomixLocal(binary, target.realPath, cliArgs, {
+      maxStdoutBytes,
+      timeoutMs,
+      isolatedHome: runTempDir,
+    });
+
+    budgetCheck = evaluateTokenBudget({
+      stdout: outcome.stdout,
+      stdoutTruncated: outcome.stdoutTruncated,
+      tokenBudget,
+      maxStdoutBytes,
+    });
+    if (budgetCheck.status !== "verified") {
+      throw {
+        code: -32000,
+        message: budgetCheck.reason,
+      };
+    }
+
+    previewText =
+      sanitizeTempPaths(outcome.stdout, { tempDir: runTempDir, outputPath, configPath }).trim() ||
+      "(empty repomix preview output)";
+  } finally {
+    fs.rmSync(runTempDir, { recursive: true, force: true });
   }
 
   const summaryLines = [
     `Repomix Read-Only Context Preview`,
     `Directory: ${target.realPath}`,
-    `Mode: local --no-files --token-count-tree (Secretlint enabled)`,
+    `Mode: local --no-files --token-count-tree (isolated config, Secretlint enabled)`,
     `Scanned Files: ${preflight.includedFiles} included (${preflight.totalBytes} bytes)`,
     `Token Budget: ${budgetCheck.tokens} / ${tokenBudget} (OK)`,
     `Max File Bytes: ${maxFileBytes}`,
@@ -203,18 +241,16 @@ async function runHistoryPreview(params) {
     );
   }
 
-  const previewText = outcome.stdout.trim() || "(empty repomix preview output)";
-
   return [
     {
       id: "repomix_summary",
       type: "agentMessage",
-      text: summaryLines.join("\n"),
+      text: redactSecrets(summaryLines.join("\n")),
     },
     {
       id: "repomix_preview",
       type: "agentMessage",
-      text: previewText,
+      text: redactSecrets(previewText),
     },
   ];
 }
@@ -276,6 +312,7 @@ async function handleRequest(msg) {
           const out = spawnSync(probeSpec.command, probeSpec.args, {
             encoding: "utf8",
             timeout: DEFAULT_PROBE_TIMEOUT_MS,
+            killSignal: "SIGKILL",
             maxBuffer: 1024 * 1024,
             ...probeSpec.options,
           });
@@ -290,7 +327,10 @@ async function handleRequest(msg) {
             const { category, hint } = classifyRepomixExitDiagnostics(out.status, null, stderrText);
             probeError = `Repomix CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`;
           } else {
-            version = (out.stdout || "").trim().slice(0, 80) || null;
+            const firstLine = (out.stdout || "").trim().split(/\r?\n/, 1)[0].trim();
+            version = /^(?:repomix\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine)
+              ? firstLine.slice(0, 80)
+              : null;
             available = true;
           }
         }
