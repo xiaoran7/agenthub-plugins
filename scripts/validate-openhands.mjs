@@ -1246,9 +1246,13 @@ setInterval(() => {}, 1000);
       }),
     );
 
-    const baselineTime = new Date("2026-12-26T10:00:00Z");
-    for (const f of [conv1Meta, conv1Ev1, conv1Ev2, conv2Meta, conv2Ev1, conv2Ev2]) {
-      fs.utimesSync(f, baselineTime, baselineTime);
+    const conv1BaselineTime = new Date("2026-12-26T10:00:00Z");
+    const conv2BaselineTime = new Date("2026-12-26T09:00:00Z");
+    for (const p of [conv1Meta, conv1Ev1, conv1Ev2, conv1Events, conv1Dir]) {
+      fs.utimesSync(p, conv1BaselineTime, conv1BaselineTime);
+    }
+    for (const p of [conv2Meta, conv2Ev1, conv2Ev2, conv2Events, conv2Dir]) {
+      fs.utimesSync(p, conv2BaselineTime, conv2BaselineTime);
     }
 
     const realConv1Meta = fs.realpathSync(conv1Meta);
