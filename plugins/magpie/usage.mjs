@@ -269,7 +269,9 @@ export function parseUsageRow(raw, options = {}) {
     rawProvider && rawProvider !== "session-unknown" ? rawProvider : QUOTA_UNKNOWN;
 
   const account = normalizeAccountId(clean.account_id ?? clean.account ?? defaultAccount);
-  const error = failed ? (errCandidate ?? "http_error") : null;
+  const error = failed
+    ? (typeof clean.err_type === "string" && /^[a-z][a-z0-9_]{0,47}$/.test(clean.err_type) ? clean.err_type : "http_error")
+    : null;
   const cost = failed
     ? 0.0
     : calcCostSplit(normalizedModel, input, output, cacheRead, cacheWrite, modelPrices);
@@ -399,7 +401,7 @@ export function dedupeExactRecords(records) {
   const out = [];
   for (const r of records) {
     if (!r || typeof r !== "object") continue;
-    const key = `${normalizeAccountId(r.account)}\0${r.t}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}\0${r.cache_write}`;
+    const key = `${normalizeAccountId(r.account)}\0${r.t}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}\0${r.cache_write}\0${normalizeRealSession(r.session)}\0${r.error ?? ""}`;
     if (!seen.has(key)) {
       seen.add(key);
       out.push(r);
@@ -427,7 +429,7 @@ export function dedupeCrossSourceRecords(localRecords, gatewayRecords, options =
 
   const index = new Map();
   const keyOf = (r) =>
-    `${normalizeAccountId(r.account)}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}`;
+    `${normalizeAccountId(r.account)}\0${r.agent}\0${r.input}\0${r.output}\0${r.cache_read}\0${r.error ?? ""}`;
 
   for (const local of merged) {
     const key = keyOf(local);
@@ -449,7 +451,7 @@ export function dedupeCrossSourceRecords(localRecords, gatewayRecords, options =
           Math.abs(entry.t - gw.t) <= windowMs,
       );
     if (!matched) {
-      if (dedupeSurvivors) {
+      if (dedupeSurvivors && !gw.error) {
         const entry = { session: gwSession, t: gw.t };
         if (entries) entries.push(entry);
         else index.set(key, [entry]);
@@ -484,8 +486,9 @@ export function markRetries(records, options = {}) {
   const lastFailure = new Map();
   for (const i of order) {
     const rec = out[i];
-    const session = typeof rec.session === "string" ? rec.session : "";
-    const sessionKey = `${normalizeAccountId(rec.account)}\0${session}`;
+    const session = normalizeRealSession(rec.session);
+    if (!session) continue;
+    const sessionKey = `${normalizeAccountId(rec.account)}\0${rec.agent}\0${session}`;
     if (rec.error) {
       lastFailure.set(sessionKey, i);
       continue;
@@ -736,7 +739,7 @@ export function aggregateMagpieUsage(input = {}, options = {}) {
     quotaByAccount.set(summary.account, summary);
   }
 
-  const accounts = {};
+  const accounts = Object.create(null);
   for (const accountId of Array.from(accountIds).sort()) {
     const crossDeduped = dedupeCrossSourceRecords(
       localByAccount.get(accountId) ?? [],
@@ -757,7 +760,7 @@ export function aggregateMagpieUsage(input = {}, options = {}) {
     let failedCalls = 0;
     let recoveredCalls = 0;
     let retriedCalls = 0;
-    const byModel = {};
+    const byModel = Object.create(null);
 
     for (const r of filteredRecords) {
       inputTokens += r.input;

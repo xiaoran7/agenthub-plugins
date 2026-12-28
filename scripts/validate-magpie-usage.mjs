@@ -1076,6 +1076,24 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
   assert.equal(multiAgg.accounts.default.failed_calls, 1, "earlier failure stays unrecovered");
   assert.equal(multiAgg.accounts.default.recovered_calls, 1, "only latest failure recovers");
   assert.equal(multiAgg.accounts.default.retried_calls, 1);
+  const gatewayAttempts = magpie.aggregateMagpieUsage({
+    gatewayRecords: [multiFail1, { ...multiFail2, error: multiFail1.error }, multiSuccess],
+  }).accounts.default;
+  assert.equal(gatewayAttempts.calls, 3);
+  assert.equal(gatewayAttempts.failed_calls, 1);
+  assert.equal(gatewayAttempts.recovered_calls, 1);
+  assert.equal(gatewayAttempts.records[1].recovered, true);
+  for (const session of ["gateway", "unknown", "session-unknown", ""]) {
+    const anonymous = magpie.markRetries([{ ...multiFail1, session }, { ...multiSuccess, session }]);
+    assert.equal(anonymous[0].recovered, false);
+    assert.equal(anonymous[1].retried, false);
+  }
+  const separateAgents = magpie.markRetries([multiFail1, { ...multiSuccess, agent: "codex" }]);
+  assert.equal(separateAgents[0].recovered, false);
+  const namedKeys = magpie.aggregateMagpieUsage({
+    gatewayRecords: [{ ...multiSuccess, account: "__proto__", model: "constructor" }],
+  });
+  assert.equal(namedKeys.accounts.__proto__.by_model.constructor.calls, 1);
 
   // 9d. Cross-account retry isolation & period-boundary retry classification
   const crossAcctFail = magpie.parseUsageRow({
@@ -1242,6 +1260,14 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
       apiKey: req.headers["x-api-key"] || null,
     });
 
+    if (urlPath === "/v1/diagnostics") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        rows: [{ t: 123, status: 500, err: "private-canary from upstream" }],
+        quota: { reason: "private-canary from quota" },
+      }));
+      return;
+    }
     if (urlPath === "/v1/usage") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -1389,6 +1415,10 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
     assert.equal(healthyRes.records[0].recovered, false);
     assert.equal(healthyRes.quota.status, "ok");
     assert.equal(healthyRes.quota.remaining, 800);
+    const diagnostics = await httpUsage.readMagpieHttpUsageSource({ usageUrl: `${baseOrigin}/v1/diagnostics` });
+    assert.equal(diagnostics.status, "ok");
+    assert.equal(diagnostics.records[0].error, "http_error");
+    assert.ok(!JSON.stringify(diagnostics).includes("private-canary"));
     assert.equal(observedRequests[0].method, "GET");
     assert.equal(observedRequests[0].authorization, `Bearer ${syntheticSecret}`);
     assert.equal(observedRequests[0].apiKey, syntheticSecret);
@@ -1496,6 +1526,14 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
     assert.equal(crossReq.apiKey, null, "cross-origin request must strip x-api-key");
 
     const beforeInvalidCredCount = observedRequests.length;
+    const configured = httpUsage.createReadOnlyHttpUsageReader({
+      usageUrl: `${baseOrigin}/v1/usage`,
+      credentialOrigin: "http://127.0.0.1:1",
+      authToken: "fixture".repeat(3),
+    });
+    const redirected = await configured.read({ credentialOrigin: baseOrigin });
+    assert.equal(redirected.error_code, "INVALID_SOURCE");
+    assert.equal(observedRequests.length, beforeInvalidCredCount);
     const invalidCredOriginRes = await httpUsage.readMagpieHttpUsageSource({
       usageUrl: `${baseOrigin}/v1/usage`,
       credentialOrigin: "not-a-valid-origin",

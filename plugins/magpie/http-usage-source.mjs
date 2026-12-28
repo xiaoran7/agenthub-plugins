@@ -62,7 +62,7 @@ function resolveCredentialOrigin(rawCredentialOrigin) {
     return { valid: true, origin: "" };
   }
   const parsed = parseHttpUrl(trimmed);
-  if (!parsed) {
+  if (!parsed || parsed.username || parsed.password) {
     return { valid: false, origin: "" };
   }
   return { valid: true, origin: parsed.origin };
@@ -139,6 +139,7 @@ export function createReadOnlyHttpUsageReader(config = {}) {
     MAX_MAX_BODY_BYTES,
   );
   const defaultAuthToken = typeof config.authToken === "string" ? config.authToken.trim() : "";
+  const defaultOrigin = resolveCredentialOrigin(config.credentialOrigin);
   const defaultUserAgent =
     typeof config.userAgent === "string" && config.userAgent.trim().length > 0
       ? config.userAgent.trim()
@@ -163,11 +164,9 @@ export function createReadOnlyHttpUsageReader(config = {}) {
     const account = overrides.account ?? config.account;
     const modelPrices = overrides.modelPrices ?? config.modelPrices ?? null;
 
-    const rawCredOrigin =
-      overrides.credentialOrigin !== undefined
-        ? overrides.credentialOrigin
-        : config.credentialOrigin;
-    const credOrigin = resolveCredentialOrigin(rawCredOrigin);
+    const credOrigin = overrides.credentialOrigin === undefined
+      ? defaultOrigin
+      : resolveCredentialOrigin(overrides.credentialOrigin);
     const authToken =
       overrides.authToken !== undefined
         ? typeof overrides.authToken === "string"
@@ -191,7 +190,10 @@ export function createReadOnlyHttpUsageReader(config = {}) {
 
     const result = await readMagpieUsageSource(
       async () => {
-        if (!credOrigin.valid) {
+        if (!credOrigin.valid || (sanitizationMode !== "reject" && sanitizationMode !== "strip")) {
+          throw makeSourceError("INVALID_SOURCE");
+        }
+        if (authToken && overrides.authToken === undefined && credOrigin.origin !== defaultOrigin.origin) {
           throw makeSourceError("INVALID_SOURCE");
         }
         if (!usageUrl && !quotaUrl) {
@@ -234,6 +236,9 @@ export function createReadOnlyHttpUsageReader(config = {}) {
 
     return {
       ...result,
+      quota: result.quota.reason && !result.degraded
+        ? { ...result.quota, reason: null }
+        : result.quota,
       credentials_stripped: credentialsStripped,
     };
   }

@@ -3,7 +3,7 @@
   "id": "qoder_cli",
   "name": "Qoder CLI",
   "display_name": "Qoder CLI",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "Qoder CLI ACP 适配插件，支持离线本地会话发现、历史读取、Windows npm shim 解析与 --acp 协议代理",
   "author": "Tanner",

@@ -28,10 +28,11 @@ The usage/quota data-plane modules live alongside `adapter.mjs` with zero third-
 - `plugins/magpie/pricing.mjs`: Model normalization (`served -> model -> req`, stripping `cloud/`, `models/`, `[1m]`), tiered `cost_split` pricing, zero-rate `cache_write` preservation, and per-batch override price compilation.
 - `plugins/magpie/usage.mjs`:
   - Strict allowlist sanitization (`sanitizeUsageRow`, `sanitizeQuotaPayload`, `assertSanitizedPayload`) rejecting raw prompts, headers, credentials, and secrets.
-  - A5 ledger parity: `RETRY_WINDOW_MS = 600_000` (10 minutes), non-mutating `markRetries(records, options)` pairing each session's latest failure with its next success within `0 <= gap <= retryWindowMs`, retry-aware `failed_calls` (`Boolean(r.error) && !r.recovered`) plus `recovered_calls` and `retried_calls` on account summaries and daily buckets, and default-on gateway survivor deduplication (`dedupeSurvivors: true`) in `dedupeCrossSourceRecords`.
+  - `markRetries(records, options)` pairs the latest failure with the next success for the same account, agent and real session within 10 minutes. Shared placeholders such as `gateway` cannot establish a retry. Summaries and daily buckets distinguish failed, recovered and retried calls. Duplicate successful gateway records are collapsed by default; separate failed attempts remain countable.
   - Local timezone day-rollover bucketing, multi-account isolation, explicit `unknown` quota states, and fail-soft degraded-state classification (`ALLOWED_SOURCE_ERROR_SUMMARIES`).
 - `plugins/magpie/http-client.mjs`: Strictly read-only HTTP/HTTPS JSON client enforcing GET-only requests, HTTPS or loopback/private-LAN/Tailnet URL checks, 3xx redirect rejection, bounded timeouts, response byte caps, fail-closed HTTP 401/403 handling, and origin-scoped credential stripping.
 - `plugins/magpie/http-usage-source.mjs`: Contract-independent read-only HTTP usage and quota reader (`createReadOnlyHttpUsageReader`, `readMagpieHttpUsageSource`) composing `createReadOnlyHttpClient` with `readMagpieUsageSource` so every fetched HTTP payload passes all transport guards, allowlist sanitization, and degraded-state error mapping without leaking raw error text or secrets.
+  - Set `credentialOrigin` alongside `authToken`. Per-read overrides cannot redirect the configured token to a different origin; supply a separate token explicitly for another origin. The reader omits free-form quota reasons and usage error messages.
 
 ## 3. Upstream A1 & A5 Merge Gates (Out of Scope Until Merged Upstream)
 
