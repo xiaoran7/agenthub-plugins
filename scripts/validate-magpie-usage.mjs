@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -953,5 +954,572 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
     "summarizeQuotaState must reject forbidden fields even when degraded is true",
   );
 
-  console.log("PASS: magpie standalone usage module & 8-rule synthetic parity suite");
+  // 9. A5 parity: RETRY_WINDOW_MS, markRetries, retry-aware failure accounting & survivor deduplication
+  assert.equal(magpie.RETRY_WINDOW_MS, 600_000, "RETRY_WINDOW_MS must be 10 minutes (600_000 ms)");
+  assert.equal(failedRow.retried, false, "parseUsageRow must initialize retried to false");
+  assert.equal(failedRow.recovered, false, "parseUsageRow must initialize recovered to false");
+
+  // 9a. Exact A5 parity on SYNTHETIC_MAGPIE_USAGE_CORPUS (matching agenthub magpie_parity_tests.rs)
+  const SYNTHETIC_MAGPIE_USAGE_CORPUS = [
+    '{"t":"2026-10-15T10:00:00.000Z","agent":"claude","status":200,"served":"cloud/claude-sonnet-5[1m]","model":"ignored-model","req":"ignored-req","in":1000,"out":200,"cache_read":500,"cache_write":100,"ms":1500,"ttft_ms":250,"session":"sess-claude-1","provider":"Anthropic"}',
+    '{"t":"2026-10-15T10:00:00.000Z","agent":"claude_code","status":200,"served":"cloud/claude-sonnet-5[1m]","in":1000,"out":200,"cache_read":500,"cache_write":100,"ms":1500,"ttft_ms":250,"session":"sess-claude-1","provider":"Anthropic"}',
+    '{"t":"2026-10-15T10:01:00.000Z","agent":"claude-desktop","status":200,"model":"models/claude-opus-4-6[1M]","in":400,"out":100,"cache_read":0,"cache_write":0,"ms":900,"native_session":"sess-desktop-1","provider":"session-unknown"}',
+    '{"t":"2026-10-15T10:02:00.000Z","agent":"codex","status":200,"req":"gpt-5","in":300,"out":50,"ms":400,"ttft_ms":80}',
+    '{"t":"2026-10-15T10:03:00.000Z","agent":"gemini-cli","status":200,"served":"gemini-3.5-flash","in":250,"out":75,"session":"sess-gemini-1"}',
+    '{"t":"2026-10-15T10:04:00.000Z","agent":"agy","status":200,"served":"gemini-3.5-pro","in":200,"out":60,"session":"sess-agy-1"}',
+    '{"t":"2026-10-15T10:05:00.000Z","agent":"grok","status":200,"served":"grok-4","in":150,"out":40,"session":"sess-grok-1"}',
+    '{"t":"2026-10-15T10:06:00.000Z","agent":"opencode","status":200,"served":"glm-5","in":120,"out":30,"session":"sess-zcode-1"}',
+    '{"t":"2026-10-15T10:07:00.000Z","agent":"unknown-client","status":200,"served":"claude-haiku-4-5","in":80,"out":20,"session":"sess-fallback-1"}',
+    '{"t":"2026-10-15T10:08:00.000Z","agent":"claude-code","status":429,"err_type":"rate_limit","err":"too many requests","served":"claude-sonnet-5","in":0,"out":0,"session":"sess-retry-1"}',
+    '{"t":"2026-10-15T10:08:05.000Z","agent":"claude-code","status":200,"served":"claude-sonnet-5","in":500,"out":125,"ms":1100,"ttft_ms":180,"session":"sess-retry-1"}',
+    '{"t":"2026-10-15T10:09:00.000Z","agent":"codex","status":503,"err":"upstream_unavailable","in":0,"out":0,"session":"sess-err-1"}',
+    '{"t":"2026-10-15T10:10:00.000Z","agent":"gemini","status":500,"session":"sess-err-2"}',
+    '{"t":"2026-10-15T10:11:00.000Z","agent":"claude","status":200,"served":"claude-sonnet-5","in":999,"out":999,"rejected":true,"session":"sess-rejected"}',
+    '{"t":"2026-10-15T10:12:00.000Z","agent":"claude","status":200,"served":"claude-sonnet-5","in":999,"out":999,"handed_on":true,"session":"sess-handed-on"}',
+    "{not-valid-json}",
+    "",
+    '{"t":"not-a-timestamp","agent":"claude","status":200,"served":"claude-sonnet-5","in":100,"out":50}',
+    '{"t":"2026-10-15T10:13:00.000Z","agent":"claude","status":200,"in":100,"out":50}',
+    '{"t":"2026-10-15T10:14:00.000Z","agent":"claude","status":200,"served":"claude-sonnet-5","in":0,"out":0,"cache_read":0,"cache_write":0}',
+  ].join("\n");
+
+  const corpusParsed = magpie.parseUsageJsonl(SYNTHETIC_MAGPIE_USAGE_CORPUS);
+  assert.equal(corpusParsed.length, 13, "corpus must yield 13 raw parsed records before dedupe");
+  const corpusAgg = magpie.aggregateMagpieUsage({ gatewayRecords: corpusParsed }, { tzOffsetMinutes: 0 });
+  const corpusAcct = corpusAgg.accounts.default;
+  assert.equal(corpusAcct.calls, 12, "A5 parity: calls must be 12");
+  assert.equal(corpusAcct.failed_calls, 2, "A5 parity: failed_calls must be 2 (excluding recovered)");
+  assert.equal(corpusAcct.recovered_calls, 1, "A5 parity: recovered_calls must be 1");
+  assert.equal(corpusAcct.retried_calls, 1, "A5 parity: retried_calls must be 1");
+  assert.equal(corpusAcct.input, 3000, "A5 parity: input tokens must be 3000");
+  assert.equal(corpusAcct.output, 700, "A5 parity: output tokens must be 700");
+  assert.equal(corpusAcct.cache_read, 500, "A5 parity: cache_read tokens must be 500");
+  assert.equal(corpusAcct.cache_write, 100, "A5 parity: cache_write tokens must be 100");
+  assert.equal(corpusAcct.daily_buckets.length, 1);
+  assert.equal(corpusAcct.daily_buckets[0].failed_calls, 2);
+  assert.equal(corpusAcct.daily_buckets[0].recovered_calls, 1);
+  assert.equal(corpusAcct.daily_buckets[0].retried_calls, 1);
+
+  // 9b. Retry window boundary (<= 600_000 ms vs 600_001 ms) and non-mutation of caller inputs
+  const boundaryFailIn = magpie.parseUsageRow({
+    t: "2026-10-15T11:00:00.000Z",
+    agent: "claude",
+    status: 429,
+    err_type: "rate_limit",
+    session: "sess-win-ok",
+  });
+  const boundaryOkIn = magpie.parseUsageRow({
+    t: "2026-10-15T11:10:00.000Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 100,
+    out: 20,
+    session: "sess-win-ok",
+  });
+  const boundaryFailOut = magpie.parseUsageRow({
+    t: "2026-10-15T11:00:00.000Z",
+    agent: "claude",
+    status: 429,
+    err_type: "rate_limit",
+    session: "sess-win-miss",
+  });
+  const boundaryOkOut = magpie.parseUsageRow({
+    t: "2026-10-15T11:10:00.001Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 100,
+    out: 20,
+    session: "sess-win-miss",
+  });
+
+  // Pass newest-first to verify oldest-first ordering inside markRetries
+  const boundaryInput = [boundaryOkIn, boundaryFailIn, boundaryOkOut, boundaryFailOut];
+  const boundaryMarked = magpie.markRetries(boundaryInput);
+  assert.equal(boundaryFailIn.recovered, false, "markRetries must not mutate caller input failure");
+  assert.equal(boundaryOkIn.retried, false, "markRetries must not mutate caller input success");
+  assert.equal(boundaryMarked[0].retried, true, "exact 600_000ms gap must mark success retried");
+  assert.equal(boundaryMarked[1].recovered, true, "exact 600_000ms gap must mark failure recovered");
+  assert.equal(boundaryMarked[2].retried, false, "600_001ms gap must NOT mark success retried");
+  assert.equal(boundaryMarked[3].recovered, false, "600_001ms gap must NOT mark failure recovered");
+
+  // 9c. Multi-failure latest-only recovery
+  const multiFail1 = magpie.parseUsageRow({
+    t: "2026-10-15T12:00:00.000Z",
+    agent: "claude",
+    status: 503,
+    err_type: "upstream_unavailable",
+    session: "sess-multi",
+  });
+  const multiFail2 = magpie.parseUsageRow({
+    t: "2026-10-15T12:00:10.000Z",
+    agent: "claude",
+    status: 429,
+    err_type: "rate_limit",
+    session: "sess-multi",
+  });
+  const multiSuccess = magpie.parseUsageRow({
+    t: "2026-10-15T12:00:20.000Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 200,
+    out: 50,
+    session: "sess-multi",
+  });
+  const multiMarked = magpie.markRetries([multiFail1, multiFail2, multiSuccess]);
+  assert.equal(multiMarked[0].recovered, false, "earlier failure must remain unrecovered");
+  assert.equal(multiMarked[1].recovered, true, "latest failure before success must recover");
+  assert.equal(multiMarked[2].retried, true, "success after failures must be marked retried");
+  const multiAgg = magpie.aggregateMagpieUsage({
+    localRecords: [multiFail1, multiFail2, multiSuccess],
+  });
+  assert.equal(multiAgg.accounts.default.calls, 3);
+  assert.equal(multiAgg.accounts.default.failed_calls, 1, "earlier failure stays unrecovered");
+  assert.equal(multiAgg.accounts.default.recovered_calls, 1, "only latest failure recovers");
+  assert.equal(multiAgg.accounts.default.retried_calls, 1);
+
+  // 9d. Cross-account retry isolation & period-boundary retry classification
+  const crossAcctFail = magpie.parseUsageRow({
+    t: "2026-10-15T13:00:00.000Z",
+    agent: "claude",
+    status: 429,
+    err_type: "rate_limit",
+    session: "shared-retry-sess",
+    account: "acct_retry_a",
+  });
+  const crossAcctSuccess = magpie.parseUsageRow({
+    t: "2026-10-15T13:00:05.000Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 150,
+    out: 30,
+    session: "shared-retry-sess",
+    account: "acct_retry_b",
+  });
+  const crossAcctAgg = magpie.aggregateMagpieUsage({
+    gatewayRecords: [crossAcctFail, crossAcctSuccess],
+  });
+  assert.equal(crossAcctAgg.accounts.acct_retry_a.failed_calls, 1);
+  assert.equal(crossAcctAgg.accounts.acct_retry_a.recovered_calls, 0);
+  assert.equal(crossAcctAgg.accounts.acct_retry_b.retried_calls, 0);
+  const directCrossMarked = magpie.markRetries([crossAcctFail, crossAcctSuccess]);
+  assert.equal(directCrossMarked[0].recovered, false, "direct markRetries must isolate accounts");
+  assert.equal(directCrossMarked[1].retried, false, "direct markRetries must isolate accounts");
+
+  // Retry spanning a `today` period boundary (failure at 23:59:55Z, success at 00:00:05Z next day)
+  const periodBoundaryFail = magpie.parseUsageRow({
+    t: "2026-10-15T23:59:55.000Z",
+    agent: "claude",
+    status: 503,
+    err_type: "upstream_unavailable",
+    session: "sess-midnight",
+    account: "acct_boundary",
+  });
+  const periodBoundaryOk = magpie.parseUsageRow({
+    t: "2026-10-16T00:00:05.000Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 120,
+    out: 40,
+    session: "sess-midnight",
+    account: "acct_boundary",
+  });
+  const periodBoundaryAgg = magpie.aggregateMagpieUsage(
+    { gatewayRecords: [periodBoundaryFail, periodBoundaryOk] },
+    { period: "today", nowMs: Date.parse("2026-10-16T01:00:00.000Z"), tzOffsetMinutes: 0 },
+  );
+  assert.equal(periodBoundaryAgg.accounts.acct_boundary.calls, 1);
+  assert.equal(periodBoundaryAgg.accounts.acct_boundary.failed_calls, 0);
+  assert.equal(
+    periodBoundaryAgg.accounts.acct_boundary.retried_calls,
+    1,
+    "markRetries must run before sinceMs period filtering",
+  );
+
+  // 9e. Gateway-only survivor deduplication (default dedupeSurvivors=true vs false)
+  const gwSurv1 = magpie.parseUsageRow({
+    t: "2026-10-15T14:00:00.000Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 800,
+    out: 150,
+    cache_read: 200,
+    session: "gateway",
+    account: "acct_surv",
+  });
+  const gwSurv2Within15s = magpie.parseUsageRow({
+    t: "2026-10-15T14:00:05.000Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 800,
+    out: 150,
+    cache_read: 200,
+    session: "gateway",
+    account: "acct_surv",
+  });
+  const gwSurv3Distinct = magpie.parseUsageRow({
+    t: "2026-10-15T14:01:00.000Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 800,
+    out: 150,
+    cache_read: 200,
+    session: "gateway",
+    account: "acct_surv",
+  });
+  const gwRealSess1 = magpie.parseUsageRow({
+    t: "2026-10-15T14:00:00.000Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 900,
+    out: 160,
+    cache_read: 0,
+    session: "sess-real-surv",
+    account: "acct_surv",
+  });
+  const gwRealSess2Later = magpie.parseUsageRow({
+    t: "2026-10-15T14:05:00.000Z",
+    agent: "claude",
+    served: "claude-sonnet-4-6",
+    in: 900,
+    out: 160,
+    cache_read: 0,
+    session: "sess-real-surv",
+    account: "acct_surv",
+  });
+
+  const survDeduped = magpie.dedupeCrossSourceRecords(
+    [],
+    [gwSurv1, gwSurv2Within15s, gwSurv3Distinct, gwRealSess1, gwRealSess2Later],
+  );
+  assert.equal(
+    survDeduped.length,
+    3,
+    "gateway-only survivor dedupe must suppress within-15s and same-real-session duplicates",
+  );
+  assert.deepEqual(
+    survDeduped.map((r) => r.t),
+    [gwSurv1.t, gwSurv3Distinct.t, gwRealSess1.t],
+  );
+
+  const survDisabled = magpie.dedupeCrossSourceRecords(
+    [],
+    [gwSurv1, gwSurv2Within15s],
+    { dedupeSurvivors: false },
+  );
+  assert.equal(survDisabled.length, 2, "dedupeSurvivors: false must preserve duplicate gateway rows");
+
+  // 10. Contract-gated v1 boundary & read-only HTTP usage source loopback fixture tests
+  const httpUsageModulePath = path.join(magpieDir, "http-usage-source.mjs");
+  const adapterModulePath = path.join(magpieDir, "adapter.mjs");
+  const readmePath = path.join(magpieDir, "README.md");
+  assert.ok(fs.existsSync(httpUsageModulePath), "Missing plugins/magpie/http-usage-source.mjs");
+  assert.ok(fs.existsSync(readmePath), "Missing plugins/magpie/README.md readiness checklist");
+  const magpieRegEntry = registry.plugins.find((p) => p.id === "magpie");
+  assert.ok(
+    (magpieRegEntry?.files ?? []).some((f) => f.path === "http-usage-source.mjs"),
+    "registry.json magpie entry must include http-usage-source.mjs",
+  );
+
+  const adapterMod = await import(pathToFileURL(adapterModulePath).href);
+  const rpcHandlers = adapterMod.createRpcHandlers(adapterMod.loadMagpieConfig({}));
+  assert.deepEqual(
+    Array.from(rpcHandlers.keys()).sort(),
+    ["agenthub/models", "agenthub/probe", "initialize"],
+    "adapter.mjs must remain strictly registered on initialize, agenthub/probe, and agenthub/models",
+  );
+
+  const httpUsage = await import(pathToFileURL(httpUsageModulePath).href);
+  const syntheticSecret = "sk-synthetic-magpie-usage-token-999";
+  const observedRequests = [];
+  let redirectTargetHits = 0;
+
+  const server = http.createServer((req, res) => {
+    const urlPath = req.url || "/";
+    observedRequests.push({
+      method: req.method,
+      url: urlPath,
+      authorization: req.headers.authorization || null,
+      apiKey: req.headers["x-api-key"] || null,
+    });
+
+    if (urlPath === "/v1/usage") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          rows: [
+            {
+              t: "2026-10-15T15:00:00.000Z",
+              agent: "claude",
+              served: "cloud/claude-sonnet-4-6[1m]",
+              in: 500,
+              out: 100,
+              cache_read: 250,
+              cache_write: 50,
+              session: "sess-http-1",
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (urlPath === "/v1/quota") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          account: "acct_http",
+          provider: "anthropic",
+          plan: "pro",
+          limit: 1000,
+          used: 200,
+          reset_at: "2026-10-16T00:00:00Z",
+          unit: "requests",
+        }),
+      );
+      return;
+    }
+
+    if (urlPath === "/v1/usage-tainted-row") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          rows: [
+            {
+              t: "2026-10-15T15:00:00.000Z",
+              served: "claude-sonnet-4-6",
+              in: 100,
+              out: 20,
+              prompt: "forbidden-raw-prompt",
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (urlPath === "/v1/usage-tainted-envelope") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          rows: [],
+          authorization: "Bearer leaked-secret",
+        }),
+      );
+      return;
+    }
+
+    if (urlPath === "/v1/quota-tainted") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          account: "acct_http",
+          limit: 100,
+          api_key: "leaked-quota-secret",
+        }),
+      );
+      return;
+    }
+
+    if (urlPath === "/v1/unauth") {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: `denied for ${syntheticSecret}` }));
+      return;
+    }
+
+    if (urlPath === "/v1/forbidden") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: `forbidden for ${syntheticSecret}` }));
+      return;
+    }
+
+    if (urlPath === "/v1/redirect") {
+      res.writeHead(302, { Location: "/v1/redirect-target" });
+      res.end();
+      return;
+    }
+
+    if (urlPath === "/v1/redirect-target") {
+      redirectTargetHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ rows: [] }));
+      return;
+    }
+
+    if (urlPath === "/v1/slow") {
+      setTimeout(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ rows: [] }));
+        }
+      }, 300);
+      return;
+    }
+
+    if (urlPath === "/v1/oversized") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ rows: [{ t: "2026-10-15T15:00:00.000Z", pad: "x".repeat(4096) }] }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseOrigin = `http://127.0.0.1:${port}`;
+
+  try {
+    // 10a. Healthy JSON usage + quota fetch with matching credentialOrigin
+    const healthyRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/usage`,
+      quotaUrl: `${baseOrigin}/v1/quota`,
+      credentialOrigin: baseOrigin,
+      authToken: syntheticSecret,
+      account: "acct_http",
+    });
+    assert.equal(healthyRes.status, "ok");
+    assert.equal(healthyRes.degraded, false);
+    assert.equal(healthyRes.availability, "online");
+    assert.equal(healthyRes.credentials_stripped, false);
+    assert.equal(healthyRes.records.length, 1);
+    assert.equal(healthyRes.records[0].model, "claude-sonnet-4-6");
+    assert.equal(healthyRes.records[0].input, 500);
+    assert.equal(healthyRes.records[0].retried, false);
+    assert.equal(healthyRes.records[0].recovered, false);
+    assert.equal(healthyRes.quota.status, "ok");
+    assert.equal(healthyRes.quota.remaining, 800);
+    assert.equal(observedRequests[0].method, "GET");
+    assert.equal(observedRequests[0].authorization, `Bearer ${syntheticSecret}`);
+    assert.equal(observedRequests[0].apiKey, syntheticSecret);
+
+    // 10b. Forbidden-field rejection on row, envelope, and quota
+    await assert.rejects(
+      () => httpUsage.readMagpieHttpUsageSource({ usageUrl: `${baseOrigin}/v1/usage-tainted-row` }),
+      (err) =>
+        err instanceof magpie.SanitizationError &&
+        err.forbiddenFields.some((field) => field === "prompt" || field.endsWith(".prompt")),
+      "HTTP usage reader must reject forbidden fields inside rows",
+    );
+    await assert.rejects(
+      () =>
+        httpUsage.readMagpieHttpUsageSource({
+          usageUrl: `${baseOrigin}/v1/usage-tainted-envelope`,
+        }),
+      (err) =>
+        err instanceof magpie.SanitizationError && err.forbiddenFields.includes("authorization"),
+      "HTTP usage reader must reject forbidden fields on top-level envelope",
+    );
+    await assert.rejects(
+      () =>
+        httpUsage.readMagpieHttpUsageSource({
+          usageUrl: `${baseOrigin}/v1/usage`,
+          quotaUrl: `${baseOrigin}/v1/quota-tainted`,
+        }),
+      (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes("api_key"),
+      "HTTP usage reader must reject forbidden fields inside quota payload",
+    );
+
+    // 10c. HTTP 401 & 403 fail-closed degradation with zero secret/URL leakage
+    const unauthRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/unauth`,
+      credentialOrigin: baseOrigin,
+      authToken: syntheticSecret,
+      account: "acct_unauth",
+    });
+    assert.equal(unauthRes.status, "degraded");
+    assert.equal(unauthRes.degraded, true);
+    assert.equal(unauthRes.availability, "unknown");
+    assert.equal(unauthRes.error_code, "HTTP_UNAUTHORIZED");
+    assert.equal(unauthRes.reason, magpie.ALLOWED_SOURCE_ERROR_SUMMARIES.HTTP_UNAUTHORIZED);
+    assert.deepEqual(unauthRes.records, []);
+    assert.equal(unauthRes.quota.status, "degraded");
+    assert.equal(
+      JSON.stringify(unauthRes).includes(syntheticSecret) ||
+        JSON.stringify(unauthRes).includes(baseOrigin),
+      false,
+      "degraded 401 response must not leak token or URL",
+    );
+
+    const forbiddenRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/forbidden`,
+      credentialOrigin: baseOrigin,
+      authToken: syntheticSecret,
+      account: "acct_forbidden",
+    });
+    assert.equal(forbiddenRes.status, "degraded");
+    assert.equal(forbiddenRes.error_code, "HTTP_FORBIDDEN");
+    assert.equal(forbiddenRes.reason, magpie.ALLOWED_SOURCE_ERROR_SUMMARIES.HTTP_FORBIDDEN);
+    assert.equal(JSON.stringify(forbiddenRes).includes(syntheticSecret), false);
+
+    // 10d. Timeout degradation
+    const timeoutRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/slow`,
+      timeoutMs: 60,
+      account: "acct_timeout",
+    });
+    assert.equal(timeoutRes.status, "degraded");
+    assert.equal(timeoutRes.error_code, "ETIMEDOUT");
+    assert.equal(timeoutRes.reason, magpie.ALLOWED_SOURCE_ERROR_SUMMARIES.ETIMEDOUT);
+
+    // 10e. Redirect rejection (must never follow redirect target)
+    const redirectRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/redirect`,
+      account: "acct_redirect",
+    });
+    assert.equal(redirectRes.status, "degraded");
+    assert.equal(redirectRes.error_code, "REDIRECT_REJECTED");
+    assert.equal(redirectRes.reason, magpie.ALLOWED_SOURCE_ERROR_SUMMARIES.REDIRECT_REJECTED);
+    assert.equal(redirectTargetHits, 0, "HTTP usage reader must never follow 3xx redirects");
+
+    // 10f. Response byte cap enforcement
+    const oversizedRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/oversized`,
+      maxBodyBytes: 1024,
+      account: "acct_oversized",
+    });
+    assert.equal(oversizedRes.status, "degraded");
+    assert.equal(oversizedRes.error_code, "RESPONSE_TOO_LARGE");
+
+    // 10g. Cross-origin credential stripping & invalid explicit credentialOrigin fail-closed
+    const beforeCrossCount = observedRequests.length;
+    const crossOriginRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/usage`,
+      credentialOrigin: "http://127.0.0.1:1",
+      authToken: syntheticSecret,
+      account: "acct_cross_origin",
+    });
+    assert.equal(crossOriginRes.status, "ok");
+    assert.equal(crossOriginRes.credentials_stripped, true);
+    const crossReq = observedRequests[beforeCrossCount];
+    assert.equal(crossReq.authorization, null, "cross-origin request must strip Authorization");
+    assert.equal(crossReq.apiKey, null, "cross-origin request must strip x-api-key");
+
+    const beforeInvalidCredCount = observedRequests.length;
+    const invalidCredOriginRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/usage`,
+      credentialOrigin: "not-a-valid-origin",
+      authToken: syntheticSecret,
+      account: "acct_invalid_cred",
+    });
+    assert.equal(invalidCredOriginRes.status, "degraded");
+    assert.equal(invalidCredOriginRes.error_code, "INVALID_SOURCE");
+    assert.equal(
+      observedRequests.length,
+      beforeInvalidCredCount,
+      "invalid explicit credentialOrigin must fail closed before issuing any HTTP request",
+    );
+
+    // 10h. Cleartext public WAN URL rejected before network I/O
+    const insecureRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: "http://example.com/v1/usage",
+      account: "acct_insecure",
+    });
+    assert.equal(insecureRes.status, "degraded");
+    assert.equal(insecureRes.error_code, "INVALID_SOURCE");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  console.log("PASS: magpie standalone usage module, A5 parity & read-only HTTP usage reader suite");
 }

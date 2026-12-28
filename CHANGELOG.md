@@ -4,6 +4,7 @@
 
 ### Added & Changed
 
+- `magpie`: add A5 retry recovery (`RETRY_WINDOW_MS`, `markRetries`), retry-aware `failed_calls` / `recovered_calls` / `retried_calls` accounting, and default-on gateway survivor deduplication (`dedupeSurvivors: true`) in `plugins/magpie/usage.mjs`; add contract-independent read-only HTTP usage/quota reader `plugins/magpie/http-usage-source.mjs` and A1/A5 readiness checklist `plugins/magpie/README.md` while keeping `adapter.mjs` and `plugin.json` strictly on the merged v1 contract; expand `scripts/validate-magpie-usage.mjs` with A5 parity corpus and loopback HTTP fixture tests.
 - `kimi_cli`: verify the timeout cancellation log after the next prompt completes instead of reading the fixture's JSON file during an in-progress write.
 
 - `cline_cli`: cap probe and RPC timeouts, force-stop probes and stalled control processes even when they ignore SIGTERM, and retry with a fresh process. Bound stderr diagnostics to 4 KiB and report categories, not raw stderr. A prompt timeout sends a native-session cancellation request.
