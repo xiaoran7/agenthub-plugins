@@ -1169,6 +1169,373 @@ setInterval(() => {}, 1000);
   await adapterExit8;
   assert.throws(() => process.kill(permScopePid, 0), { code: "ESRCH" });
 
+  // 4h. Async discovery/history caching, selective invalidation, symlink rejection, EIO recovery & concurrent RPC
+  const {
+    discoverSessions: ohDiscoverSessions,
+    loadHistory: ohLoadHistory,
+  } = await import(pathToFileURL(path.join(ohPluginDir, "support.mjs")).href);
+
+  const ohCacheRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-oh-cache-"));
+  const ohOtherRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-oh-other-"));
+  const ohOutsideCanaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-oh-canary-"));
+  const prevOhPersistDir = process.env.OPENHANDS_PERSISTENCE_DIR;
+  const prevOhBinary = process.env.OPENHANDS_BINARY;
+  const origReadFile = fs.promises.readFile;
+
+  try {
+    const conv1Uuid = "11111111-aaaa-4bbb-8ccc-111111111111";
+    const conv2Uuid = "22222222-aaaa-4bbb-8ccc-222222222222";
+    const convRetryUuid = "33333333-aaaa-4bbb-8ccc-333333333333";
+
+    const conv1Dir = path.join(ohCacheRoot, "conversations", conv1Uuid);
+    const conv1Events = path.join(conv1Dir, "events");
+    const conv2Dir = path.join(ohCacheRoot, "conversations", conv2Uuid);
+    const conv2Events = path.join(conv2Dir, "events");
+    fs.mkdirSync(conv1Events, { recursive: true });
+    fs.mkdirSync(conv2Events, { recursive: true });
+
+    const conv1Meta = path.join(conv1Dir, "base_state.json");
+    const conv1Ev1 = path.join(conv1Events, "event-00001.json");
+    const conv1Ev2 = path.join(conv1Events, "event-00002.json");
+    const conv2Meta = path.join(conv2Dir, "base_state.json");
+    const conv2Ev1 = path.join(conv2Events, "event-00001.json");
+    const conv2Ev2 = path.join(conv2Events, "event-00002.json");
+
+    fs.writeFileSync(
+      conv1Meta,
+      JSON.stringify({ workspace: { working_dir: "/workspace/oh-one" }, agent: { llm: { model: "claude-sonnet-4-5" } } }),
+    );
+    fs.writeFileSync(
+      conv1Ev1,
+      JSON.stringify({
+        kind: "MessageEvent",
+        source: "user",
+        timestamp: "2026-12-26T10:00:00Z",
+        llm_message: { role: "user", content: "Conv1 Prompt V1" },
+      }),
+    );
+    fs.writeFileSync(
+      conv1Ev2,
+      JSON.stringify({
+        kind: "MessageEvent",
+        source: "agent",
+        timestamp: "2026-12-26T10:00:05Z",
+        llm_message: { role: "assistant", content: "Conv1 Reply V1" },
+      }),
+    );
+    fs.writeFileSync(
+      conv2Meta,
+      JSON.stringify({ workspace: { working_dir: "/workspace/oh-two" }, agent: { llm: { model: "gpt-5-codex" } } }),
+    );
+    fs.writeFileSync(
+      conv2Ev1,
+      JSON.stringify({
+        kind: "MessageEvent",
+        source: "user",
+        timestamp: "2026-12-26T09:00:00Z",
+        llm_message: { role: "user", content: "Conv2 Prompt V1" },
+      }),
+    );
+    fs.writeFileSync(
+      conv2Ev2,
+      JSON.stringify({
+        kind: "MessageEvent",
+        source: "agent",
+        timestamp: "2026-12-26T09:00:05Z",
+        llm_message: { role: "assistant", content: "Conv2 Reply V1" },
+      }),
+    );
+
+    const baselineTime = new Date("2026-12-26T10:00:00Z");
+    for (const f of [conv1Meta, conv1Ev1, conv1Ev2, conv2Meta, conv2Ev1, conv2Ev2]) {
+      fs.utimesSync(f, baselineTime, baselineTime);
+    }
+
+    const realConv1Meta = fs.realpathSync(conv1Meta);
+    const realConv1Ev1 = fs.realpathSync(conv1Ev1);
+    const realConv1Ev2 = fs.realpathSync(conv1Ev2);
+    const realConv2Meta = fs.realpathSync(conv2Meta);
+    const realConv2Ev1 = fs.realpathSync(conv2Ev1);
+    const realConv2Ev2 = fs.realpathSync(conv2Ev2);
+
+    const readCounts = new Map();
+    const failOncePaths = new Set();
+    fs.promises.readFile = async function patchedOhReadFile(filePath, ...rest) {
+      const key = String(filePath);
+      readCounts.set(key, (readCounts.get(key) || 0) + 1);
+      if (failOncePaths.has(key)) {
+        failOncePaths.delete(key);
+        const err = new Error("transient openhands read failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origReadFile.call(this, filePath, ...rest);
+    };
+
+    process.env.OPENHANDS_PERSISTENCE_DIR = ohCacheRoot;
+    process.env.OPENHANDS_BINARY = path.join(tmpHome, "does-not-exist-openhands");
+
+    // Cold discover reads every metadata and event file once
+    const discCold = await ohDiscoverSessions();
+    assert.equal(discCold.length, 2);
+    assert.equal(discCold[0].id, `openhands_${conv1Uuid}`);
+    assert.equal(discCold[0].title, "Conv1 Prompt V1");
+    assert.equal(discCold[0].model, "claude-sonnet-4-5");
+    assert.equal(discCold[1].id, `openhands_${conv2Uuid}`);
+    assert.equal(discCold[1].title, "Conv2 Prompt V1");
+    for (const p of [realConv1Meta, realConv1Ev1, realConv1Ev2, realConv2Meta, realConv2Ev1, realConv2Ev2]) {
+      assert.equal(readCounts.get(p), 1, `Expected 1 cold read for ${p}`);
+    }
+
+    // Warm discover hits summary cache with 0 additional readFile calls
+    const discWarm = await ohDiscoverSessions();
+    assert.equal(discWarm.length, 2);
+    assert.equal(discWarm[0].title, "Conv1 Prompt V1");
+    for (const p of [realConv1Meta, realConv1Ev1, realConv1Ev2, realConv2Meta, realConv2Ev1, realConv2Ev2]) {
+      assert.equal(readCounts.get(p), 1, `Expected 0 extra warm reads for ${p}`);
+    }
+
+    // Warm loadHistory hits eventRecordCache with 0 additional readFile calls
+    const histWarm = await ohLoadHistory(`openhands_${conv1Uuid}`);
+    assert.deepEqual(histWarm, [
+      { id: "oh_hist_1", type: "userMessage", text: "Conv1 Prompt V1" },
+      { id: "oh_hist_2", type: "agentMessage", text: "Conv1 Reply V1" },
+    ]);
+    assert.equal(readCounts.get(realConv1Ev1), 1);
+    assert.equal(readCounts.get(realConv1Ev2), 1);
+
+    // Editing conv1Ev1 in-place invalidates ONLY conv1Ev1 (and conv1 summary), leaving untouched files cached
+    fs.writeFileSync(
+      conv1Ev1,
+      JSON.stringify({
+        kind: "MessageEvent",
+        source: "user",
+        timestamp: "2026-12-26T10:10:00Z",
+        llm_message: { role: "user", content: "Conv1 Prompt V2 Updated" },
+      }),
+    );
+    const discAfterEvEdit = await ohDiscoverSessions();
+    assert.equal(discAfterEvEdit.find((s) => s.id === `openhands_${conv1Uuid}`)?.title, "Conv1 Prompt V2 Updated");
+    assert.equal(readCounts.get(realConv1Ev1), 2);
+    assert.equal(readCounts.get(realConv1Ev2), 1);
+    assert.equal(readCounts.get(realConv1Meta), 1);
+    assert.equal(readCounts.get(realConv2Meta), 1);
+    assert.equal(readCounts.get(realConv2Ev1), 1);
+    assert.equal(readCounts.get(realConv2Ev2), 1);
+
+    const histAfterEvEdit = await ohLoadHistory(`openhands_${conv1Uuid}`);
+    assert.equal(histAfterEvEdit[0]?.text, "Conv1 Prompt V2 Updated");
+    assert.equal(readCounts.get(realConv1Ev1), 2);
+    assert.equal(readCounts.get(realConv1Ev2), 1);
+
+    // Editing conv1Meta invalidates ONLY conv1Meta
+    fs.writeFileSync(
+      conv1Meta,
+      JSON.stringify({ workspace: { working_dir: "/workspace/oh-one-v2" }, agent: { llm: { model: "claude-opus-4-5" } } }),
+    );
+    const discAfterMetaEdit = await ohDiscoverSessions();
+    const conv1AfterMeta = discAfterMetaEdit.find((s) => s.id === `openhands_${conv1Uuid}`);
+    assert.equal(conv1AfterMeta?.model, "claude-opus-4-5");
+    assert.equal(conv1AfterMeta?.cwd, "/workspace/oh-one-v2");
+    assert.equal(readCounts.get(realConv1Meta), 2);
+    assert.equal(readCounts.get(realConv1Ev1), 2);
+    assert.equal(readCounts.get(realConv1Ev2), 1);
+    assert.equal(readCounts.get(realConv2Meta), 1);
+
+    // Deleting conv1Ev2 updates history and summary without re-reading conv1Ev1
+    fs.unlinkSync(conv1Ev2);
+    const discAfterEvDel = await ohDiscoverSessions();
+    assert.equal(discAfterEvDel.find((s) => s.id === `openhands_${conv1Uuid}`)?.title, "Conv1 Prompt V2 Updated");
+    assert.equal(readCounts.get(realConv1Ev1), 2);
+    const histAfterEvDel = await ohLoadHistory(`openhands_${conv1Uuid}`);
+    assert.deepEqual(histAfterEvDel, [
+      { id: "oh_hist_1", type: "userMessage", text: "Conv1 Prompt V2 Updated" },
+    ]);
+
+    // Switching OPENHANDS_PERSISTENCE_DIR to a directory with no conversations clears caches and isolates history
+    process.env.OPENHANDS_PERSISTENCE_DIR = ohOtherRoot;
+    assert.deepEqual(await ohDiscoverSessions(), []);
+    assert.deepEqual(await ohLoadHistory(`openhands_${conv1Uuid}`), []);
+
+    // Switching back re-populates from disk (proving caches were cleared) and then hits cache again
+    process.env.OPENHANDS_PERSISTENCE_DIR = ohCacheRoot;
+    const discAfterSwitchBack = await ohDiscoverSessions();
+    assert.equal(discAfterSwitchBack.length, 2);
+    assert.equal(readCounts.get(realConv1Ev1), 3);
+    const discWarmAfterSwitchBack = await ohDiscoverSessions();
+    assert.equal(discWarmAfterSwitchBack.length, 2);
+    assert.equal(readCounts.get(realConv1Ev1), 3);
+
+    // Live symlink replacement rejection for cached event file, events directory, and conversation directory
+    const outsideEvFile = path.join(ohOutsideCanaryRoot, "canary-event.json");
+    const outsideEventsDir = path.join(ohOutsideCanaryRoot, "canary-events");
+    const outsideConvCanary = path.join(ohOutsideCanaryRoot, "canary-conv");
+    fs.mkdirSync(outsideEventsDir, { recursive: true });
+    fs.mkdirSync(path.join(outsideConvCanary, "events"), { recursive: true });
+    fs.writeFileSync(
+      outsideEvFile,
+      JSON.stringify({ kind: "MessageEvent", source: "user", llm_message: { role: "user", content: "CANARY_FILE_SYMLINK" } }),
+    );
+    fs.writeFileSync(
+      path.join(outsideEventsDir, "event-00001.json"),
+      JSON.stringify({ kind: "MessageEvent", source: "user", llm_message: { role: "user", content: "CANARY_EVENTS_DIR_SYMLINK" } }),
+    );
+    fs.writeFileSync(
+      path.join(outsideConvCanary, "events", "event-00001.json"),
+      JSON.stringify({ kind: "MessageEvent", source: "user", llm_message: { role: "user", content: "CANARY_CONV_DIR_SYMLINK" } }),
+    );
+
+    let symSupported = false;
+    try {
+      fs.unlinkSync(conv2Ev1);
+      fs.symlinkSync(outsideEvFile, conv2Ev1);
+      symSupported = true;
+    } catch {
+      // Symlinks may require elevated privileges on Windows
+    }
+
+    if (symSupported) {
+      const discAfterEvSym = await ohDiscoverSessions();
+      assert.ok(!JSON.stringify(discAfterEvSym).includes("CANARY_FILE_SYMLINK"));
+      const histAfterEvSym = await ohLoadHistory(`openhands_${conv2Uuid}`);
+      assert.ok(!JSON.stringify(histAfterEvSym).includes("CANARY_FILE_SYMLINK"));
+
+      // Replace cached events dir with symlink
+      fs.rmSync(conv2Events, { recursive: true, force: true });
+      fs.symlinkSync(outsideEventsDir, conv2Events, "dir");
+      const discAfterEventsDirSym = await ohDiscoverSessions();
+      assert.ok(!JSON.stringify(discAfterEventsDirSym).includes("CANARY_EVENTS_DIR_SYMLINK"));
+      assert.deepEqual(await ohLoadHistory(`openhands_${conv2Uuid}`), []);
+
+      // Replace cached conversation dir with symlink
+      fs.rmSync(conv2Dir, { recursive: true, force: true });
+      fs.symlinkSync(outsideConvCanary, conv2Dir, "dir");
+      const discAfterConvSym = await ohDiscoverSessions();
+      assert.equal(discAfterConvSym.some((s) => s.id === `openhands_${conv2Uuid}`), false);
+      await assert.rejects(
+        () => ohLoadHistory(`openhands_${conv2Uuid}`),
+        (err) => err && err.code === -32602,
+      );
+    }
+
+    // Transient EIO during discoverSessions must not poison event, metadata, or summary caches
+    const convRetryDir = path.join(ohCacheRoot, "conversations", convRetryUuid);
+    const convRetryEvents = path.join(convRetryDir, "events");
+    fs.mkdirSync(convRetryEvents, { recursive: true });
+    const convRetryMeta = path.join(convRetryDir, "base_state.json");
+    const convRetryEv1 = path.join(convRetryEvents, "event-00001.json");
+    fs.writeFileSync(
+      convRetryMeta,
+      JSON.stringify({ workspace: { working_dir: "/workspace/oh-retry" }, agent: { llm: { model: "retry-model-1" } } }),
+    );
+    fs.writeFileSync(
+      convRetryEv1,
+      JSON.stringify({
+        kind: "MessageEvent",
+        source: "user",
+        timestamp: "2026-12-26T12:00:00Z",
+        llm_message: { role: "user", content: "Recovered OpenHands Title" },
+      }),
+    );
+    const realRetryMeta = fs.realpathSync(convRetryMeta);
+    const realRetryEv1 = fs.realpathSync(convRetryEv1);
+    readCounts.clear();
+    failOncePaths.add(realRetryMeta);
+    failOncePaths.add(realRetryEv1);
+
+    const discEio = await ohDiscoverSessions();
+    const retryEioEntry = discEio.find((s) => s.id === `openhands_${convRetryUuid}`);
+    assert.ok(retryEioEntry, "Conversation directory should still be listed on transient file EIO");
+    assert.equal(retryEioEntry.title, null);
+    assert.equal(readCounts.get(realRetryMeta), 1);
+    assert.equal(readCounts.get(realRetryEv1), 1);
+
+    // Next discover retries both files and recovers full metadata and title
+    const discRecovered = await ohDiscoverSessions();
+    const retryRecovered = discRecovered.find((s) => s.id === `openhands_${convRetryUuid}`);
+    assert.equal(retryRecovered?.title, "Recovered OpenHands Title");
+    assert.equal(retryRecovered?.model, "retry-model-1");
+    assert.equal(retryRecovered?.cwd, "/workspace/oh-retry");
+    assert.equal(readCounts.get(realRetryMeta), 2);
+    assert.equal(readCounts.get(realRetryEv1), 2);
+
+    // Subsequent discover hits cache with 0 additional reads
+    const discCachedAfterEio = await ohDiscoverSessions();
+    assert.equal(discCachedAfterEio.find((s) => s.id === `openhands_${convRetryUuid}`)?.title, "Recovered OpenHands Title");
+    assert.equal(readCounts.get(realRetryMeta), 2);
+    assert.equal(readCounts.get(realRetryEv1), 2);
+  } finally {
+    fs.promises.readFile = origReadFile;
+    if (prevOhPersistDir === undefined) delete process.env.OPENHANDS_PERSISTENCE_DIR;
+    else process.env.OPENHANDS_PERSISTENCE_DIR = prevOhPersistDir;
+    if (prevOhBinary === undefined) delete process.env.OPENHANDS_BINARY;
+    else process.env.OPENHANDS_BINARY = prevOhBinary;
+    fs.rmSync(ohCacheRoot, { recursive: true, force: true });
+    fs.rmSync(ohOtherRoot, { recursive: true, force: true });
+    fs.rmSync(ohOutsideCanaryRoot, { recursive: true, force: true });
+  }
+
+  // Concurrent RPC responsiveness: agenthub/models must not stall behind a multi-conversation cold agenthub/discover
+  const ohConcRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-oh-conc-"));
+  try {
+    fs.writeFileSync(
+      path.join(ohConcRoot, "agent_settings.json"),
+      JSON.stringify({ llm: { model: "claude-sonnet-4-5" } }),
+    );
+    const pad = "x".repeat(2000);
+    for (let c = 0; c < 40; c += 1) {
+      const uuid = `44444444-5555-4666-8777-${String(c).padStart(12, "0")}`;
+      const evDir = path.join(ohConcRoot, "conversations", uuid, "events");
+      fs.mkdirSync(evDir, { recursive: true });
+      for (let e = 0; e < 30; e += 1) {
+        fs.writeFileSync(
+          path.join(evDir, `event-${String(e).padStart(5, "0")}.json`),
+          JSON.stringify({
+            kind: "MessageEvent",
+            source: e % 2 === 0 ? "user" : "agent",
+            timestamp: "2026-12-26T10:00:00Z",
+            llm_message: { role: e % 2 === 0 ? "user" : "assistant", content: `conv ${c} ev ${e} ${pad}` },
+          }),
+        );
+      }
+    }
+
+    const ohConcSession = startAdapterSession(ohPluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PATH: "",
+      OPENHANDS_BINARY: path.join(tmpHome, "does-not-exist-openhands"),
+      OPENHANDS_PERSISTENCE_DIR: ohConcRoot,
+    });
+    try {
+      await ohConcSession.rpc("initialize", { protocolVersion: 1 });
+      const completionOrder = [];
+      const discP = ohConcSession.rpc("agenthub/discover", {}).then((res) => {
+        completionOrder.push("discover");
+        return res;
+      });
+      const modelsP = ohConcSession.rpc("agenthub/models", {}).then((res) => {
+        completionOrder.push("models");
+        return res;
+      });
+      const [concDisc, concModels] = await Promise.all([discP, modelsP]);
+      assert.equal(concDisc.sessions.length, 40);
+      assert.deepEqual(
+        concModels.models.map((m) => m.id),
+        ["claude-sonnet-4-5"],
+      );
+      assert.equal(
+        completionOrder[0],
+        "models",
+        `Expected concurrent agenthub/models to complete before cold discover, got order: ${completionOrder.join(" -> ")}`,
+      );
+    } finally {
+      ohConcSession.close();
+    }
+  } finally {
+    fs.rmSync(ohConcRoot, { recursive: true, force: true });
+  }
+
   console.log("PASS: openhands ACP plugin fixture, path-mapping, streaming, cancel, concurrent init, diagnostics, timeouts & cleanup tests");
 }
 
