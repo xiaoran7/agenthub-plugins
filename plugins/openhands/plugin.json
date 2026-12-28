@@ -3,7 +3,7 @@
   "id": "openhands",
   "name": "OpenHands",
   "display_name": "OpenHands CLI",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "OpenHands CLI ACP 适配插件，支持本地会话发现、历史读取、双向路径映射、确定性进程清理与原生 openhands acp 协议代理",
   "author": "Tanner",
