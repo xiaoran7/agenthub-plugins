@@ -158,9 +158,7 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
     const jsTarget = parseNpmCmdTarget(bin);
     if (!jsTarget) {
-      throw new Error(
-        `Unable to resolve JavaScript entrypoint from Windows shim: ${bin}`,
-      );
+      throw new Error("Unable to resolve JavaScript entrypoint from Qoder CLI Windows shim.");
     }
     return {
       command: process.execPath,
@@ -270,6 +268,11 @@ function readJsonSafe(filePath) {
   }
 }
 
+function qoderVersion(value) {
+  const line = String(value ?? "").trim().split(/\r?\n/, 1)[0].trim();
+  return /^(?:qoder(?:\s?cli)?\s+)?v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/i.test(line) ? line.slice(0, 80) : null;
+}
+
 function readOfflinePackageVersion(bin, platform = process.platform) {
   try {
     const resolvedBin =
@@ -280,9 +283,7 @@ function readOfflinePackageVersion(bin, platform = process.platform) {
     let dir = path.dirname(resolvedBin);
     for (let depth = 0; depth < 3; depth += 1) {
       const pkg = readJsonSafe(path.join(dir, "package.json"));
-      if (pkg && typeof pkg.version === "string" && pkg.version.trim()) {
-        return pkg.version.trim().slice(0, 80);
-      }
+      if (pkg) return pkg.name === "@qoder-ai/qodercli" ? qoderVersion(pkg.version) : null;
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
@@ -312,26 +313,15 @@ function classifyProbeSpawnError(err, timeoutMs) {
 
 export function probeQoderBinary(bin, env = process.env, platform = process.platform) {
   const probeTimeoutMs = resolveTimeoutMs("QODER_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS, env);
+  const failure = (error) => ({ available: false, binary_path: null, version: null, error });
   if (platform !== "win32" && !isExecutableFile(bin, platform)) {
-    return {
-      available: false,
-      binary_path: bin,
-      version: null,
-      error:
-        "Qoder CLI version probe failed (permission error: EACCES). Ensure the binary is executable (for example, chmod +x) or update QODER_BINARY.",
-    };
+    return failure(classifyProbeSpawnError({ code: "EACCES" }, probeTimeoutMs));
   }
   let spec;
   try {
     spec = resolveSpawnSpec(bin, ["--version"], platform);
   } catch {
-    return {
-      available: false,
-      binary_path: bin,
-      version: null,
-      error:
-        "Qoder CLI version probe failed (invalid executable specification). Verify that QODER_BINARY points to a valid executable.",
-    };
+    return failure("Qoder CLI version probe failed (invalid executable specification). Verify QODER_BINARY.");
   }
 
   const offline = readOfflinePackageVersion(bin, platform);
@@ -351,39 +341,17 @@ export function probeQoderBinary(bin, env = process.env, platform = process.plat
     maxBuffer: 1024 * 1024,
     ...spec.options,
   });
-  if (out.error) {
-    return {
-      available: false,
-      binary_path: bin,
-      version: null,
-      error: classifyProbeSpawnError(out.error, probeTimeoutMs),
-    };
-  }
-  if (out.signal) {
+  if (out.error) return failure(classifyProbeSpawnError(out.error, probeTimeoutMs));
+  if (out.signal || out.status !== 0) {
     const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
     const { category, hint } = classifyChildExitDiagnostics(out.status, out.signal, stderrText);
-    return {
-      available: false,
-      binary_path: bin,
-      version: null,
-      error: `Qoder CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
-    };
+    const status = out.signal ? `terminated by signal ${out.signal}` : `exited with code ${out.status ?? "unknown"}`;
+    return failure(`Qoder CLI version probe ${status} (${category}). ${hint}`);
   }
-  if (out.status !== 0) {
-    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
-    const { category, hint } = classifyChildExitDiagnostics(out.status, null, stderrText);
-    return {
-      available: false,
-      binary_path: bin,
-      version: null,
-      error: `Qoder CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
-    };
-  }
-  const line = (out.stdout || "").trim().split(/\r?\n/)[0] || "";
   return {
     available: true,
     binary_path: bin,
-    version: line.trim().slice(0, 80) || null,
+    version: qoderVersion(out.stdout),
     error: null,
   };
 }
@@ -888,6 +856,7 @@ function unregisterPromptTurn(nativeId, turn) {
   turns.delete(turn);
   if (turns.size === 0) {
     activePromptTurns.delete(nativeId);
+    clearPendingPermissionsForSession(nativeId);
   }
 }
 
@@ -1002,14 +971,14 @@ function forceKillChild(proc) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   try {
     if (process.platform === "win32" && proc.pid) {
-      spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+      const result = spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
         timeout: 2000,
       });
-    } else {
-      proc.kill("SIGKILL");
+      if (result.status === 0) return;
     }
+    proc.kill("SIGKILL");
   } catch {
     // ignore
   }
@@ -1040,13 +1009,10 @@ function resetChildState(proc, reason) {
 }
 
 function ensureQoderChild() {
-  if (
-    childProc &&
-    !childProc.killed &&
-    childProc.exitCode === null &&
-    childProc.signalCode === null
-  ) {
-    return childProc;
+  if (isChildWritable(childProc)) return childProc;
+  if (childProc) {
+    forceKillChild(childProc);
+    resetChildState(childProc, "Qoder CLI input closed. Retry the request.");
   }
   const { binary: bin, error: inspectError } = inspectQoderBinary();
   if (!bin) {
@@ -1129,7 +1095,9 @@ function ensureQoderChild() {
   return proc;
 }
 
-function childRequestOnProc(proc, method, params) {
+function childRequest(method, params) {
+  const proc = childProc;
+  if (!isChildWritable(proc)) throw new Error("Qoder CLI input closed. Retry the request.");
   const id = childNextId++;
   const timeoutMs =
     method === "session/prompt"
@@ -1143,21 +1111,9 @@ function childRequestOnProc(proc, method, params) {
       const timeoutMsg = `Qoder CLI ACP request '${method}' timed out after ${formatDuration(timeoutMs)}. Run 'qodercli --acp' locally to verify the CLI is responsive.`;
       if (method === "session/prompt") {
         const nativeSessionId = typeof params?.sessionId === "string" ? params.sessionId : "";
-        if (nativeSessionId) {
+        if (childProc === proc && nativeSessionId) {
           clearPendingPermissionsForSession(nativeSessionId);
-          if (childProc === proc && isChildWritable(proc)) {
-            try {
-              proc.stdin.write(
-                JSON.stringify({
-                  jsonrpc: "2.0",
-                  method: "session/cancel",
-                  params: { sessionId: nativeSessionId },
-                }) + "\n",
-              );
-            } catch {
-              // ignore write errors during teardown
-            }
-          }
+          sendChildCancel({ sessionId: nativeSessionId });
         }
       } else {
         forceKillChild(proc);
@@ -1169,42 +1125,44 @@ function childRequestOnProc(proc, method, params) {
     childPending.set(String(id), { resolve, reject, timer, proc });
     try {
       proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    } catch (err) {
+    } catch {
       childPending.delete(String(id));
       clearTimeout(timer);
-      reject(
-        new Error(
-          `Failed to send '${method}' request to Qoder CLI ACP: ${err instanceof Error ? err.message : String(err)}. Retry or restart the session.`,
-        ),
-      );
+      reject(new Error(`Failed to send '${method}' request to Qoder CLI ACP. Retry or restart the session.`));
     }
   });
 }
 
-function childRequest(method, params) {
-  const proc = ensureQoderChild();
-  return childRequestOnProc(proc, method, params);
+function sendChildCancel(params) {
+  if (!isChildWritable(childProc)) return;
+  try {
+    childProc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params }) + "\n");
+  } catch {}
 }
 
 async function ensureChildInit() {
   const proc = ensureQoderChild();
   if (childInitialized && childProc === proc) return;
   if (!childInitPromise) {
-    childInitPromise = childRequestOnProc(proc, "initialize", {
+    childInitPromise = childRequest("initialize", {
       // Upstream @qoder-ai/qodercli@1.2.6 validates protocolVersion as integer (0..65535).
       protocolVersion: 1,
       clientInfo: { name: "AgentHub", version: "2.8.0" },
       clientCapabilities: {},
     })
-      .then(() => {
+      .then((init) => {
         if (childProc !== proc) {
           throw new Error("Qoder CLI ACP process was replaced during initialization. Retry the request.");
+        }
+        if (init?.protocolVersion !== 1) {
+          throw new Error("Qoder CLI did not negotiate ACP protocol version 1.");
         }
         childInitialized = true;
       })
       .catch((err) => {
         if (childProc === proc) {
-          childInitPromise = null;
+          forceKillChild(proc);
+          resetChildState(proc, err.message);
         }
         throw err;
       });
@@ -1276,11 +1234,11 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid sessionId");
           break;
         }
-        await ensureChildInit();
         const cwd =
           (typeof params?.cwd === "string" && params.cwd.trim()) ||
           (await findSessionCwd(nativeId)) ||
           ".";
+        await ensureChildInit();
         const nextParams = {
           ...params,
           sessionId: nativeId,
@@ -1364,15 +1322,8 @@ if (isMain) {
       }
       clearPendingPermissionsForSession(nativeId);
       const { hadActiveTurns, hasDispatchedTurn } = cancelPromptTurns(nativeId);
-      if ((!hadActiveTurns || hasDispatchedTurn) && isChildWritable(childProc)) {
-        const nextParams = { ...(msg.params || {}), sessionId: nativeId };
-        try {
-          childProc.stdin.write(
-            JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
-          );
-        } catch {
-          // ignore write errors during teardown
-        }
+      if (!hadActiveTurns || hasDispatchedTurn) {
+        sendChildCancel({ ...(msg.params || {}), sessionId: nativeId });
       }
       if (msg.id !== undefined) {
         sendResult(msg.id, {});
@@ -1385,13 +1336,7 @@ if (isMain) {
   });
 
   rl.on("close", () => {
-    if (childProc && !childProc.killed) {
-      try {
-        childProc.kill();
-      } catch {
-        // ignore
-      }
-    }
+    forceKillChild(childProc);
     process.exit(0);
   });
 }

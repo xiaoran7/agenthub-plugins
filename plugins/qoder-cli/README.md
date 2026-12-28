@@ -5,7 +5,7 @@ Zero-dependency AgentHub ACP adapter for [Qoder CLI](https://www.npmjs.com/packa
 ## Features
 
 - **Stdio ACP Bridging (`--acp`)**:
-  - Sends integer `protocolVersion: 1` during `initialize` (upstream `@qoder-ai/qodercli@1.2.6` rejects string versions such as `"1.0"` with `-32602`).
+  - Negotiates integer `protocolVersion: 1` during `initialize`. An incompatible response terminates the child; a later request starts a fresh one.
   - Supports `session/new`, `session/load`, `session/prompt`, `session/cancel` notifications, `session/request_permission` bidirectional approvals, and streaming `session/update` notifications.
   - Maps `qoder_`-prefixed AgentHub session IDs cleanly to and from native Qoder session IDs.
 - **Fast Offline Metadata (`agenthub/probe`, `agenthub/discover`, `agenthub/history`)**:
@@ -15,9 +15,9 @@ Zero-dependency AgentHub ACP adapter for [Qoder CLI](https://www.npmjs.com/packa
   - Enforces strict `nativeId` validation and `realpathSync` containment checks to prevent path traversal and symlink escape.
 - **Hardened Probes, Sanitized Diagnostics & Bounded Timeouts**:
   - Validates explicit `QODER_BINARY` overrides (missing paths, directories, and POSIX `X_OK` executability) and enforces `X_OK` during `PATH` lookup while preferring `qodercli` over `qoder`.
-  - Fails closed in `agenthub/probe` on spawn errors (`EACCES`, `ENOENT`, `ETIMEDOUT`, `ENOEXEC`), signals, non-zero exits, or broken `.cmd` shims, using `killSignal: "SIGKILL"` and a 1 MiB `maxBuffer` cap without leaking raw `stderr` or host paths.
+  - Uses offline version metadata only from `@qoder-ai/qodercli`. Otherwise runs `--version` with a 1 MiB output cap. An unrecognized success message yields `version: null`; failed probes omit the host path and raw diagnostics.
   - Captures up to 4 KiB of child `stderr` locally to classify authentication, permission, missing binary/dependency, network/rate-limit, signal, and generic exits into sanitized guidance without echoing raw `stderr`.
-  - Enforces bounded control RPC timeouts (`QODER_REQUEST_TIMEOUT_MS`, default `30000` ms) with forced termination and fresh-child recovery, prompt timeouts (`QODER_PROMPT_TIMEOUT_MS`, default `600000` ms) with native-session `session/cancel`, and session-scoped permission cleanup so cancelling or timing out one session drops only its stale permission replies.
+  - Terminates stalled control requests and starts a fresh child on retry. Prompt timeouts send `session/cancel` for the native session only. Pending approvals expire on cancellation, timeout or completion of the session’s last active turn.
 - **Windows `.cmd` npm Shim Support**:
   - Prefers `qodercli` with fallback to `qoder` (and supports `QODER_BINARY` override for isolated testing).
   - Resolves Windows `.cmd` npm shims directly to their JavaScript target and spawns `process.execPath` with `windowsHide: true` and without `shell: true`, preserving spaces and CJK characters in arguments and working directories.

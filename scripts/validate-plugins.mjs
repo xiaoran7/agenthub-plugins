@@ -4394,10 +4394,8 @@ rl.on("line", (line) => {
   }
   await (await import("./validate-qoder-cli.mjs")).default({
     rootDir,
-    registry,
     tmpHome,
     callAdapterRaw,
-    callAdapter,
   });
 
   console.log("PASS: qoder_cli ACP plugin fixture, lifecycle & Windows shim tests");

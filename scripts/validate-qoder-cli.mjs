@@ -81,20 +81,7 @@ function startInteractiveQoderAdapter(pluginDir, env) {
     });
   };
 
-  const close = () => {
-    try {
-      rl.close();
-    } catch {
-      // ignore
-    }
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // ignore
-    }
-  };
-
-  return { proc, rpc, notify, replyPermission, waitForPermission, permRequests, close };
+  return { rpc, notify, replyPermission, waitForPermission, close: () => proc.stdin.end() };
 }
 
 export default async function validate({ rootDir, tmpHome, callAdapterRaw }) {
@@ -164,7 +151,7 @@ export default async function validate({ rootDir, tmpHome, callAdapterRaw }) {
   if (process.platform !== "win32") {
     const pkgDir = path.join(workDir, "pkg-with-0644");
     fs.mkdirSync(pkgDir, { recursive: true });
-    fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ version: "9.9.9-should-not-bypass" }));
+    fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "@qoder-ai/qodercli", version: "9.9.9-should-not-bypass" }));
     const nonExecBin = path.join(pkgDir, "qodercli");
     fs.writeFileSync(nonExecBin, "#!/bin/sh\necho 1.2.6\n", { mode: 0o644 });
     fs.chmodSync(nonExecBin, 0o644);
@@ -179,6 +166,7 @@ export default async function validate({ rootDir, tmpHome, callAdapterRaw }) {
 
     const directProbe = probeQoderBinary(nonExecBin, process.env, "linux");
     assert.equal(directProbe.available, false);
+    assert.equal(directProbe.binary_path, null);
     assert.equal(directProbe.version, null);
     assert.match(directProbe.error || "", /EACCES|permission error/i);
 
@@ -210,7 +198,8 @@ export default async function validate({ rootDir, tmpHome, callAdapterRaw }) {
   // 3. Offline package.json fast path for valid executable & broken .cmd shim fail-closed
   const offlinePkgDir = path.join(workDir, "offline-pkg");
   fs.mkdirSync(offlinePkgDir, { recursive: true });
-  fs.writeFileSync(path.join(offlinePkgDir, "package.json"), JSON.stringify({ version: "1.2.6-offline" }));
+  const offlineManifest = path.join(offlinePkgDir, "package.json");
+  fs.writeFileSync(offlineManifest, JSON.stringify({ name: "@qoder-ai/qodercli", version: "1.2.6-offline" }));
   const offlineExecBin = path.join(offlinePkgDir, "qodercli");
   // If spawned, this script would exit 99; offline fast-path must read package.json without spawning
   fs.writeFileSync(offlineExecBin, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
@@ -224,11 +213,19 @@ export default async function validate({ rootDir, tmpHome, callAdapterRaw }) {
   fs.writeFileSync(brokenCmdShim, "@echo off\r\nunresolvable.exe %*\r\n");
   const brokenCmdProbe = probeQoderBinary(brokenCmdShim, process.env, "win32");
   assert.equal(brokenCmdProbe.available, false);
+  assert.equal(brokenCmdProbe.binary_path, null);
   assert.equal(brokenCmdProbe.version, null);
   assert.match(brokenCmdProbe.error || "", /invalid executable specification/i);
+  fs.writeFileSync(offlineManifest, JSON.stringify({ name: "unrelated-project", version: "9.9.9" }));
+  assert.equal(probeQoderBinary(offlineExecBin).available, false);
 
   // 4. Exit-2, signal, and SIGTERM-ignoring timed-out probes
   const probeSecretCanary = "QODER_PROBE_SECRET_CANARY_77319";
+  const noisyBin = path.join(workDir, "noisy-version.mjs");
+  fs.writeFileSync(noisyBin, `#!${process.execPath}\nconsole.log("private=${probeSecretCanary}");\n`, { mode: 0o755 });
+  const noisyProbe = probeQoderBinary(noisyBin);
+  assert.equal(noisyProbe.version, null);
+  assert.ok(!JSON.stringify(noisyProbe).includes(probeSecretCanary));
   const exit2Bin = path.join(workDir, "probe-exit2.mjs");
   fs.writeFileSync(
     exit2Bin,
@@ -244,6 +241,7 @@ process.exit(2);
     [["agenthub/probe", {}]],
   );
   assert.equal(exit2ProbeResp.result?.available, false);
+  assert.equal(exit2ProbeResp.result?.binary_path, null);
   assert.match(String(exit2ProbeResp.result?.error || ""), /exited with code 2/i);
   assert.match(String(exit2ProbeResp.result?.error || ""), /authentication error/i);
   assert.ok(!JSON.stringify(exit2ProbeResp).includes(probeSecretCanary));
@@ -264,6 +262,7 @@ process.kill(process.pid, "SIGTERM");
       [["agenthub/probe", {}]],
     );
     assert.equal(sigProbeResp.result?.available, false);
+    assert.equal(sigProbeResp.result?.binary_path, null);
     assert.match(String(sigProbeResp.result?.error || ""), /SIGTERM/);
     assert.match(String(sigProbeResp.result?.error || ""), /signal termination/i);
     assert.ok(!JSON.stringify(sigProbeResp).includes(probeSecretCanary));
@@ -292,6 +291,7 @@ setInterval(() => {}, 1000);
   );
   const hungElapsedMs = Date.now() - hungStart;
   assert.equal(hungProbeResp.result?.available, false);
+  assert.equal(hungProbeResp.result?.binary_path, null);
   assert.match(String(hungProbeResp.result?.error || ""), /timed out|SIGKILL/i);
   assert.ok(hungElapsedMs < 3500, `Timed-out probe should be reaped quickly via SIGKILL (took ${hungElapsedMs}ms)`);
 
@@ -356,6 +356,9 @@ rl.on("line", (line) => {
   const msg = JSON.parse(t);
   if (msg.method === "initialize") {
     if (attempt === 1) {
+      if (process.env.QODER_TEST_BAD_PROTOCOL) {
+        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } });
+      }
       // Hang indefinitely on first child
       return;
     }
@@ -370,14 +373,15 @@ rl.on("line", (line) => {
     { mode: 0o755 },
   );
 
-  const ctrlAdapter = startInteractiveQoderAdapter(pluginDir, {
+  const ctrlEnv = {
     HOME: emptyHome,
     USERPROFILE: emptyHome,
     PATH: "",
     QODER_BINARY: ctrlTimeoutBin,
     QODER_CTRL_ATTEMPT_FILE: ctrlAttemptFile,
     QODER_REQUEST_TIMEOUT_MS: "250",
-  });
+  };
+  const ctrlAdapter = startInteractiveQoderAdapter(pluginDir, ctrlEnv);
   try {
     const firstNew = await ctrlAdapter.rpc("session/new", { cwd: emptyHome });
     assert.equal(firstNew.error?.code, -32000);
@@ -388,6 +392,19 @@ rl.on("line", (line) => {
     assert.equal(secondNew.result?.sessionId, "qoder_recovered_sess_2");
   } finally {
     ctrlAdapter.close();
+  }
+  const protocolAdapter = startInteractiveQoderAdapter(pluginDir, {
+    ...ctrlEnv,
+    QODER_CTRL_ATTEMPT_FILE: path.join(workDir, "protocol-attempts.txt"),
+    QODER_TEST_BAD_PROTOCOL: "1",
+  });
+  try {
+    const rejected = await protocolAdapter.rpc("session/new", { cwd: emptyHome });
+    assert.match(rejected.error?.message || "", /ACP protocol version 1/);
+    const recovered = await protocolAdapter.rpc("session/new", { cwd: emptyHome });
+    assert.equal(recovered.result?.sessionId, "qoder_recovered_sess_2");
+  } finally {
+    protocolAdapter.close();
   }
 
   // 7. Prompt timeout with native session/cancel & session-scoped permission cleanup
@@ -446,6 +463,7 @@ rl.on("line", (line) => {
       method: "session/request_permission",
       params: { sessionId: sid, toolCall: { toolCallId: "tc_" + sid, title: "approve " + sid } },
     });
+    if (text === "completed") send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
     return;
   }
   if (msg.method === "session/cancel") {
@@ -488,6 +506,13 @@ rl.on("line", (line) => {
 
     // Send a stale permission reply for the timed-out session; it must be dropped
     ptAdapter.replyPermission(permForTimeout.id, { outcome: "selected", optionId: "allow_once" });
+    const completed = await ptAdapter.rpc("session/prompt", {
+      sessionId: "qoder_sess_1",
+      prompt: [{ type: "text", text: "completed" }],
+    });
+    assert.equal(completed.result?.stopReason, "end_turn");
+    const expired = await ptAdapter.waitForPermission((msg) => msg.id !== permForTimeout.id);
+    ptAdapter.replyPermission(expired.id, { outcome: "selected", optionId: "allow_once" });
 
     // Run a quick prompt to flush child stdin/event log and verify child is still healthy
     const quickResp = await ptAdapter.rpc("session/prompt", {
