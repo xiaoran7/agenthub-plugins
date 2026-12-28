@@ -607,7 +607,7 @@ function parseUsageRow(row, totals = null) {
       }
     }
     hasEstimatedPricing = estimatedCount > 0;
-    if (rawCost === null || (missingCount > 0 && pricedCount === 0)) {
+    if (rawCost === null || (missingCount > 0 && pricedCount === 0 && rawCost <= 0)) {
       pricingStatus = "unpriced";
       hasMissingPricing = true;
       if (unpricedSet.size === 0) {

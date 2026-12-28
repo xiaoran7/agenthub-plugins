@@ -148,6 +148,63 @@ if (args.includes("--version")) {
       unpricedModels: ["custom-local-model"],
     },
   }));
+} else if (mode === "v20_1_5_single_model_mixed_known_cost") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      {
+        period: "2026-12-26",
+        inputTokens: 1000,
+        outputTokens: 200,
+        totalTokens: 1200,
+        totalCost: 0.5,
+        modelsUsed: ["model-x"],
+        modelBreakdowns: [
+          { modelName: "model-x", inputTokens: 1000, outputTokens: 200, cost: 0.5, missingPricing: true },
+        ],
+      },
+      {
+        period: "2026-12-25",
+        inputTokens: 400,
+        outputTokens: 100,
+        totalTokens: 500,
+        totalCost: 0.0,
+        modelsUsed: ["model-x"],
+        modelBreakdowns: [
+          { modelName: "model-x", inputTokens: 400, outputTokens: 100, cost: 0.0, missingPricing: true },
+        ],
+      },
+    ],
+    totals: {
+      inputTokens: 1400,
+      outputTokens: 300,
+      totalTokens: 1700,
+      totalCost: 0.5,
+      unpricedModels: ["model-x"],
+    },
+  }));
+} else if (mode === "v20_1_5_single_model_known_cost_only") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      {
+        period: "2026-12-26",
+        inputTokens: 1000,
+        outputTokens: 200,
+        totalTokens: 1200,
+        totalCost: 0.5,
+        modelsUsed: ["model-x"],
+        modelBreakdowns: [
+          { modelName: "model-x", inputTokens: 1000, outputTokens: 200, cost: 0.5, missingPricing: true },
+        ],
+      },
+    ],
+    totals: {
+      inputTokens: 1000,
+      outputTokens: 200,
+      totalTokens: 1200,
+      totalCost: 0.5,
+      unpricedModels: ["model-x"],
+    },
+  }));
 } else if (mode === "v20_1_5_estimated") {
   process.stdout.end(JSON.stringify({
     data: [
@@ -963,6 +1020,48 @@ if (args.includes("--version")) {
     /\*\*Totals\*\*: 1,200 tokens \(in: 1,000, out: 200, cache: 0\) · \*\*Cost\*\*: \$0\.0125 \(partial\)/,
   );
   assert.match(v20PartialText, /_Unpriced models: custom-local-model\._/);
+
+  const [ccV20SingleModelKnownOnly] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "v20_1_5_single_model_known_cost_only" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const v20SingleModelKnownOnlyText = ccV20SingleModelKnownOnly.items[0].text;
+  assert.match(
+    v20SingleModelKnownOnlyText,
+    /\| 2026-12-26 \| 1,000 \| 200 \| 0 \| 1,200 \| \$0\.5000 \(partial\) \| model-x \|/,
+    "Single-model row with missingPricing: true and positive known cost must preserve cost as (partial)",
+  );
+  assert.match(
+    v20SingleModelKnownOnlyText,
+    /\*\*Totals\*\*: 1,200 tokens \(in: 1,000, out: 200, cache: 0\) · \*\*Cost\*\*: \$0\.5000 \(partial\)/,
+    "Single-model totals with positive known cost and missingPricing: true must preserve known cost",
+  );
+  assert.match(v20SingleModelKnownOnlyText, /_Unpriced models: model-x\._/);
+  assert.ok(
+    !v20SingleModelKnownOnlyText.includes("N/A"),
+    "Single-model row with positive known cost must not be downgraded to N/A",
+  );
+
+  const [ccV20SingleModelMixed] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "v20_1_5_single_model_mixed_known_cost" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const v20SingleModelMixedText = ccV20SingleModelMixed.items[0].text;
+  assert.match(
+    v20SingleModelMixedText,
+    /\| 2026-12-26 \| 1,000 \| 200 \| 0 \| 1,200 \| \$0\.5000 \(partial\) \| model-x \|/,
+  );
+  assert.match(
+    v20SingleModelMixedText,
+    /\| 2026-12-25 \| 400 \| 100 \| 0 \| 500 \| N\/A \| model-x \|/,
+  );
+  assert.match(
+    v20SingleModelMixedText,
+    /\*\*Totals\*\*: 1,700 tokens \(in: 1,400, out: 300, cache: 0\) · \*\*Cost\*\*: \$0\.5000 \(partial, 1 unpriced row, 1 partial row\)/,
+  );
+  assert.match(v20SingleModelMixedText, /_Unpriced models: model-x\._/);
 
   const [ccV20Estimated] = await callAdapter(
     path.join(rootDir, "plugins/ccusage"),
