@@ -274,12 +274,11 @@ export function discoverCursorBinary(
   return inspectCursorBinary(env, platform, verifyCandidate).binary;
 }
 
-function parseFirstLine(text, maxLen = 80) {
-  const first = String(text || "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
-  return first ? first.slice(0, maxLen) : null;
+function parseVersion(text) {
+  const first = String(text || "").trim().split(/\r?\n/, 1)[0].trim();
+  return /^(?:cursor(?:-agent| cli)?\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(first)
+    ? first.slice(0, 80)
+    : null;
 }
 
 function classifyCursorProbeSpawnError(err, timeoutMs) {
@@ -367,7 +366,7 @@ function probeCursorCli() {
     };
   }
 
-  const version = parseFirstLine(versionOut.stdout);
+  const version = parseVersion(versionOut.stdout);
 
   let authenticated = null;
   try {
@@ -499,6 +498,7 @@ function unregisterPromptTurn(nativeSessionId, turn) {
   turns.delete(turn);
   if (turns.size === 0) {
     activePromptTurns.delete(nativeSessionId);
+    clearSessionHostPermissions(nativeSessionId);
   }
 }
 
@@ -953,14 +953,7 @@ if (isMain) {
     }
   });
 
-  rl.on("close", () => {
-    if (childProc && childProc.exitCode === null && childProc.signalCode === null) {
-      try {
-        childProc.kill();
-      } catch {
-        // Ignore cleanup errors.
-      }
-    }
-    process.exit(0);
-  });
+  rl.on("close", () => reapStalledChild(childProc, childRl));
+  process.once("SIGINT", () => rl.close());
+  process.once("SIGTERM", () => rl.close());
 }

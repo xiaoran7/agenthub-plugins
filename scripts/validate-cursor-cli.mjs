@@ -54,6 +54,10 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
 
   if (args.includes("--version")) {
     const versionMode = process.env.FAKE_CURSOR_VERSION_MODE || "";
+    if (versionMode === "noisy_zero") {
+      process.stdout.write("workspace=private-probe-canary\\n");
+      process.exit(0);
+    }
     if (versionMode === "stderr_only_zero") {
       process.stderr.write("9.9.9-stderr-only\\n");
       process.exit(0);
@@ -897,6 +901,14 @@ setInterval(() => {}, 10000);
     );
     assert.equal(stderrOnlyVerResp.result?.available, true);
     assert.equal(stderrOnlyVerResp.result?.version, null, "Version must be parsed from stdout only");
+    const [noisyVersion] = await callAdapterRaw(
+      path.join(rootDir, "plugins/cursor-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, CURSOR_AGENT_BINARY: fakeCursorBin, FAKE_CURSOR_VERSION_MODE: "noisy_zero" },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(noisyVersion.result?.available, true);
+    assert.equal(noisyVersion.result?.version, null);
+    assert.ok(!JSON.stringify(noisyVersion).includes("private-probe-canary"));
 
     // 5f-3. Stalled initialize handshake timeout -> SIGKILL reap + clean retry on same adapter
     const stallInitMarker = path.join(fakeCursorDir, "stall-init-once.marker");

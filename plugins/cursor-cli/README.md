@@ -32,7 +32,7 @@ On Windows, `.cmd` and `.bat` shims resolve npm JS entrypoints directly to `node
 
 ### Probe & RPC Timeouts
 
-`agenthub/probe` fails closed on `--version` spawn errors (`ETIMEDOUT`, `EACCES`, `EPERM`, `ENOENT`, `ENOEXEC`), signal terminations, and non-zero exit codes, returning `available: false`, `version: null`, and sanitized diagnostic categories without echoing raw `stderr`. Version strings are parsed strictly from `stdout` on exit code `0`, and both `--version` and best-effort `status` checks enforce a `SIGKILL` timeout and `1 MiB` `maxBuffer` cap.
+`agenthub/probe` fails closed on `--version` spawn errors, signal terminations and non-zero exit codes. Only a recognized version line on `stdout` is reported; other successful output produces `version: null`. Both `--version` and best-effort `status` checks enforce a `SIGKILL` timeout and `1 MiB` buffer cap. Closing the adapter terminates its ACP child and discards pending approvals.
 
 Timeout environment variables (positive integer milliseconds; invalid or non-positive values fall back to defaults):
 
