@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   compareCodePoints,
+  getEffectivePrefixes,
   DEFAULT_MIN_RUNNER_VERSION,
   MAX_PLUGIN_FILE_BYTES,
   MAX_PLUGIN_FILES,
@@ -56,7 +57,8 @@ export function buildRegistry(options = {}) {
   const maxRegistryBytes = limits.maxRegistryBytes ?? MAX_REGISTRY_BYTES;
 
   const entries = [];
-  const seenIds = new Map();
+  const seenIdOrAlias = new Map();
+  const seenPrefixes = new Map();
   const dirEntries = fs
     .readdirSync(resolvedPluginsDir, { withFileTypes: true })
     .sort((a, b) => compareCodePoints(a.name, b.name));
@@ -77,12 +79,19 @@ export function buildRegistry(options = {}) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     const normalized = validatePluginManifest(manifest, { pluginDir, manifestPath });
 
-    if (seenIds.has(manifest.id)) {
+    const idLower = manifest.id.trim().toLowerCase();
+    const existingIdOrAlias = seenIdOrAlias.get(idLower);
+    if (existingIdOrAlias?.kind === "plugin id") {
       throw new Error(
-        `Duplicate plugin id "${manifest.id}" in ${manifestPath} (already declared in ${seenIds.get(manifest.id)})`,
+        `Duplicate plugin id "${manifest.id}" in ${manifestPath} (already declared in ${existingIdOrAlias.manifestPath})`,
       );
     }
-    seenIds.set(manifest.id, manifestPath);
+    if (existingIdOrAlias) {
+      throw new Error(
+        `Plugin id "${manifest.id}" in ${manifestPath} collides with ${existingIdOrAlias.kind} "${existingIdOrAlias.raw}" in ${existingIdOrAlias.manifestPath}`,
+      );
+    }
+    seenIdOrAlias.set(idLower, { manifestPath, kind: "plugin id", raw: manifest.id });
 
     const relFiles = walkFiles(pluginDir);
     if (relFiles.length > maxPluginFiles) {
@@ -147,6 +156,34 @@ export function buildRegistry(options = {}) {
     };
 
     validateRegistryEntry(entry, { pluginDir, limits });
+
+    for (const alias of entry.aliases) {
+      const trimmedAlias = alias.trim();
+      const aliasLower = trimmedAlias.toLowerCase();
+      const prev = seenIdOrAlias.get(aliasLower);
+      if (prev && prev.manifestPath !== manifestPath) {
+        throw new Error(
+          `Duplicate alias "${trimmedAlias}" in ${manifestPath} (collides with ${prev.kind} "${prev.raw}" in ${prev.manifestPath})`,
+        );
+      }
+      if (!prev) {
+        seenIdOrAlias.set(aliasLower, { manifestPath, kind: "alias", raw: trimmedAlias });
+      }
+    }
+
+    for (const { key, value } of getEffectivePrefixes(entry)) {
+      for (const [other, prev] of seenPrefixes) {
+        if (prev.manifestPath === manifestPath) continue;
+        if (key.startsWith(other) || other.startsWith(key)) {
+          const kind = key === other ? "Duplicate" : "Overlapping";
+          throw new Error(
+            `${kind} session prefix "${value}" in ${manifestPath} (collides with "${prev.raw}" in ${prev.manifestPath})`,
+          );
+        }
+      }
+      seenPrefixes.set(key, { manifestPath, raw: value });
+    }
+
     entries.push(entry);
   }
 

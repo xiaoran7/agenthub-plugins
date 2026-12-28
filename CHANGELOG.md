@@ -4,6 +4,7 @@
 
 ### Added & Changed
 
+- `scripts`：补齐运行时环境变量与 Node 参数禁用清单，拒绝选项式入口和指向插件目录外的入口。统一审计与构建对工具、网关六项能力的校验，拦截重复别名及跨插件 ID、别名、默认前缀和旧前缀冲突。贡献指南同步更新。
 - `scripts`：统一插件验证用的 JSON-RPC 客户端，保留原始响应、通知、审批与批量取消场景。默认限时 15 秒，诊断最多缓存 4 KiB。等待输出流关闭再判定未回复请求，避免丢失退出前的最后一条消息。
 - `magpie`：补充网关用量去重和重试统计，隔离不同账号、Agent 和会话，保留多次失败。新增只读 HTTP 用量与额度读取器，限制凭据来源、过滤诊断原文。尚未接入 ACP 运行时，接入前置条件见插件 README。
 - `kimi_cli`: verify the timeout cancellation log after the next prompt completes instead of reading the fixture's JSON file during an in-progress write.
