@@ -6,7 +6,7 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-ccusage-tool";
-const PLUGIN_VERSION = "1.0.1";
+const PLUGIN_VERSION = "1.0.2";
 
 const PROBE_TIMEOUT_MS = 2500;
 const HISTORY_TIMEOUT_MS = 4500;
@@ -399,6 +399,19 @@ function formatCost(n) {
   return `$${n.toFixed(n >= 10 ? 2 : 4)}`;
 }
 
+function extractModelName(item) {
+  if (typeof item === "string") return item.trim();
+  if (item && typeof item === "object") {
+    return String(item.modelName ?? item.model ?? item.id ?? "").trim();
+  }
+  return "";
+}
+
+function extractStringArray(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => extractModelName(item)).filter(Boolean);
+}
+
 function extractRawModels(row) {
   if (!row || typeof row !== "object") return [];
   const raw =
@@ -408,15 +421,7 @@ function extractRawModels(row) {
     row.modelBreakdowns ??
     row.model_breakdowns;
   if (Array.isArray(raw)) {
-    return raw
-      .map((item) => {
-        if (typeof item === "string") return item.trim();
-        if (item && typeof item === "object") {
-          return String(item.modelName ?? item.model ?? item.id ?? "").trim();
-        }
-        return "";
-      })
-      .filter(Boolean);
+    return raw.map((item) => extractModelName(item)).filter(Boolean);
   }
   if (typeof row.model === "string" && row.model.trim()) {
     return [row.model.trim()];
@@ -529,7 +534,7 @@ function extractRows(payload, view) {
   return { matched: false, rows: [], totals };
 }
 
-function parseUsageRow(row) {
+function parseUsageRow(row, totals = null) {
   if (!row || typeof row !== "object" || Array.isArray(row)) {
     return null;
   }
@@ -558,7 +563,118 @@ function parseUsageRow(row) {
   const cacheCreate = rawCacheCreate ?? 0;
   const cache = cacheRead + cacheCreate;
   const total = rawTotal ?? input + output + cache;
-  return { input, output, cache, cacheRead, cacheCreate, total, cost: rawCost };
+
+  const rawBreakdowns = Array.isArray(row.modelBreakdowns)
+    ? row.modelBreakdowns
+    : Array.isArray(row.model_breakdowns)
+      ? row.model_breakdowns
+      : null;
+  const breakdowns = rawBreakdowns
+    ? rawBreakdowns.filter((item) => item && typeof item === "object" && !Array.isArray(item))
+    : [];
+
+  const rowModels = normalizeModelsForKey(row);
+  const totalsUnpricedSet = new Set(
+    extractStringArray(totals?.unpricedModels ?? totals?.unpriced_models),
+  );
+  const totalsEstimatedSet = new Set(
+    extractStringArray(totals?.estimatedModels ?? totals?.estimated_models),
+  );
+
+  const unpricedSet = new Set();
+  const estimatedSet = new Set();
+  let pricingStatus = "priced";
+  let hasMissingPricing = false;
+  let hasEstimatedPricing = false;
+
+  if (breakdowns.length > 0) {
+    let missingCount = 0;
+    let pricedCount = 0;
+    let estimatedCount = 0;
+    for (const item of breakdowns) {
+      const name = extractModelName(item);
+      const isMissing = item.missingPricing === true || item.missing_pricing === true;
+      const isEstimated = item.estimatedPricing === true || item.estimated_pricing === true;
+      if (isMissing) {
+        missingCount += 1;
+        if (name) unpricedSet.add(name);
+      } else {
+        pricedCount += 1;
+      }
+      if (isEstimated) {
+        estimatedCount += 1;
+        if (name) estimatedSet.add(name);
+      }
+    }
+    hasEstimatedPricing = estimatedCount > 0;
+    if (rawCost === null || (missingCount > 0 && pricedCount === 0)) {
+      pricingStatus = "unpriced";
+      hasMissingPricing = true;
+      if (unpricedSet.size === 0) {
+        for (const model of rowModels) unpricedSet.add(model);
+      }
+    } else if (missingCount > 0) {
+      pricingStatus = "partial";
+      hasMissingPricing = true;
+    } else if (hasEstimatedPricing) {
+      pricingStatus = "estimated";
+    }
+  } else if (rawCost === null) {
+    pricingStatus = "unpriced";
+    hasMissingPricing = true;
+    for (const model of rowModels) {
+      unpricedSet.add(model);
+      if (totalsEstimatedSet.has(model)) {
+        estimatedSet.add(model);
+        hasEstimatedPricing = true;
+      }
+    }
+  } else {
+    const matchedUnpriced = rowModels.filter((model) => totalsUnpricedSet.has(model));
+    const matchedEstimated = rowModels.filter((model) => totalsEstimatedSet.has(model));
+    for (const model of matchedUnpriced) unpricedSet.add(model);
+    for (const model of matchedEstimated) estimatedSet.add(model);
+    hasEstimatedPricing = matchedEstimated.length > 0;
+    if (rawCost === 0 && rowModels.length > 0 && matchedUnpriced.length === rowModels.length) {
+      pricingStatus = "unpriced";
+      hasMissingPricing = true;
+    } else if (matchedUnpriced.length > 0) {
+      pricingStatus = "partial";
+      hasMissingPricing = true;
+    } else if (hasEstimatedPricing) {
+      pricingStatus = "estimated";
+    }
+  }
+
+  return {
+    input,
+    output,
+    cache,
+    cacheRead,
+    cacheCreate,
+    total,
+    cost: rawCost,
+    pricingStatus,
+    hasMissingPricing,
+    hasEstimatedPricing,
+    unpricedModels: Array.from(unpricedSet).sort(),
+    estimatedModels: Array.from(estimatedSet).sort(),
+  };
+}
+
+function formatRowCost(parsed) {
+  if (parsed.pricingStatus === "unpriced" || parsed.cost === null) {
+    return "N/A";
+  }
+  const base = formatCost(parsed.cost);
+  const qualifiers = [];
+  if (parsed.pricingStatus === "partial" || parsed.hasMissingPricing) {
+    qualifiers.push("partial");
+  }
+  if (parsed.hasEstimatedPricing) {
+    qualifiers.push("estimated");
+  }
+  return qualifiers.length > 0 ? `${base} (${qualifiers.join(", ")})` : base;
 }
 
 function buildDeduplicationKey(row, parsed, view) {
@@ -576,13 +692,13 @@ function buildDeduplicationKey(row, parsed, view) {
   ]);
 }
 
-function deduplicateRows(rows, view) {
+function deduplicateRows(rows, view, totals = null) {
   const seen = new Set();
   const uniqueRows = [];
   let duplicateCount = 0;
 
   for (const row of rows) {
-    const parsed = parseUsageRow(row);
+    const parsed = parseUsageRow(row, totals);
     const key = buildDeduplicationKey(row, parsed, view);
     if (key !== null && seen.has(key)) {
       duplicateCount += 1;
@@ -627,7 +743,7 @@ function formatReportMarkdown(view, payload) {
 
   const lines = [`## ${view.title}`, ""];
   const orderedRows = view.isSessionView ? sortSessionRowsByRecentActivity(rows, view) : rows;
-  const { rows: uniqueRows, duplicateCount } = deduplicateRows(orderedRows, view);
+  const { rows: uniqueRows, duplicateCount } = deduplicateRows(orderedRows, view, totals);
   const rowLimit = typeof view.maxRows === "number" && view.maxRows > 0 ? view.maxRows : MAX_ROWS;
   const boundedRows = uniqueRows.slice(0, rowLimit);
 
@@ -646,21 +762,38 @@ function formatReportMarkdown(view, payload) {
   let sumCost = 0;
   let pricedRowCount = 0;
   let unpricedRowCount = 0;
+  let partialRowCount = 0;
+  let estimatedRowCount = 0;
+  const shownUnpricedModels = new Set();
+  const shownEstimatedModels = new Set();
 
   boundedRows.forEach(({ row, parsed }, index) => {
-    const { input, output, cache, total, cost } = parsed;
+    const { input, output, cache, total, cost, pricingStatus, hasEstimatedPricing } = parsed;
     const models = extractModels(row);
     const modelCell = models.length > 0 ? models.join(", ") : "-";
+    const costCell = formatRowCost(parsed);
 
     sumInput += input;
     sumOutput += output;
     sumCache += cache;
     sumTotal += total;
-    if (cost !== null) {
+    if (pricingStatus === "unpriced" || cost === null) {
+      unpricedRowCount += 1;
+    } else {
       sumCost += cost;
       pricedRowCount += 1;
-    } else {
-      unpricedRowCount += 1;
+      if (pricingStatus === "partial") {
+        partialRowCount += 1;
+      }
+    }
+    if (hasEstimatedPricing) {
+      estimatedRowCount += 1;
+    }
+    for (const model of parsed.unpricedModels) {
+      shownUnpricedModels.add(model);
+    }
+    for (const model of parsed.estimatedModels) {
+      shownEstimatedModels.add(model);
     }
 
     if (view.isSessionView) {
@@ -668,13 +801,13 @@ function formatReportMarkdown(view, payload) {
       const activity = rawActivity ? rawActivity.slice(0, 32) : "-";
       // Never emit raw sessionId or projectPath to avoid leaking local identifiers/paths.
       lines.push(
-        `| Session #${index + 1} | ${activity} | ${formatInt(input)} | ${formatInt(output)} | ${formatInt(cache)} | ${formatInt(total)} | ${formatCost(cost)} | ${modelCell} |`,
+        `| Session #${index + 1} | ${activity} | ${formatInt(input)} | ${formatInt(output)} | ${formatInt(cache)} | ${formatInt(total)} | ${costCell} | ${modelCell} |`,
       );
     } else {
       const rawPeriod = readFirstNonEmptyString(row, view.periodKeys);
       const period = rawPeriod ? rawPeriod.slice(0, 32) : `Row #${index + 1}`;
       lines.push(
-        `| ${period} | ${formatInt(input)} | ${formatInt(output)} | ${formatInt(cache)} | ${formatInt(total)} | ${formatCost(cost)} | ${modelCell} |`,
+        `| ${period} | ${formatInt(input)} | ${formatInt(output)} | ${formatInt(cache)} | ${formatInt(total)} | ${costCell} | ${modelCell} |`,
       );
     }
   });
@@ -691,15 +824,56 @@ function formatReportMarkdown(view, payload) {
       : sumCache;
   const grandTotal = readNumber(effectiveTotals, ["totalTokens", "total_tokens"]) ?? sumTotal;
 
+  const unpricedModelsForFootnote = effectiveTotals
+    ? Array.from(
+        new Set([
+          ...extractStringArray(effectiveTotals.unpricedModels ?? effectiveTotals.unpriced_models),
+          ...shownUnpricedModels,
+        ]),
+      ).sort()
+    : Array.from(shownUnpricedModels).sort();
+
+  const estimatedModelsForFootnote = effectiveTotals
+    ? Array.from(
+        new Set([
+          ...extractStringArray(effectiveTotals.estimatedModels ?? effectiveTotals.estimated_models),
+          ...shownEstimatedModels,
+        ]),
+      ).sort()
+    : Array.from(shownEstimatedModels).sort();
+
   let formattedTotalsCost;
   if (pricedRowCount === 0) {
     formattedTotalsCost = "N/A";
-  } else if (unpricedRowCount > 0) {
-    const rowWord = unpricedRowCount === 1 ? "row" : "rows";
-    formattedTotalsCost = `${formatCost(sumCost)} (partial, ${unpricedRowCount} unpriced ${rowWord})`;
   } else {
-    const rawTotalsCost = readNumber(effectiveTotals, ["totalCost", "total_cost", "costUSD", "cost"]);
-    formattedTotalsCost = formatCost(rawTotalsCost ?? sumCost);
+    const hasPartial =
+      unpricedRowCount > 0 || partialRowCount > 0 || unpricedModelsForFootnote.length > 0;
+    const hasEstimated = estimatedRowCount > 0 || estimatedModelsForFootnote.length > 0;
+    const rawTotalsCost =
+      unpricedRowCount > 0
+        ? null
+        : readNumber(effectiveTotals, ["totalCost", "total_cost", "costUSD", "cost"]);
+    const baseTotalsCost = formatCost(rawTotalsCost ?? sumCost);
+    const qualifiers = [];
+    if (hasPartial) {
+      if (unpricedRowCount > 0 && partialRowCount > 0) {
+        const unpricedWord = unpricedRowCount === 1 ? "row" : "rows";
+        const partialWord = partialRowCount === 1 ? "row" : "rows";
+        qualifiers.push(
+          `partial, ${unpricedRowCount} unpriced ${unpricedWord}, ${partialRowCount} partial ${partialWord}`,
+        );
+      } else if (unpricedRowCount > 0) {
+        const rowWord = unpricedRowCount === 1 ? "row" : "rows";
+        qualifiers.push(`partial, ${unpricedRowCount} unpriced ${rowWord}`);
+      } else {
+        qualifiers.push("partial");
+      }
+    }
+    if (hasEstimated) {
+      qualifiers.push("estimated");
+    }
+    formattedTotalsCost =
+      qualifiers.length > 0 ? `${baseTotalsCost} (${qualifiers.join(", ")})` : baseTotalsCost;
   }
 
   lines.push("");
@@ -707,6 +881,22 @@ function formatReportMarkdown(view, payload) {
   lines.push(
     `**${totalsLabel}**: ${formatInt(grandTotal)} tokens (in: ${formatInt(totalInput)}, out: ${formatInt(totalOutput)}, cache: ${formatInt(totalCache)}) · **Cost**: ${formattedTotalsCost}`,
   );
+
+  if (unpricedModelsForFootnote.length > 0) {
+    const sanitizedUnpriced = Array.from(
+      new Set(unpricedModelsForFootnote.map((model) => sanitizeText(model))),
+    );
+    lines.push("");
+    lines.push(`_Unpriced models: ${sanitizedUnpriced.join(", ")}._`);
+  }
+
+  if (estimatedModelsForFootnote.length > 0) {
+    const sanitizedEstimated = Array.from(
+      new Set(estimatedModelsForFootnote.map((model) => sanitizeText(model))),
+    );
+    lines.push("");
+    lines.push(`_Estimated pricing models: ${sanitizedEstimated.join(", ")}._`);
+  }
 
   if (isBounded) {
     lines.push("");

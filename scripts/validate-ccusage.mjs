@@ -93,6 +93,223 @@ if (args.includes("--version")) {
     ],
     totals: { inputTokens: 1500, outputTokens: 500, totalTokens: 2000, totalCost: null },
   }));
+} else if (mode === "v20_1_5_unpriced_all") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      {
+        period: "2026-12-26",
+        inputTokens: 1000,
+        outputTokens: 200,
+        totalTokens: 1200,
+        totalCost: 0.0,
+        modelsUsed: ["custom-local-model"],
+        modelBreakdowns: [
+          { modelName: "custom-local-model", inputTokens: 1000, outputTokens: 200, cost: 0.0, missingPricing: true },
+        ],
+      },
+      {
+        period: "2026-12-25",
+        inputTokens: 500,
+        outputTokens: 300,
+        totalTokens: 800,
+        totalCost: 0.0,
+        modelsUsed: ["fallback-unpriced-model"],
+      },
+    ],
+    totals: {
+      inputTokens: 1500,
+      outputTokens: 500,
+      totalTokens: 2000,
+      totalCost: 0.0,
+      unpricedModels: ["custom-local-model", "fallback-unpriced-model"],
+    },
+  }));
+} else if (mode === "v20_1_5_partial_single_row") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      {
+        period: "2026-12-26",
+        inputTokens: 1000,
+        outputTokens: 200,
+        totalTokens: 1200,
+        totalCost: 0.0125,
+        modelsUsed: ["claude-sonnet-4", "custom-local-model"],
+        modelBreakdowns: [
+          { modelName: "claude-sonnet-4", inputTokens: 600, outputTokens: 100, cost: 0.0125 },
+          { modelName: "custom-local-model", inputTokens: 400, outputTokens: 100, cost: 0.0, missingPricing: true },
+        ],
+      },
+    ],
+    totals: {
+      inputTokens: 1000,
+      outputTokens: 200,
+      totalTokens: 1200,
+      totalCost: 0.0125,
+      unpricedModels: ["custom-local-model"],
+    },
+  }));
+} else if (mode === "v20_1_5_estimated") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      {
+        period: "2026-12-26",
+        inputTokens: 600,
+        outputTokens: 150,
+        totalTokens: 750,
+        totalCost: 0.0042,
+        modelsUsed: ["claude-opus-4-2026"],
+        modelBreakdowns: [
+          { modelName: "claude-opus-4-2026", inputTokens: 600, outputTokens: 150, cost: 0.0042, estimatedPricing: true },
+        ],
+      },
+    ],
+    totals: {
+      inputTokens: 600,
+      outputTokens: 150,
+      totalTokens: 750,
+      totalCost: 0.0042,
+      estimatedModels: ["claude-opus-4-2026"],
+    },
+  }));
+} else if (mode === "v20_1_5_missing_and_estimated") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      {
+        period: "2026-12-26",
+        inputTokens: 1200,
+        outputTokens: 300,
+        totalTokens: 1500,
+        totalCost: 0.0125,
+        modelsUsed: ["custom-local-model", "claude-opus-4-2026"],
+        modelBreakdowns: [
+          { modelName: "custom-local-model", inputTokens: 500, outputTokens: 100, cost: 0.0, missingPricing: true },
+          { modelName: "claude-opus-4-2026", inputTokens: 700, outputTokens: 200, cost: 0.0125, estimatedPricing: true },
+        ],
+      },
+    ],
+    totals: {
+      inputTokens: 1200,
+      outputTokens: 300,
+      totalTokens: 1500,
+      totalCost: 0.0125,
+      unpricedModels: ["custom-local-model"],
+      estimatedModels: ["claude-opus-4-2026"],
+    },
+  }));
+} else if (mode === "v20_1_5_zero_cost_control") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      {
+        period: "2026-12-26",
+        inputTokens: 400,
+        outputTokens: 100,
+        totalTokens: 500,
+        totalCost: 0.0,
+        modelsUsed: ["free-tier-model"],
+        modelBreakdowns: [
+          { modelName: "free-tier-model", inputTokens: 400, outputTokens: 100, cost: 0.0 },
+        ],
+      },
+    ],
+    totals: { inputTokens: 400, outputTokens: 100, totalTokens: 500, totalCost: 0.0 },
+  }));
+} else if (mode === "v20_1_5_dedup_and_redaction") {
+  const unpricedHomeModel = process.env.HOME + "/models/secret-local.gguf";
+  const unpricedPathModel = "/Users/alice/models/550e8400-e29b-41d4-a716-446655440000.gguf";
+  const estimatedUuidModel = "est-550e8400-e29b-41d4-a716-446655440000";
+  const unpricedDupRow = {
+    period: "2026-12-26",
+    inputTokens: 500,
+    outputTokens: 100,
+    totalTokens: 600,
+    totalCost: 0.0,
+    modelsUsed: ["same-model"],
+    modelBreakdowns: [{ modelName: "same-model", cost: 0.0, missingPricing: true }],
+  };
+  process.stdout.end(JSON.stringify({
+    data: [
+      {
+        period: "2026-12-26",
+        inputTokens: 500,
+        outputTokens: 100,
+        totalTokens: 600,
+        totalCost: 0.0,
+        modelsUsed: ["same-model"],
+        modelBreakdowns: [{ modelName: "same-model", cost: 0.0 }],
+      },
+      unpricedDupRow,
+      { ...unpricedDupRow, modelBreakdowns: [{ ...unpricedDupRow.modelBreakdowns[0] }] },
+      {
+        period: "2026-12-26",
+        inputTokens: 500,
+        outputTokens: 100,
+        totalTokens: 600,
+        totalCost: 0.0,
+        modelsUsed: ["same-model"],
+        modelBreakdowns: [{ modelName: "same-model", cost: 0.0, estimatedPricing: true }],
+      },
+      {
+        period: "2026-12-25",
+        inputTokens: 300,
+        outputTokens: 100,
+        totalTokens: 400,
+        totalCost: 0.01,
+        modelsUsed: [unpricedHomeModel, unpricedPathModel, estimatedUuidModel],
+        modelBreakdowns: [
+          { modelName: unpricedHomeModel, cost: 0.0, missingPricing: true },
+          { modelName: unpricedPathModel, cost: 0.0, missingPricing: true },
+          { modelName: estimatedUuidModel, cost: 0.01, estimatedPricing: true },
+        ],
+      },
+    ],
+    totals: {
+      inputTokens: 9999,
+      outputTokens: 9999,
+      totalTokens: 19998,
+      totalCost: 99.99,
+      unpricedModels: ["decoy-totals-unpriced"],
+      estimatedModels: ["decoy-totals-estimated"],
+    },
+  }));
+} else if (mode === "v20_1_5_bounded_sessions") {
+  const rows = [];
+  for (let i = 1; i <= 10; i++) {
+    const day = String(15 + i).padStart(2, "0");
+    rows.push({
+      period: "raw_secret_v20_bounded_" + i,
+      metadata: { lastActivity: "2026-12-" + day + "T10:00:00Z" },
+      inputTokens: 100,
+      outputTokens: 50,
+      totalTokens: 150,
+      totalCost: 0.01,
+      modelsUsed: ["claude-sonnet-4"],
+      modelBreakdowns: [{ modelName: "claude-sonnet-4", cost: 0.01 }],
+    });
+  }
+  rows.push({
+    period: "raw_secret_v20_bounded_oldest",
+    metadata: { lastActivity: "2026-12-01T10:00:00Z" },
+    inputTokens: 200,
+    outputTokens: 100,
+    totalTokens: 300,
+    totalCost: 0.005,
+    modelsUsed: ["excluded-old-unpriced-model", "excluded-old-estimated-model"],
+    modelBreakdowns: [
+      { modelName: "excluded-old-unpriced-model", cost: 0.0, missingPricing: true },
+      { modelName: "excluded-old-estimated-model", cost: 0.005, estimatedPricing: true },
+    ],
+  });
+  process.stdout.end(JSON.stringify({
+    data: rows,
+    totals: {
+      inputTokens: 1200,
+      outputTokens: 600,
+      totalTokens: 1800,
+      totalCost: 0.105,
+      unpricedModels: ["excluded-old-unpriced-model"],
+      estimatedModels: ["excluded-old-estimated-model"],
+    },
+  }));
 } else if (mode === "duplicate_daily") {
   process.stdout.end(JSON.stringify({
     data: [
@@ -714,6 +931,138 @@ if (args.includes("--version")) {
     missingMixedText,
     /\*\*Totals\*\*: 2,000 tokens \(in: 1,500, out: 500, cache: 0\) · \*\*Cost\*\*: \$0\.0500 \(partial, 1 unpriced row\)/,
   );
+
+  // 4f2. ccusage v20.1.5 missingPricing & estimatedPricing flags
+  const [ccV20UnpricedAll] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "v20_1_5_unpriced_all" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const v20UnpricedAllText = ccV20UnpricedAll.items[0].text;
+  assert.match(v20UnpricedAllText, /\| 2026-12-26 \| 1,000 \| 200 \| 0 \| 1,200 \| N\/A \| custom-local-model \|/);
+  assert.match(v20UnpricedAllText, /\| 2026-12-25 \| 500 \| 300 \| 0 \| 800 \| N\/A \| fallback-unpriced-model \|/);
+  assert.match(
+    v20UnpricedAllText,
+    /\*\*Totals\*\*: 2,000 tokens \(in: 1,500, out: 500, cache: 0\) · \*\*Cost\*\*: N\/A/,
+  );
+  assert.match(v20UnpricedAllText, /_Unpriced models: custom-local-model, fallback-unpriced-model\._/);
+  assert.ok(!v20UnpricedAllText.includes("$0.0000"), "ccusage v20.1.5 wholly unpriced rows must never render $0.0000");
+
+  const [ccV20Partial] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "v20_1_5_partial_single_row" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const v20PartialText = ccV20Partial.items[0].text;
+  assert.match(
+    v20PartialText,
+    /\| 2026-12-26 \| 1,000 \| 200 \| 0 \| 1,200 \| \$0\.0125 \(partial\) \| claude-sonnet-4, custom-local-model \|/,
+  );
+  assert.match(
+    v20PartialText,
+    /\*\*Totals\*\*: 1,200 tokens \(in: 1,000, out: 200, cache: 0\) · \*\*Cost\*\*: \$0\.0125 \(partial\)/,
+  );
+  assert.match(v20PartialText, /_Unpriced models: custom-local-model\._/);
+
+  const [ccV20Estimated] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "v20_1_5_estimated" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const v20EstimatedText = ccV20Estimated.items[0].text;
+  assert.match(
+    v20EstimatedText,
+    /\| 2026-12-26 \| 600 \| 150 \| 0 \| 750 \| \$0\.0042 \(estimated\) \| claude-opus-4-2026 \|/,
+  );
+  assert.match(
+    v20EstimatedText,
+    /\*\*Totals\*\*: 750 tokens \(in: 600, out: 150, cache: 0\) · \*\*Cost\*\*: \$0\.0042 \(estimated\)/,
+  );
+  assert.match(v20EstimatedText, /_Estimated pricing models: claude-opus-4-2026\._/);
+
+  const [ccV20Combined] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "v20_1_5_missing_and_estimated" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const v20CombinedText = ccV20Combined.items[0].text;
+  assert.match(
+    v20CombinedText,
+    /\| 2026-12-26 \| 1,200 \| 300 \| 0 \| 1,500 \| \$0\.0125 \(partial, estimated\) \| custom-local-model, claude-opus-4-2026 \|/,
+  );
+  assert.match(
+    v20CombinedText,
+    /\*\*Totals\*\*: 1,500 tokens \(in: 1,200, out: 300, cache: 0\) · \*\*Cost\*\*: \$0\.0125 \(partial, estimated\)/,
+  );
+  assert.match(v20CombinedText, /_Unpriced models: custom-local-model\._/);
+  assert.match(v20CombinedText, /_Estimated pricing models: claude-opus-4-2026\._/);
+
+  const [ccV20ZeroControl] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "v20_1_5_zero_cost_control" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const v20ZeroControlText = ccV20ZeroControl.items[0].text;
+  assert.match(v20ZeroControlText, /\| 2026-12-26 \| 400 \| 100 \| 0 \| 500 \| \$0\.0000 \| free-tier-model \|/);
+  assert.match(
+    v20ZeroControlText,
+    /\*\*Totals\*\*: 500 tokens \(in: 400, out: 100, cache: 0\) · \*\*Cost\*\*: \$0\.0000$/,
+    "Legitimate zero-cost control must keep plain $0.0000 without partial/estimated footnotes",
+  );
+  assert.ok(!v20ZeroControlText.includes("N/A"), "Legitimate zero-cost control must not render N/A");
+  assert.ok(!v20ZeroControlText.includes("(partial)"), "Legitimate zero-cost control must not render (partial)");
+  assert.ok(!v20ZeroControlText.includes("(estimated)"), "Legitimate zero-cost control must not render (estimated)");
+
+  const [ccV20DedupRedact] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "v20_1_5_dedup_and_redaction" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const v20DedupRedactText = ccV20DedupRedact.items[0].text;
+  assert.match(v20DedupRedactText, /\| 2026-12-26 \| 500 \| 100 \| 0 \| 600 \| \$0\.0000 \| same-model \|/);
+  assert.match(v20DedupRedactText, /\| 2026-12-26 \| 500 \| 100 \| 0 \| 600 \| N\/A \| same-model \|/);
+  assert.match(v20DedupRedactText, /\| 2026-12-26 \| 500 \| 100 \| 0 \| 600 \| \$0\.0000 \(estimated\) \| same-model \|/);
+  assert.equal(
+    (v20DedupRedactText.match(/\| 2026-12-26 \|/g) || []).length,
+    3,
+    "Priced, unpriced, and estimated rows with identical tokens must not collapse together, while exact unpriced duplicate must collapse",
+  );
+  assert.match(v20DedupRedactText, /\| 2026-12-25 \| 300 \| 100 \| 0 \| 400 \| \$0\.0100 \(partial, estimated\) \|/);
+  assert.match(
+    v20DedupRedactText,
+    /\*\*Totals\*\*: 2,200 tokens \(in: 1,800, out: 400, cache: 0\) · \*\*Cost\*\*: \$0\.0100 \(partial, 1 unpriced row, 1 partial row, estimated\)/,
+  );
+  assert.match(v20DedupRedactText, /_Deduplicated 1 duplicate row\(s\)\._/);
+  assert.match(v20DedupRedactText, /_Unpriced models: .*<redacted-path>.*<redacted-home>.*same-model\._|_Unpriced models: .*<redacted-home>.*<redacted-path>.*same-model\._/);
+  assert.match(v20DedupRedactText, /_Estimated pricing models: est-<redacted-id>, same-model\._/);
+  for (const forbidden of [
+    tmpHome,
+    "secret-local.gguf",
+    "/Users/alice/models",
+    "550e8400-e29b-41d4-a716-446655440000",
+    "decoy-totals-unpriced",
+    "decoy-totals-estimated",
+    "$99.99",
+  ]) {
+    assert.ok(
+      !v20DedupRedactText.includes(forbidden),
+      `Deduplicated/redacted v20.1.5 report must not leak "${forbidden}": ${v20DedupRedactText}`,
+    );
+  }
+
+  const [ccV20Bounded] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "v20_1_5_bounded_sessions" },
+    [["agenthub/history", { sessionId: "ccusage_sessions_10" }]],
+  );
+  const v20BoundedText = ccV20Bounded.items[0].text;
+  assert.match(
+    v20BoundedText,
+    /\*\*Totals \(shown rows\)\*\*: 1,500 tokens \(in: 1,000, out: 500, cache: 0\) · \*\*Cost\*\*: \$0\.1000\n/,
+  );
+  assert.match(v20BoundedText, /_Showing 10 of 11 rows \(output bounded\)\._/);
+  assert.ok(!v20BoundedText.includes("excluded-old-unpriced-model"), "Bounded sessions must derive unpriced models from shown rows only");
+  assert.ok(!v20BoundedText.includes("excluded-old-estimated-model"), "Bounded sessions must derive estimated models from shown rows only");
 
   const [ccDupDaily] = await callAdapter(
     path.join(rootDir, "plugins/ccusage"),

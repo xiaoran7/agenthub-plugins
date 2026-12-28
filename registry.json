@@ -184,7 +184,7 @@
       "id": "ccusage",
       "name": "ccusage",
       "display_name": "ccusage",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "category": "tool",
       "description": "本地 AI CLI 用量与费用只读报告工具插件（基于 ccusage --json --offline），支持按日、按周、按月与会话维度查看统计",
       "author": "Tanner",
@@ -220,8 +220,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/ccusage/adapter.mjs",
-          "sha256": "418e14c5475f73efcfe563b88b3f8f9118dde70ef6640bc6e6f240ffe40c9fee",
-          "size": 29566
+          "sha256": "5eab3ebf1cce3acd372752967e627224e8cc129860426d66fda1365e3cfe1ecb",
+          "size": 35888
         },
         {
           "path": "icon.svg",
@@ -232,7 +232,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/ccusage/plugin.json",
-          "sha256": "da90de72c1b0b332f826275fa6d4fc22d142a2f1f401bc01864efe92fc9c0395",
+          "sha256": "22d3e1cc855d4399deb85c2c648e13ab2f15d9e1939fc0386b3cc2fe15b3db57",
           "size": 895
         }
       ]
