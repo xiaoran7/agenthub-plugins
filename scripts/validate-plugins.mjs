@@ -3405,12 +3405,14 @@ rl.on("line", (line) => {
   fs.mkdirSync(binPrefDir, { recursive: true });
   const qoderFallbackBin = path.join(binPrefDir, "qoder");
   const qoderCliPreferredBin = path.join(binPrefDir, "qodercli");
-  fs.writeFileSync(qoderFallbackBin, "#!/bin/sh\necho fallback\n");
+  fs.writeFileSync(qoderFallbackBin, "#!/bin/sh\necho fallback\n", { mode: 0o755 });
+  if (process.platform !== "win32") fs.chmodSync(qoderFallbackBin, 0o755);
   assert.equal(
     discoverQoderBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: binPrefDir }, "linux"),
     qoderFallbackBin,
   );
-  fs.writeFileSync(qoderCliPreferredBin, "#!/bin/sh\necho preferred\n");
+  fs.writeFileSync(qoderCliPreferredBin, "#!/bin/sh\necho preferred\n", { mode: 0o755 });
+  if (process.platform !== "win32") fs.chmodSync(qoderCliPreferredBin, 0o755);
   assert.equal(
     discoverQoderBinary({ HOME: tmpHome, USERPROFILE: tmpHome, PATH: binPrefDir }, "linux"),
     qoderCliPreferredBin,
@@ -3905,14 +3907,16 @@ rl.on("line", (line) => {
 
     const exit1Resp = await sendCrashReq(crashReqs[0]);
     assert.equal(exit1Resp.error?.code, -32000);
-    assert.match(exit1Resp.error?.message || "", /qoder_acp_exited \(code=1\)/);
+    assert.match(exit1Resp.error?.message || "", /exited with code 1 \(process exit error\)/i);
     assert.match(exit1Resp.error?.message || "", /qodercli --acp/i);
+    assert.ok(!String(exit1Resp.error?.message || "").includes("qoder_acp_"));
     assert.ok(!JSON.stringify(exit1Resp).includes(syntheticEmail), "stderr synthetic email must not leak into JSON-RPC error");
     assert.ok(!JSON.stringify(exit1Resp).includes(syntheticNote), "stderr synthetic private note must not leak into JSON-RPC error");
 
     const exit0Resp = await sendCrashReq(crashReqs[1]);
     assert.equal(exit0Resp.error?.code, -32000);
-    assert.match(exit0Resp.error?.message || "", /qoder_acp_closed \(code=0\)/);
+    assert.match(exit0Resp.error?.message || "", /closed unexpectedly \(code=0/i);
+    assert.ok(!String(exit0Resp.error?.message || "").includes("qoder_acp_"));
     assert.notEqual(exit0Resp.error?.message, exit1Resp.error?.message);
     assert.ok(!JSON.stringify(exit0Resp).includes(syntheticEmail));
     assert.ok(!JSON.stringify(exit0Resp).includes(syntheticNote));
@@ -3920,7 +3924,8 @@ rl.on("line", (line) => {
     if (process.platform !== "win32") {
       const sigTermResp = await sendCrashReq(crashReqs[2]);
       assert.equal(sigTermResp.error?.code, -32000);
-      assert.match(sigTermResp.error?.message || "", /qoder_acp_terminated \(signal=SIGTERM\)/);
+      assert.match(sigTermResp.error?.message || "", /terminated by signal SIGTERM \(signal termination\)/i);
+      assert.ok(!String(sigTermResp.error?.message || "").includes("qoder_acp_"));
       assert.notEqual(sigTermResp.error?.message, exit1Resp.error?.message);
       assert.notEqual(sigTermResp.error?.message, exit0Resp.error?.message);
       assert.ok(!JSON.stringify(sigTermResp).includes(syntheticEmail));
@@ -4387,6 +4392,14 @@ rl.on("line", (line) => {
   } finally {
     fs.rmSync(qConcRoot, { recursive: true, force: true });
   }
+  await (await import("./validate-qoder-cli.mjs")).default({
+    rootDir,
+    registry,
+    tmpHome,
+    callAdapterRaw,
+    callAdapter,
+  });
+
   console.log("PASS: qoder_cli ACP plugin fixture, lifecycle & Windows shim tests");
 
   // 7. DSH ACP (dsh_acp) isolated fake-CLI tests

@@ -1470,7 +1470,7 @@
       "id": "qoder_cli",
       "name": "Qoder CLI",
       "display_name": "Qoder CLI",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Qoder CLI ACP 适配插件，支持离线本地会话发现、历史读取、Windows npm shim 解析与 --acp 协议代理",
       "author": "Tanner",
@@ -1507,8 +1507,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/qoder-cli/adapter.mjs",
-          "sha256": "e76a97086e032ba5b13aa2cd0885d762cf2c7a15a8dbe843685e758110b9bdc1",
-          "size": 33283
+          "sha256": "1288617d3f12f62f0dc074b9ad966e0dd95adadd296b03346cb400775cd512da",
+          "size": 45180
         },
         {
           "path": "icon.svg",
@@ -1519,7 +1519,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/qoder-cli/plugin.json",
-          "sha256": "f06a4ff62b46ebffb4c2d4d15ce3944c598c286ad9b408d4f6d41985807e838c",
+          "sha256": "cafa883da0a4e96a5520e102a02a33b2a3e50721eb86f43214e176022bcedd01",
           "size": 887
         }
       ]
