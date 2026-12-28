@@ -6,9 +6,45 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-cursor-cli-acp";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 const SESSION_PREFIX = "cursor_";
 const PROTOCOL_VERSION = 1;
+const STDERR_CAPTURE_LIMIT = 4096;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const PROBE_MAX_BUFFER = 1024 * 1024;
+
+function resolveTimeoutMs(envName, fallbackMs, env = process.env) {
+  const raw = (env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
 
 const DECLARED_CAPABILITIES = Object.freeze({
   discover: false,
@@ -112,6 +148,8 @@ function verifyAgentCandidate(candidatePath, platform = process.platform, env = 
     const out = spawnSync(spec.command, spec.args, {
       encoding: "utf8",
       timeout: 1500,
+      killSignal: "SIGKILL",
+      maxBuffer: PROBE_MAX_BUFFER,
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...env, CI: "1", NO_COLOR: "1" },
       ...spec.options,
@@ -123,14 +161,45 @@ function verifyAgentCandidate(candidatePath, platform = process.platform, env = 
   }
 }
 
-export function discoverCursorBinary(
+export function inspectCursorBinary(
   env = process.env,
   platform = process.platform,
   verifyCandidate = verifyAgentCandidate,
 ) {
-  const override = (env.CURSOR_AGENT_BINARY || env.CURSOR_CLI_BINARY || "").trim();
+  const agentOverride = (env.CURSOR_AGENT_BINARY || "").trim();
+  const cliOverride = (env.CURSOR_CLI_BINARY || "").trim();
+  const overrideVar = agentOverride ? "CURSOR_AGENT_BINARY" : cliOverride ? "CURSOR_CLI_BINARY" : null;
+  const override = agentOverride || cliOverride;
   if (override) {
-    return isRegularFile(override) ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `${overrideVar} path not found: ${override}. Update or unset ${overrideVar} to use default Cursor CLI discovery.`,
+        };
+      }
+      const stat = fs.statSync(override);
+      if (!stat.isFile()) {
+        const kind = stat.isDirectory() ? "a directory" : "not a regular file";
+        return {
+          binary: null,
+          error: `${overrideVar} must point to a file, not ${kind}: ${override}. Update or unset ${overrideVar} to use default Cursor CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err && err.code ? String(err.code) : null;
+      if (code === "ENOENT") {
+        return {
+          binary: null,
+          error: `${overrideVar} path not found: ${override}. Update or unset ${overrideVar} to use default Cursor CLI discovery.`,
+        };
+      }
+      return {
+        binary: null,
+        error: `${overrideVar} cannot be accessed (${override}${code ? `, ${code}` : ""}). Update or unset ${overrideVar} and try again.`,
+      };
+    }
   }
 
   const home = env.USERPROFILE || env.HOME || os.homedir();
@@ -156,14 +225,14 @@ export function discoverCursorBinary(
   }
 
   for (const candidate of primaryCandidates) {
-    if (isRegularFile(candidate)) return candidate;
+    if (isRegularFile(candidate)) return { binary: candidate, error: null };
   }
 
   const pathDirs = (env.PATH || "").split(pathDelim).filter(Boolean);
   for (const dir of pathDirs) {
     for (const ext of exts) {
       const full = pathMod.join(dir, `cursor-agent${ext}`);
-      if (isRegularFile(full)) return full;
+      if (isRegularFile(full)) return { binary: full, error: null };
     }
   }
 
@@ -190,65 +259,134 @@ export function discoverCursorBinary(
     seenFallback.add(candidate);
     if (!isRegularFile(candidate)) continue;
     if (verifyCandidate(candidate, platform, env)) {
-      return candidate;
+      return { binary: candidate, error: null };
     }
   }
 
-  return null;
+  return { binary: null, error: MISSING_CLI_HINT };
 }
 
-function parseFirstLine(text, maxLen = 80) {
-  const first = String(text || "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
-  return first ? first.slice(0, maxLen) : null;
+export function discoverCursorBinary(
+  env = process.env,
+  platform = process.platform,
+  verifyCandidate = verifyAgentCandidate,
+) {
+  return inspectCursorBinary(env, platform, verifyCandidate).binary;
+}
+
+function parseVersion(text) {
+  const first = String(text || "").trim().split(/\r?\n/, 1)[0].trim();
+  return /^(?:cursor(?:-agent| cli)?\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(first)
+    ? first.slice(0, 80)
+    : null;
+}
+
+function classifyCursorProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" && "code" in err && err.code ? String(err.code) : undefined;
+  if (code === "ETIMEDOUT") {
+    return `Cursor CLI version probe timed out after ${formatDuration(timeoutMs)} (category=probe_timeout, code=ETIMEDOUT). Run "cursor-agent --version" locally to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Cursor CLI version probe failed (category=permission_error, code=${code}). Ensure the binary is executable (for example, chmod +x) or update CURSOR_AGENT_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Cursor CLI version probe failed (category=cli_not_found, code=ENOENT). Verify that Cursor CLI is installed properly or update CURSOR_AGENT_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Cursor CLI version probe failed (category=invalid_executable, code=ENOEXEC). Verify that CURSOR_AGENT_BINARY points to a runnable executable.";
+  }
+  return `Cursor CLI version probe failed (category=spawn_error${code ? `, code=${code}` : ""}). Verify that Cursor CLI is installed and CURSOR_AGENT_BINARY points to a valid executable.`;
 }
 
 function probeCursorCli() {
-  const bin = discoverCursorBinary();
+  const { binary: bin, error: discoverError } = inspectCursorBinary();
   if (!bin) {
     return {
       available: false,
       binary_path: null,
       version: null,
-      error: MISSING_CLI_HINT,
+      error: discoverError || MISSING_CLI_HINT,
     };
   }
 
+  const probeTimeoutMs = resolveTimeoutMs("CURSOR_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
   const nonInteractiveEnv = { ...process.env, CI: "1", NO_COLOR: "1" };
-  let version = null;
+
+  let versionSpec;
   try {
-    const versionSpec = resolveSpawnSpec(bin, ["--version"]);
-    const out = spawnSync(versionSpec.command, versionSpec.args, {
-      encoding: "utf8",
-      timeout: 2000,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: nonInteractiveEnv,
-      ...versionSpec.options,
-    });
-    if (out.status === 0) {
-      version = parseFirstLine(out.stdout || out.stderr);
-    }
+    versionSpec = resolveSpawnSpec(bin, ["--version"]);
   } catch {
-    // Keep version null if --version fails.
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error:
+        "Cursor CLI version probe failed (category=invalid_executable). Verify CURSOR_AGENT_BINARY points to a valid executable.",
+    };
   }
+
+  const versionOut = spawnSync(versionSpec.command, versionSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
+    maxBuffer: PROBE_MAX_BUFFER,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: nonInteractiveEnv,
+    ...versionSpec.options,
+  });
+
+  if (versionOut.error) {
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: classifyCursorProbeSpawnError(versionOut.error, probeTimeoutMs),
+    };
+  }
+
+  if (versionOut.signal) {
+    const stderrText = String(versionOut.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const exitInfo = classifyChildExit(versionOut.status, versionOut.signal, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Cursor CLI version probe terminated by signal ${versionOut.signal} (category=${exitInfo.category}). Retry or run "cursor-agent --version" locally to inspect CLI diagnostics.`,
+    };
+  }
+
+  if (versionOut.status !== 0) {
+    const stderrText = String(versionOut.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const exitInfo = classifyChildExit(versionOut.status, null, stderrText);
+    return {
+      available: false,
+      binary_path: bin,
+      version: null,
+      error: `Cursor CLI version probe exited with code ${versionOut.status ?? "unknown"} (category=${exitInfo.category}). Run "cursor-agent --version" locally to inspect CLI diagnostics.`,
+    };
+  }
+
+  const version = parseVersion(versionOut.stdout);
 
   let authenticated = null;
   try {
     const statusSpec = resolveSpawnSpec(bin, ["status"]);
-    const out = spawnSync(statusSpec.command, statusSpec.args, {
+    const statusOut = spawnSync(statusSpec.command, statusSpec.args, {
       encoding: "utf8",
-      timeout: 2000,
+      timeout: probeTimeoutMs,
+      killSignal: "SIGKILL",
+      maxBuffer: PROBE_MAX_BUFFER,
       stdio: ["ignore", "pipe", "pipe"],
       env: nonInteractiveEnv,
       ...statusSpec.options,
     });
-    const combined = `${out.stdout || ""}\n${out.stderr || ""}`;
-    if (/not\s+logged\s+in|unauthenticated|login\s+required|authentication\s+required/i.test(combined)) {
-      authenticated = false;
-    } else if (/logged\s+in|authenticated/i.test(combined) && out.status === 0) {
-      authenticated = true;
+    if (!statusOut.error && !statusOut.signal) {
+      const combined = `${statusOut.stdout || ""}\n${statusOut.stderr || ""}`;
+      if (/not\s+logged\s+in|unauthenticated|login\s+required|authentication\s+required/i.test(combined)) {
+        authenticated = false;
+      } else if (/logged\s+in|authenticated/i.test(combined) && statusOut.status === 0) {
+        authenticated = true;
+      }
     }
   } catch {
     // Non-blocking status check is best-effort.
@@ -310,12 +448,34 @@ function sendError(id, code, message, data) {
 }
 
 let childProc = null;
+let childRl = null;
 let childInitialized = false;
 let childInitPromise = null;
+let childInitProc = null;
 let childNextId = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
 const activePromptTurns = new Map();
+
+function isChildAlive(proc = childProc) {
+  return Boolean(proc && !proc.killed && proc.exitCode === null && proc.signalCode === null);
+}
+
+function writeChildStdin(proc, payload) {
+  if (!isChildAlive(proc) || !proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) {
+    throw new ChildRpcError(-32000, "Cursor CLI child stdin is not writable");
+  }
+  proc.stdin.write(JSON.stringify(payload) + "\n");
+}
+
+function clearSessionHostPermissions(nativeSessionId) {
+  if (!nativeSessionId) return;
+  for (const [hostReqId, entry] of hostPermissions.entries()) {
+    if (entry && entry.sessionId === nativeSessionId) {
+      hostPermissions.delete(hostReqId);
+    }
+  }
+}
 
 function registerPromptTurn(nativeSessionId) {
   const turn = {
@@ -338,6 +498,7 @@ function unregisterPromptTurn(nativeSessionId, turn) {
   turns.delete(turn);
   if (turns.size === 0) {
     activePromptTurns.delete(nativeSessionId);
+    clearSessionHostPermissions(nativeSessionId);
   }
 }
 
@@ -381,24 +542,42 @@ export function classifyChildExit(code, signal, stderrText = "") {
   };
 }
 
-function resetChildState(reason, data) {
-  for (const [, pending] of childPending.entries()) {
-    pending.reject(new ChildRpcError(-32000, reason, data));
+function reapStalledChild(proc, rlToClose) {
+  if (childProc === proc) {
+    childProc = null;
+    childInitialized = false;
+    hostPermissions.clear();
   }
-  childPending.clear();
-  hostPermissions.clear();
-  childProc = null;
-  childInitialized = false;
-  childInitPromise = null;
+  if (childInitProc === proc) {
+    childInitPromise = null;
+    childInitProc = null;
+  }
+  if (rlToClose) {
+    try {
+      rlToClose.close();
+    } catch {
+      // Ignore readline close errors.
+    }
+    if (childRl === rlToClose) {
+      childRl = null;
+    }
+  }
+  if (proc && proc.exitCode === null && proc.signalCode === null) {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // Ignore reap errors.
+    }
+  }
 }
 
 function ensureCursorChild() {
-  if (childProc && !childProc.killed && childProc.exitCode === null) {
+  if (isChildAlive(childProc)) {
     return childProc;
   }
-  const bin = discoverCursorBinary();
+  const { binary: bin, error: discoverError } = inspectCursorBinary();
   if (!bin) {
-    throw new ChildRpcError(-32000, MISSING_CLI_HINT);
+    throw new ChildRpcError(-32000, discoverError || MISSING_CLI_HINT);
   }
   const spec = resolveSpawnSpec(bin, ["acp"]);
   const proc = spawn(spec.command, spec.args, {
@@ -408,13 +587,46 @@ function ensureCursorChild() {
   childProc = proc;
   childInitialized = false;
   childInitPromise = null;
+  childInitProc = null;
 
-  let stderrTail = "";
+  const stderrCollector = createStderrCollector(STDERR_CAPTURE_LIMIT);
   proc.stderr?.on("data", (chunk) => {
-    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2048);
+    stderrCollector.append(chunk);
+  });
+  proc.stdin?.on("error", () => {
+    // Handled by proc error/close listeners and guarded stdin writes.
   });
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+  childRl = rl;
+
+  let closed = false;
+  const failPendingForChild = (reason, data) => {
+    for (const [reqId, pending] of childPending.entries()) {
+      if (pending.proc !== proc) continue;
+      childPending.delete(reqId);
+      clearTimeout(pending.timer);
+      pending.reject(new ChildRpcError(-32000, reason, data));
+    }
+    try {
+      rl.close();
+    } catch {
+      // Ignore readline close errors.
+    }
+    if (childRl === rl) {
+      childRl = null;
+    }
+    if (childProc === proc) {
+      hostPermissions.clear();
+      childProc = null;
+      childInitialized = false;
+    }
+    if (childInitProc === proc) {
+      childInitPromise = null;
+      childInitProc = null;
+    }
+  };
+
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
@@ -427,8 +639,9 @@ function ensureCursorChild() {
 
     if (msg.id !== undefined && msg.method === undefined) {
       const pending = childPending.get(String(msg.id));
-      if (pending) {
+      if (pending && pending.proc === proc) {
         childPending.delete(String(msg.id));
+        clearTimeout(pending.timer);
         if (msg.error) {
           pending.reject(
             new ChildRpcError(
@@ -444,6 +657,8 @@ function ensureCursorChild() {
       return;
     }
 
+    if (childProc !== proc) return;
+
     if (msg.method === "session/update") {
       const nextParams = msg.params && typeof msg.params === "object" ? { ...msg.params } : msg.params;
       if (nextParams && nextParams.sessionId) {
@@ -454,34 +669,35 @@ function ensureCursorChild() {
     }
 
     if (msg.method === "session/request_permission") {
+      const nativeSessionId = toNativeId(String(msg.params?.sessionId || ""));
       const hostReqId = `cursorperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      hostPermissions.set(hostReqId, msg.id);
+      hostPermissions.set(hostReqId, { childReqId: msg.id, sessionId: nativeSessionId, proc });
       const nextParams = msg.params && typeof msg.params === "object" ? { ...msg.params } : msg.params;
       if (nextParams && nextParams.sessionId) {
-        nextParams.sessionId = toPrefixedId(String(nextParams.sessionId));
+        nextParams.sessionId = toPrefixedId(nativeSessionId);
       }
       writeOut({ ...msg, id: hostReqId, params: nextParams });
     }
   });
 
   proc.on("error", (err) => {
-    if (childProc === proc) {
-      const errCode =
-        err && typeof err === "object" && "code" in err && err.code
-          ? String(err.code)
-          : "SPAWN_ERROR";
-      resetChildState(
-        `cursor-agent acp spawn failed (category=spawn_error, code=${errCode}). ${MISSING_CLI_HINT}`,
-        { category: "spawn_error", code: errCode },
-      );
-    }
+    if (closed) return;
+    closed = true;
+    const errCode =
+      err && typeof err === "object" && "code" in err && err.code
+        ? String(err.code)
+        : "SPAWN_ERROR";
+    failPendingForChild(
+      `cursor-agent acp spawn failed (category=spawn_error, code=${errCode}). ${MISSING_CLI_HINT}`,
+      { category: "spawn_error", code: errCode },
+    );
   });
 
   proc.on("close", (code, signal) => {
-    if (childProc === proc) {
-      const exitInfo = classifyChildExit(code, signal, stderrTail);
-      resetChildState(exitInfo.message, exitInfo.data);
-    }
+    if (closed) return;
+    closed = true;
+    const exitInfo = classifyChildExit(code, signal, stderrCollector.getText());
+    failPendingForChild(exitInfo.message, exitInfo.data);
   });
 
   return proc;
@@ -490,46 +706,101 @@ function ensureCursorChild() {
 function childRequest(method, params) {
   const proc = ensureCursorChild();
   const id = childNextId++;
+  const timeoutMs =
+    method === "session/prompt"
+      ? resolveTimeoutMs("CURSOR_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS)
+      : resolveTimeoutMs("CURSOR_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
   return new Promise((resolve, reject) => {
-    childPending.set(String(id), { resolve, reject });
-    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    const timer = setTimeout(() => {
+      const pending = childPending.get(String(id));
+      if (!pending) return;
+      childPending.delete(String(id));
+      if (method === "session/prompt" && params?.sessionId) {
+        const nativeSessionId = toNativeId(String(params.sessionId));
+        clearSessionHostPermissions(nativeSessionId);
+        try {
+          writeChildStdin(proc, {
+            jsonrpc: "2.0",
+            method: "session/cancel",
+            params: { sessionId: nativeSessionId },
+          });
+        } catch {
+          // Ignore cancel write failures on dead/unwritable child.
+        }
+      } else if ((method === "initialize" || !childInitialized) && childProc === proc) {
+        reapStalledChild(proc, childRl);
+      }
+      reject(
+        new ChildRpcError(
+          -32000,
+          `Cursor CLI request '${method}' timed out after ${formatDuration(timeoutMs)}. Run "cursor-agent status" locally to inspect CLI diagnostics and retry.`,
+          { category: "timeout", method, timeoutMs },
+        ),
+      );
+    }, timeoutMs);
+    childPending.set(String(id), { resolve, reject, timer, proc });
+    try {
+      writeChildStdin(proc, { jsonrpc: "2.0", id, method, params });
+    } catch (err) {
+      childPending.delete(String(id));
+      clearTimeout(timer);
+      reject(
+        err instanceof ChildRpcError
+          ? err
+          : new ChildRpcError(
+              -32000,
+              `Failed to send '${method}' request to Cursor CLI. Retry or restart the session.`,
+            ),
+      );
+    }
   });
 }
 
 async function ensureChildInit() {
-  ensureCursorChild();
-  if (childInitialized) return;
-  if (!childInitPromise) {
-    childInitPromise = (async () => {
-      // Never auto-invoke `authenticate` (browser login flow) in headless ACP mode.
-      await childRequest("initialize", {
-        protocolVersion: PROTOCOL_VERSION,
-        clientInfo: { name: "AgentHub", version: "2.8.0" },
-        clientCapabilities: {},
-      });
-      childInitialized = true;
-    })().catch((err) => {
-      childInitPromise = null;
-      throw err;
-    });
+  const proc = ensureCursorChild();
+  if (childInitialized && childInitProc === proc) return;
+  if (childInitPromise && childInitProc === proc) {
+    return childInitPromise;
   }
-  await childInitPromise;
+  childInitProc = proc;
+  const initPromise = (async () => {
+    // Never auto-invoke `authenticate` (browser login flow) in headless ACP mode.
+    await childRequest("initialize", {
+      protocolVersion: PROTOCOL_VERSION,
+      clientInfo: { name: "AgentHub", version: "2.8.0" },
+      clientCapabilities: {},
+    });
+    if (childProc === proc) {
+      childInitialized = true;
+    }
+  })().catch((err) => {
+    if (childInitProc === proc) {
+      childInitPromise = null;
+      childInitProc = null;
+    }
+    throw err;
+  });
+  childInitPromise = initPromise;
+  await initPromise;
 }
 
 function forwardCancel(params = {}) {
-  if (!childProc || childProc.killed || childProc.exitCode !== null) return false;
+  if (!isChildAlive(childProc)) return false;
   const nextParams = {
     ...params,
     sessionId: toNativeId(String(params.sessionId || "")),
   };
-  childProc.stdin.write(
-    JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n",
-  );
-  return true;
+  try {
+    writeChildStdin(childProc, { jsonrpc: "2.0", method: "session/cancel", params: nextParams });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function cancelSession(params = {}) {
   const nativeSessionId = toNativeId(String(params.sessionId || ""));
+  clearSessionHostPermissions(nativeSessionId);
   const turns = activePromptTurns.get(nativeSessionId);
   let cancelledPending = false;
   let hasDispatched = false;
@@ -597,7 +868,15 @@ async function handleRequest(msg) {
         const nativeSessionId = toNativeId(String(params.sessionId || ""));
         const turn = registerPromptTurn(nativeSessionId);
         try {
-          await ensureChildInit();
+          try {
+            await ensureChildInit();
+          } catch (initErr) {
+            if (turn.cancelled) {
+              sendResult(id, { stopReason: "cancelled" });
+              break;
+            }
+            throw initErr;
+          }
           if (turn.cancelled) {
             sendResult(id, { stopReason: "cancelled" });
             break;
@@ -646,16 +925,20 @@ if (isMain) {
     }
 
     if (msg.id !== undefined && msg.method === undefined) {
-      const childReqId = hostPermissions.get(String(msg.id));
-      if (childReqId !== undefined && childProc && !childProc.killed && childProc.exitCode === null) {
+      const permEntry = hostPermissions.get(String(msg.id));
+      if (permEntry && isChildAlive(childProc) && permEntry.proc === childProc) {
         hostPermissions.delete(String(msg.id));
-        const reply = { jsonrpc: "2.0", id: childReqId };
+        const reply = { jsonrpc: "2.0", id: permEntry.childReqId };
         if (msg.error !== undefined) {
           reply.error = msg.error;
         } else {
           reply.result = msg.result;
         }
-        childProc.stdin.write(JSON.stringify(reply) + "\n");
+        try {
+          writeChildStdin(childProc, reply);
+        } catch {
+          // Ignore reply write failures if child exited.
+        }
       }
       return;
     }
@@ -670,14 +953,7 @@ if (isMain) {
     }
   });
 
-  rl.on("close", () => {
-    if (childProc && !childProc.killed) {
-      try {
-        childProc.kill();
-      } catch {
-        // Ignore cleanup errors.
-      }
-    }
-    process.exit(0);
-  });
+  rl.on("close", () => reapStalledChild(childProc, childRl));
+  process.once("SIGINT", () => rl.close());
+  process.once("SIGTERM", () => rl.close());
 }

@@ -2417,7 +2417,7 @@ rl.on("line", (line) => {
     }
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "copilot-cli", version: "1.0.129" } } }) + "\\n");
   } else if (msg.method === "session/new") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required: user-private-canary" } }) + "\\n");
   }
 });
 `,
@@ -2436,6 +2436,7 @@ rl.on("line", (line) => {
   assert.match(String(cProbeRaw.result?.version || ""), /1\.0\.129/);
   assert.equal(cUnauthNewRaw.error?.code, -32000);
   assert.match(String(cUnauthNewRaw.error?.message || ""), /copilot login/i);
+  assert.ok(!JSON.stringify(cUnauthNewRaw).includes("user-private-canary"));
 
   // 5c. Two-turn session/new + session/prompt streaming + session/cancel
   const fakeCancelBin = writeFakeCopilotCli(
@@ -3074,6 +3075,36 @@ process.exit(1);
   assert.equal(cSecretAcpProbe.authenticated, false);
   assert.match(String(cSecretAcpProbe.error || ""), /copilot login/i);
   assert.equal(String(cSecretAcpProbe.error || "").includes(secretAcpProbeToken), false);
+
+  const rejectedAcp = writeFakeCopilotCli(
+    "fake-copilot-invalid-initialize",
+    `
+import readline from "node:readline";
+if (process.argv.includes("--version")) {
+  process.stdout.write("workspace=private-version-canary\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const request = JSON.parse(line);
+  const reply = process.env.INVALID_PROTOCOL
+    ? { result: { protocolVersion: 2 } }
+    : { error: { code: -32603, message: "private-rpc-canary" } };
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply }) + "\\n");
+});
+`,
+  );
+  for (const invalid of ["", "1"]) {
+    const [failure] = await callAdapter(
+      copilotPluginDir,
+      isolatedCopilotEnv({ COPILOT_CLI_BIN: rejectedAcp, INVALID_PROTOCOL: invalid }),
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(failure.available, false);
+    assert.equal(failure.version, null);
+    assert.match(failure.error, invalid ? /protocol version 1/i : /rejected ACP initialization/i);
+    assert.doesNotMatch(JSON.stringify(failure), /private-(version|rpc)-canary/);
+  }
 
   const secretChildExitToken = "ghp_SECRET_CHILD_EXIT_TOKEN_777";
   const fakeSecretChildExitBin = writeFakeCopilotCli(

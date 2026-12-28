@@ -46,11 +46,22 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   const authLog = process.env.FAKE_CURSOR_AUTH_LOG || "";
   const exitMode = process.env.FAKE_CURSOR_EXIT_MODE || "";
   const eventLog = process.env.FAKE_CURSOR_EVENT_LOG || "";
+  const stallInitMarker = process.env.FAKE_CURSOR_STALL_INIT_MARKER || "";
+  const stallInitPidFile = process.env.FAKE_CURSOR_STALL_INIT_PID || "";
   const logEvent = (entry) => {
     if (eventLog) fs.appendFileSync(eventLog, JSON.stringify(entry) + "\\n");
   };
 
   if (args.includes("--version")) {
+    const versionMode = process.env.FAKE_CURSOR_VERSION_MODE || "";
+    if (versionMode === "noisy_zero") {
+      process.stdout.write("workspace=private-probe-canary\\n");
+      process.exit(0);
+    }
+    if (versionMode === "stderr_only_zero") {
+      process.stderr.write("9.9.9-stderr-only\\n");
+      process.exit(0);
+    }
     process.stdout.write("2026.12.23-045d656\\n");
     process.exit(0);
   }
@@ -104,6 +115,17 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
 
     const { id, method, params = {} } = msg;
     if (method === "initialize") {
+      if (stallInitMarker && !fs.existsSync(stallInitMarker)) {
+        fs.writeFileSync(stallInitMarker, "stalled\\n", "utf8");
+        if (stallInitPidFile) {
+          fs.writeFileSync(stallInitPidFile, String(process.pid), "utf8");
+        }
+        process.on("SIGTERM", () => {
+          // Intentionally ignore SIGTERM to verify SIGKILL reaping.
+        });
+        setInterval(() => {}, 10000);
+        return;
+      }
       if (params.protocolVersion !== 1) {
         send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Expected protocolVersion 1" } });
         return;
@@ -191,6 +213,46 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         ? params.prompt.map((p) => p?.text || "").join(" ")
         : "";
       logEvent({ method: "session/prompt", sessionId: sid, promptText });
+
+      if (promptText.includes("WAIT_PERM_ONLY")) {
+        const permId = "child_perm_" + sid + "_" + sess.turns;
+        pendingPerms.set(permId, (permResult) => {
+          send({
+            jsonrpc: "2.0",
+            id,
+            result: { stopReason: "end_turn", turn: sess.turns, permissionOutcome: permResult?.outcome || null },
+          });
+        });
+        send({
+          jsonrpc: "2.0",
+          id: permId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "tc_wait_" + sid, title: "Wait permission" },
+            options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
+          },
+        });
+        return;
+      }
+
+      if (promptText.includes("HANG_WITH_PERM")) {
+        const permId = "child_perm_hang_" + sid + "_" + sess.turns;
+        pendingPerms.set(permId, () => {
+          logEvent({ method: "stale_perm_replied", sessionId: sid, permId });
+        });
+        send({
+          jsonrpc: "2.0",
+          id: permId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "tc_hang_" + sid, title: "Hanging permission" },
+            options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
+          },
+        });
+        return;
+      }
 
       if (promptText.includes("CANCEL_TURN")) {
         send({
@@ -669,7 +731,344 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       assert.ok(!curSignalSerialized.includes(piiNoteMarker), "stderr private note marker leaked in signal exit response");
     }
 
-    console.log("PASS: cursor_cli ACP plugin fixture, auth, discovery, exit sanitization & Windows shim tests");
+    // 5f. Explicit override diagnostics, fail-closed --version probes, SIGKILL reaping & RPC timeouts
+    const {
+      inspectCursorBinary,
+    } = await import(pathToFileURL(path.join(rootDir, "plugins/cursor-cli/adapter.mjs")).href);
+
+    // 5f-1. Missing and directory overrides for CURSOR_AGENT_BINARY & CURSOR_CLI_BINARY
+    const missingCliVarPath = path.join(fakeCursorDir, "missing-cli-var-binary");
+    const overrideDirPath = path.join(fakeCursorDir, "override-is-dir");
+    fs.mkdirSync(overrideDirPath, { recursive: true });
+
+    const missingInspect = inspectCursorBinary(
+      { HOME: isolatedHome, USERPROFILE: isolatedHome, CURSOR_AGENT_BINARY: missingBinPath },
+      "linux",
+    );
+    assert.equal(missingInspect.binary, null);
+    assert.match(missingInspect.error || "", /CURSOR_AGENT_BINARY/);
+    assert.ok((missingInspect.error || "").includes(missingBinPath));
+
+    const missingCliInspect = inspectCursorBinary(
+      { HOME: isolatedHome, USERPROFILE: isolatedHome, CURSOR_CLI_BINARY: missingCliVarPath },
+      "linux",
+    );
+    assert.equal(missingCliInspect.binary, null);
+    assert.match(missingCliInspect.error || "", /CURSOR_CLI_BINARY/);
+    assert.ok((missingCliInspect.error || "").includes(missingCliVarPath));
+
+    const dirInspect = inspectCursorBinary(
+      { HOME: isolatedHome, USERPROFILE: isolatedHome, CURSOR_AGENT_BINARY: overrideDirPath },
+      "linux",
+    );
+    assert.equal(dirInspect.binary, null);
+    assert.match(dirInspect.error || "", /CURSOR_AGENT_BINARY/);
+    assert.match(dirInspect.error || "", /directory/i);
+    assert.ok((dirInspect.error || "").includes(overrideDirPath));
+    assert.equal(
+      discoverCursorBinary(
+        { HOME: isolatedHome, USERPROFILE: isolatedHome, CURSOR_AGENT_BINARY: overrideDirPath },
+        "linux",
+      ),
+      null,
+    );
+
+    const [dirProbeResp] = await callAdapterRaw(
+      path.join(rootDir, "plugins/cursor-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, CURSOR_AGENT_BINARY: overrideDirPath },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(dirProbeResp.result?.available, false);
+    assert.equal(dirProbeResp.result?.binary_path, null);
+    assert.equal(dirProbeResp.result?.version, null);
+    assert.match(dirProbeResp.result?.error || "", /CURSOR_AGENT_BINARY/);
+    assert.match(dirProbeResp.result?.error || "", /directory/i);
+    assert.ok((dirProbeResp.result?.error || "").includes(overrideDirPath));
+
+    // 5f-2. Fail-closed --version probes (0644, exit-2, SIGTERM, hanging/SIGKILL, stdout-only version, invalid timeout fallback)
+    const probeCanary = "PROBE_SECRET_CANARY_424242";
+
+    const exit2Bin = path.join(fakeCursorDir, process.platform === "win32" ? "exit2.cmd" : "exit2-cursor");
+    if (process.platform === "win32") {
+      fs.writeFileSync(exit2Bin, `@echo off\r\necho ${probeCanary} 1>&2\r\nexit /b 2\r\n`, "utf8");
+    } else {
+      fs.writeFileSync(exit2Bin, `#!/bin/sh\necho "${probeCanary}" >&2\nexit 2\n`, "utf8");
+      fs.chmodSync(exit2Bin, 0o755);
+    }
+    const [exit2ProbeResp] = await callAdapterRaw(
+      path.join(rootDir, "plugins/cursor-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, CURSOR_AGENT_BINARY: exit2Bin },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(exit2ProbeResp.result?.available, false);
+    assert.equal(exit2ProbeResp.result?.version, null);
+    assert.match(exit2ProbeResp.result?.error || "", /code 2/i);
+    assert.ok(
+      !JSON.stringify(exit2ProbeResp).includes(probeCanary),
+      "exit-2 probe must not leak raw stderr",
+    );
+
+    if (process.platform !== "win32") {
+      // Non-executable 0644 binary
+      const nonExecBin = path.join(fakeCursorDir, "non-exec-cursor");
+      fs.writeFileSync(nonExecBin, "#!/bin/sh\necho 1.0.0\n", "utf8");
+      fs.chmodSync(nonExecBin, 0o644);
+      const [nonExecProbeResp] = await callAdapterRaw(
+        path.join(rootDir, "plugins/cursor-cli"),
+        { HOME: tmpHome, USERPROFILE: tmpHome, CURSOR_AGENT_BINARY: nonExecBin },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(nonExecProbeResp.result?.available, false);
+      assert.equal(nonExecProbeResp.result?.version, null);
+      assert.match(nonExecProbeResp.result?.error || "", /EACCES|permission/i);
+
+      // SIGTERM self-terminating --version binary
+      const sigtermBin = path.join(fakeCursorDir, "sigterm-cursor");
+      fs.writeFileSync(
+        sigtermBin,
+        `#!/usr/bin/env node\nprocess.stderr.write("${probeCanary}\\n");\nprocess.kill(process.pid, "SIGTERM");\n`,
+        "utf8",
+      );
+      fs.chmodSync(sigtermBin, 0o755);
+      const [sigtermProbeResp] = await callAdapterRaw(
+        path.join(rootDir, "plugins/cursor-cli"),
+        { HOME: tmpHome, USERPROFILE: tmpHome, CURSOR_AGENT_BINARY: sigtermBin },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(sigtermProbeResp.result?.available, false);
+      assert.equal(sigtermProbeResp.result?.version, null);
+      assert.match(sigtermProbeResp.result?.error || "", /SIGTERM/i);
+      assert.ok(
+        !JSON.stringify(sigtermProbeResp).includes(probeCanary),
+        "SIGTERM probe must not leak raw stderr",
+      );
+
+      // Hanging --version binary that ignores SIGTERM -> must be reaped via SIGKILL
+      const hangProbePidFile = path.join(fakeCursorDir, "hang-probe.pid");
+      const hangProbeBin = path.join(fakeCursorDir, "hang-probe-cursor");
+      fs.writeFileSync(
+        hangProbeBin,
+        `#!/usr/bin/env node
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(hangProbePidFile)}, String(process.pid), "utf8");
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 10000);
+`,
+        "utf8",
+      );
+      fs.chmodSync(hangProbeBin, 0o755);
+      const [hangProbeResp] = await callAdapterRaw(
+        path.join(rootDir, "plugins/cursor-cli"),
+        {
+          HOME: tmpHome,
+          USERPROFILE: tmpHome,
+          CURSOR_AGENT_BINARY: hangProbeBin,
+          CURSOR_PROBE_TIMEOUT_MS: "200",
+        },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(hangProbeResp.result?.available, false);
+      assert.equal(hangProbeResp.result?.version, null);
+      assert.match(hangProbeResp.result?.error || "", /timed out|ETIMEDOUT/i);
+      const hangProbePid = Number(fs.readFileSync(hangProbePidFile, "utf8").trim());
+      assert.ok(Number.isInteger(hangProbePid) && hangProbePid > 0);
+      let hangProbeAlive = true;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        try {
+          process.kill(hangProbePid, 0);
+          await new Promise((r) => setTimeout(r, 25));
+        } catch (err) {
+          if (err && err.code === "ESRCH") {
+            hangProbeAlive = false;
+            break;
+          }
+        }
+      }
+      assert.equal(hangProbeAlive, false, "Hanging --version probe child ignoring SIGTERM must be reaped with SIGKILL");
+    }
+
+    // stdout-only version parsing and invalid timeout fallback
+    const [stderrOnlyVerResp] = await callAdapterRaw(
+      path.join(rootDir, "plugins/cursor-cli"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CURSOR_AGENT_BINARY: fakeCursorBin,
+        FAKE_CURSOR_VERSION_MODE: "stderr_only_zero",
+        CURSOR_PROBE_TIMEOUT_MS: "-5",
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(stderrOnlyVerResp.result?.available, true);
+    assert.equal(stderrOnlyVerResp.result?.version, null, "Version must be parsed from stdout only");
+    const [noisyVersion] = await callAdapterRaw(
+      path.join(rootDir, "plugins/cursor-cli"),
+      { HOME: tmpHome, USERPROFILE: tmpHome, CURSOR_AGENT_BINARY: fakeCursorBin, FAKE_CURSOR_VERSION_MODE: "noisy_zero" },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(noisyVersion.result?.available, true);
+    assert.equal(noisyVersion.result?.version, null);
+    assert.ok(!JSON.stringify(noisyVersion).includes("private-probe-canary"));
+
+    // 5f-3. Stalled initialize handshake timeout -> SIGKILL reap + clean retry on same adapter
+    const stallInitMarker = path.join(fakeCursorDir, "stall-init-once.marker");
+    const stallInitPidFile = path.join(fakeCursorDir, "stall-init.pid");
+    const [stallFirstResp, stallRetryResp] = await callAdapterRaw(
+      path.join(rootDir, "plugins/cursor-cli"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CURSOR_AGENT_BINARY: fakeCursorBin,
+        FAKE_CURSOR_STALL_INIT_MARKER: stallInitMarker,
+        FAKE_CURSOR_STALL_INIT_PID: stallInitPidFile,
+        CURSOR_REQUEST_TIMEOUT_MS: "250",
+      },
+      [
+        ["session/new", { cwd: workspaceDir, mcpServers: [] }],
+        ["session/new", { cwd: workspaceDir, mcpServers: [] }],
+      ],
+    );
+    assert.equal(stallFirstResp.error?.code, -32000);
+    assert.match(stallFirstResp.error?.message || "", /timed out/i);
+    assert.equal(stallRetryResp.result?.sessionId, "cursor_native_cur_1");
+    if (process.platform !== "win32" && fs.existsSync(stallInitPidFile)) {
+      const stalledPid = Number(fs.readFileSync(stallInitPidFile, "utf8").trim());
+      assert.ok(Number.isInteger(stalledPid) && stalledPid > 0);
+      let stalledAlive = true;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        try {
+          process.kill(stalledPid, 0);
+          await new Promise((r) => setTimeout(r, 25));
+        } catch (err) {
+          if (err && err.code === "ESRCH") {
+            stalledAlive = false;
+            break;
+          }
+        }
+      }
+      assert.equal(stalledAlive, false, "Stalled initialize child ignoring SIGTERM must be reaped with SIGKILL");
+    }
+
+    // 5f-4. session/prompt timeout sends session/cancel with native sessionId and preserves other session's pending approval
+    const promptTimeoutEventLog = path.join(fakeCursorDir, "prompt-timeout-events.jsonl");
+    const timeoutChild = spawn(process.execPath, cursorManifest.runtime.args, {
+      cwd: cursorPluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CURSOR_AGENT_BINARY: fakeCursorBin,
+        FAKE_CURSOR_AUTH_MODE: "authenticated",
+        FAKE_CURSOR_EVENT_LOG: promptTimeoutEventLog,
+        CURSOR_PROMPT_TIMEOUT_MS: "500",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const timeoutRl = readline.createInterface({ input: timeoutChild.stdout, crlfDelay: Infinity });
+    const timeoutPending = new Map();
+    const timeoutPerms = new Map();
+    const timeoutPermWaiters = new Map();
+    let timeoutNextId = 1;
+
+    timeoutRl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && timeoutPending.has(msg.id)) {
+        const p = timeoutPending.get(msg.id);
+        timeoutPending.delete(msg.id);
+        p.resolve(msg);
+        return;
+      }
+      if (msg.method === "session/request_permission") {
+        const sid = String(msg.params?.sessionId || "");
+        timeoutPerms.set(sid, msg);
+        const waiter = timeoutPermWaiters.get(sid);
+        if (waiter) {
+          timeoutPermWaiters.delete(sid);
+          waiter(msg);
+        }
+      }
+    });
+
+    const timeoutRpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = timeoutNextId++;
+        timeoutPending.set(id, { resolve });
+        timeoutChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const waitForPerm = (prefixedSid) => {
+      if (timeoutPerms.has(prefixedSid)) return Promise.resolve(timeoutPerms.get(prefixedSid));
+      return new Promise((resolve) => timeoutPermWaiters.set(prefixedSid, resolve));
+    };
+
+    try {
+      await timeoutRpc("initialize", { protocolVersion: 1 });
+      await timeoutRpc("session/load", { sessionId: "cursor_sess_a", cwd: workspaceDir, mcpServers: [] });
+      await timeoutRpc("session/load", { sessionId: "cursor_sess_b", cwd: workspaceDir, mcpServers: [] });
+
+      // Start session A prompt first so it hits CURSOR_PROMPT_TIMEOUT_MS before session B.
+      const sessAPermPromise = waitForPerm("cursor_sess_a");
+      const sessAPromptPromise = timeoutRpc("session/prompt", {
+        sessionId: "cursor_sess_a",
+        prompt: [{ type: "text", text: "HANG_WITH_PERM" }],
+      });
+      const sessAPerm = await sessAPermPromise;
+
+      // Stagger session B start so its own timeout is well after session A times out.
+      await new Promise((r) => setTimeout(r, 250));
+      const sessBPermPromise = waitForPerm("cursor_sess_b");
+      const sessBPromptPromise = timeoutRpc("session/prompt", {
+        sessionId: "cursor_sess_b",
+        prompt: [{ type: "text", text: "WAIT_PERM_ONLY" }],
+      });
+      const sessBPerm = await sessBPermPromise;
+
+      const sessAResp = await sessAPromptPromise;
+      assert.equal(sessAResp.error?.code, -32000);
+      assert.match(sessAResp.error?.message || "", /timed out/i);
+
+      // Replying to timed-out session A's stale permission should be ignored.
+      timeoutChild.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: sessAPerm.id,
+          result: { outcome: { outcome: "selected", optionId: "allow_once" } },
+        }) + "\n",
+      );
+
+      // Session B's pending approval must still be intact and complete normally when replied to.
+      timeoutChild.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: sessBPerm.id,
+          result: { outcome: { outcome: "selected", optionId: "allow_once" } },
+        }) + "\n",
+      );
+      const sessBResp = await sessBPromptPromise;
+      assert.equal(sessBResp.result?.stopReason, "end_turn");
+      assert.equal(sessBResp.result?.permissionOutcome?.optionId, "allow_once");
+
+      const promptTimeoutEvents = fs
+        .readFileSync(promptTimeoutEventLog, "utf8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      assert.ok(
+        promptTimeoutEvents.some((e) => e.method === "session/cancel" && e.sessionId === "sess_a"),
+        "Prompt timeout must send session/cancel with native sessionId",
+      );
+      assert.ok(
+        !promptTimeoutEvents.some((e) => e.method === "stale_perm_replied"),
+        "Timed-out session's pending approval must be cleared on timeout",
+      );
+    } finally {
+      timeoutRl.close();
+      timeoutChild.kill();
+    }
+
+    console.log("PASS: cursor_cli ACP plugin fixture, auth, discovery, probe hardening, timeout & Windows shim tests");
 
   }
 }

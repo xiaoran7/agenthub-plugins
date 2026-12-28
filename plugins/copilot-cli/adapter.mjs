@@ -218,24 +218,14 @@ export function discoverCopilotBinary(env = process.env, platform = process.plat
   return inspectCopilotBinary(env, platform).binary;
 }
 
-function isAuthError(code, message) {
-  const text = String(message || "");
-  if (code === -32000 && /auth|login|sign\s*in|credential|token|unauthorized/i.test(text)) {
-    return true;
-  }
-  return /authentication required|not authenticated|unauthenticated|login required|run [`']?copilot login[`']?/i.test(
-    text,
+function isAuthError(message) {
+  return /\b(unauthenticated|unauthorized|not authenticated|login required|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+(?:token|credentials?|api[\s_-]?key)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|copilot\s+login|401)\b/i.test(
+    String(message || ""),
   );
 }
 
-export function formatAuthDiagnostic(rawMessage) {
-  const detail = String(rawMessage || "").trim();
-  const base =
-    "GitHub Copilot CLI authentication required. Run `copilot login` in your terminal to sign in, then retry.";
-  if (!detail || /copilot login/i.test(detail)) {
-    return detail || base;
-  }
-  return `${base} (${detail})`;
+export function formatAuthDiagnostic() {
+  return "GitHub Copilot CLI authentication required. Run `copilot login` in your terminal to sign in, then retry.";
 }
 
 function isStdioFlagRejected(stderrText, errorMessage) {
@@ -273,11 +263,7 @@ function classifyCopilotExitDiagnostics(code, signal, stderrText) {
     };
   }
   const text = String(stderrText || "");
-  if (
-    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+(?:token|credentials?|api[\s_-]?key)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|copilot\s+login|401)\b/i.test(
-      text,
-    )
-  ) {
+  if (isAuthError(text)) {
     return {
       category: "authentication error",
       hint: "Run `copilot login` in your terminal to sign in, then retry.",
@@ -414,6 +400,7 @@ function unregisterTurn(sessionKey, turn) {
   turns.delete(turn);
   if (turns.size === 0) {
     activeTurns.delete(sessionKey);
+    clearSessionPermissions(turn.instance, sessionKey);
   }
 }
 
@@ -676,16 +663,8 @@ function spawnCopilotChild(bin, acpArgs) {
     settleInstanceClose(formatCopilotSpawnError(err));
   });
 
-  proc.on("exit", (code, signal) => {
+  proc.on("close", (code, signal) => {
     settleInstanceClose(formatCopilotExitError(code, signal, stderrCollector.getText()));
-  });
-
-  proc.on("close", () => {
-    try {
-      rl.close();
-    } catch {
-      // ignore
-    }
   });
 
   return instance;
@@ -770,7 +749,10 @@ async function ensureChildInit() {
       }
       const instance = spawnCopilotChild(bin, acpArgs);
       try {
-        await childRequest(instance, "initialize", initParams, requestTimeoutMs);
+        const init = await childRequest(instance, "initialize", initParams, requestTimeoutMs);
+        if (init?.protocolVersion !== ACP_PROTOCOL_VERSION) {
+          throw createRpcError(-32000, "GitHub Copilot CLI did not negotiate ACP protocol version 1.");
+        }
         if (!isInstanceAlive(instance) || activeChild !== instance) {
           throw createRpcError(-32000, "GitHub Copilot CLI ACP process exited during initialize");
         }
@@ -836,7 +818,7 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
       return;
     }
 
-    const finish = (outcome, { immediateKill = false } = {}) => {
+    const finish = (outcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -845,7 +827,7 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
       } catch {
         // ignore
       }
-      if (immediateKill && proc.exitCode === null && proc.signalCode === null) {
+      if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
         let done = false;
         const complete = () => {
           if (done) return;
@@ -860,22 +842,17 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
         forceKillChild(proc);
         return;
       }
-      terminateChildProcess(proc, { graceMs: 200, immediate: false });
       resolve(outcome);
     };
 
     const timer = setTimeout(() => {
-      finish(
-        {
-          ok: false,
-          stderr: stderrCollector.getText(),
-          rpcError: false,
-          timedOut: true,
-          error: `GitHub Copilot CLI ACP probe (${acpArgs.join(" ")}) timed out after ${formatDuration(timeoutMs)} (probe timeout). Run \`copilot --version\` in a terminal to verify the CLI is responsive.`,
-          code: -32000,
-        },
-        { immediateKill: true },
-      );
+      finish({
+        ok: false,
+        stderr: stderrCollector.getText(),
+        timedOut: true,
+        error: `GitHub Copilot CLI ACP probe (${acpArgs.join(" ")}) timed out after ${formatDuration(timeoutMs)} (probe timeout). Run \`copilot --version\` in a terminal to verify the CLI is responsive.`,
+        code: -32000,
+      });
     }, timeoutMs);
 
     if (proc.stdin) {
@@ -909,13 +886,10 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
             error: msg.error.message || "Copilot CLI ACP initialize error",
             code: typeof msg.error.code === "number" ? msg.error.code : -32000,
           });
+        } else if (msg.result?.protocolVersion !== ACP_PROTOCOL_VERSION) {
+          finish({ ok: false, error: "GitHub Copilot CLI did not negotiate ACP protocol version 1." });
         } else {
-          finish({
-            ok: true,
-            stderr: stderrCollector.getText(),
-            rpcError: false,
-            result: msg.result ?? null,
-          });
+          finish({ ok: true });
         }
       }
     });
@@ -930,7 +904,7 @@ async function probeAcpInitialize(bin, acpArgs, timeoutMs) {
       });
     });
 
-    proc.on("exit", (code, signal) => {
+    proc.on("close", (code, signal) => {
       const stderrText = stderrCollector.getText();
       const status = signal
         ? `terminated by signal ${signal}`
@@ -1040,11 +1014,10 @@ async function runProbe() {
     };
   }
 
-  const firstLine = String(out.stdout || "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find(Boolean);
-  const version = firstLine ? firstLine.slice(0, 120) : null;
+  const firstLine = String(out.stdout || "").trim().split(/\r?\n/, 1)[0].trim();
+  const version = /^(?:(?:github )?copilot(?: cli)?\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine)
+    ? firstLine.slice(0, 120)
+    : null;
 
   let acpArgs = ["--acp", "--stdio"];
   let acpProbe = await probeAcpInitialize(bin, acpArgs, probeTimeoutMs);
@@ -1056,22 +1029,22 @@ async function runProbe() {
   if (!acpProbe.ok) {
     if (
       acpProbe.exitCategory === "authentication error" ||
-      isAuthError(acpProbe.code, acpProbe.error) ||
-      isAuthError(acpProbe.code, acpProbe.stderr)
+      isAuthError(acpProbe.error) ||
+      isAuthError(acpProbe.stderr)
     ) {
       return {
         available: false,
         binary_path: bin,
         version,
         authenticated: false,
-        error: formatAuthDiagnostic(acpProbe.rpcError ? acpProbe.error : ""),
+        error: formatAuthDiagnostic(),
       };
     }
     return {
       available: false,
       binary_path: bin,
       version,
-      error: acpProbe.error,
+      error: acpProbe.rpcError ? "GitHub Copilot CLI rejected ACP initialization." : acpProbe.error,
     };
   }
 
@@ -1212,8 +1185,8 @@ async function handleRequest(msg) {
   } catch (err) {
     const code = typeof err?.code === "number" ? err.code : -32000;
     const rawMsg = err instanceof Error ? err.message : String(err);
-    if (isAuthError(code, rawMsg)) {
-      sendError(id, -32000, formatAuthDiagnostic(rawMsg));
+    if (isAuthError(rawMsg)) {
+      sendError(id, -32000, formatAuthDiagnostic());
     } else {
       sendError(id, code, rawMsg);
     }
