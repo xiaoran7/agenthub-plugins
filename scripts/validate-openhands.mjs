@@ -337,6 +337,7 @@ rl.on("line", (line) => {
       }
       if (!hungOnce) {
         fs.writeFileSync(hangInitOnceFile, JSON.stringify({ hungOnce: true, pid: process.pid }), "utf8");
+        setInterval(() => {}, 60_000);
         return;
       }
     }
@@ -910,6 +911,21 @@ setInterval(() => {}, 1000);
     );
     fs.chmodSync(ohHangScript, 0o755);
 
+    const noisyVersionScript = path.join(ohDiagDir, "openhands-noisy-version.mjs");
+    fs.writeFileSync(
+      noisyVersionScript,
+      `#!${process.execPath}\nprocess.stderr.write("SECRET_TOKEN=${syntheticSecretCanary}\\n");\n`,
+      { mode: 0o755 },
+    );
+    const [noisyProbe] = await callAdapter(
+      ohPluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, OPENHANDS_BINARY: noisyVersionScript },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(noisyProbe.available, true);
+    assert.equal(noisyProbe.version, null);
+    assert.ok(!JSON.stringify(noisyProbe).includes(syntheticSecretCanary));
+
     // 0644 non-executable file -> EACCES probe failure
     const [ohProbeEacces] = await callAdapter(
       ohPluginDir,
@@ -1036,8 +1052,9 @@ setInterval(() => {}, 1000);
   if (fs.existsSync(fakeOhPidFile)) fs.unlinkSync(fakeOhPidFile);
   const initTimeoutSession = await runOpenHandsLiveSession({
     FAKE_HANG_INIT_ONCE_FILE: hangInitOnceFile,
+    FAKE_IGNORE_SIGTERM: "1",
     OPENHANDS_REQUEST_TIMEOUT_MS: "250",
-    OPENHANDS_KILL_GRACE_MS: "80",
+    OPENHANDS_KILL_GRACE_MS: "2000",
   });
   const initTimedOut = await initTimeoutSession.rpc("session/new", { cwd: ohHostRoot, mcpServers: [] });
   assert.equal(initTimedOut.error?.code, -32000);

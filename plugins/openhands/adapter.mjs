@@ -88,39 +88,6 @@ function clearSessionHostPermissions(nativeId) {
   }
 }
 
-function terminateProcessWithEscalation(proc) {
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
-  try {
-    if (proc.stdin && !proc.stdin.destroyed) {
-      proc.stdin.end();
-    }
-  } catch {
-    // ignore
-  }
-  try {
-    proc.kill("SIGTERM");
-  } catch {
-    // process may have already exited
-  }
-  const graceMs = getKillGraceMs();
-  const killTimer = setTimeout(() => {
-    cleanupTimers.delete(killTimer);
-    if (proc.exitCode === null && proc.signalCode === null) {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }
-  }, graceMs);
-  if (typeof killTimer.unref === "function") killTimer.unref();
-  cleanupTimers.add(killTimer);
-  proc.once("exit", () => {
-    clearTimeout(killTimer);
-    cleanupTimers.delete(killTimer);
-  });
-}
-
 function formatOpenHandsSpawnError(bin, err) {
   const code = err && typeof err === "object" ? err.code : undefined;
   if (code === "EACCES" || code === "EPERM") {
@@ -259,12 +226,11 @@ function probeOpenHandsBinary(bin) {
       error: `OpenHands CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
     };
   }
-  const text = (out.stdout || out.stderr || "").trim();
-  const firstLine = text.split(/\r?\n/)[0]?.trim().slice(0, 120) || null;
+  const firstLine = (out.stdout || "").trim().split(/\r?\n/, 1)[0].trim();
   return {
     available: true,
     binary_path: bin,
-    version: firstLine,
+    version: /^(?:openhands(?: cli)?\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine) ? firstLine.slice(0, 120) : null,
     error: null,
   };
 }
@@ -602,7 +568,7 @@ function childRequest(method, params) {
             // ignore
           }
         }
-        terminateProcessWithEscalation(proc);
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
       }
       reject(
         new Error(
