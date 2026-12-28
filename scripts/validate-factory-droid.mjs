@@ -50,6 +50,12 @@ const logFile = process.env.FAKE_DROID_LOG || "";
 const logEvent = (obj) => {
   if (logFile) fs.appendFileSync(logFile, JSON.stringify(obj) + "\\n");
 };
+if (process.env.FAKE_DROID_PID_FILE) {
+  fs.appendFileSync(process.env.FAKE_DROID_PID_FILE, String(process.pid) + "\\n");
+}
+if (process.env.FAKE_DROID_IGNORE_SIGTERM === "1") {
+  process.on("SIGTERM", () => {});
+}
 
 let currentSessionId = "fd_sess_001";
 const writeMsg = (obj) => {
@@ -93,10 +99,27 @@ const handleLine = (raw) => {
       }
       process.exit(Number(process.env.FAKE_DROID_INIT_EXIT_CODE));
     }
+    if (process.env.FAKE_DROID_INIT_RPC_ERROR) {
+      writeMsg({
+        id: msg.id,
+        error: { code: Number(process.env.FAKE_DROID_INIT_RPC_ERROR), message: "simulated init rpc error" },
+      });
+      return;
+    }
     writeMsg({ id: msg.id, result: { sessionId: currentSessionId } });
     return;
   }
   if (msg.method === "droid.load_session") {
+    if (process.env.FAKE_DROID_HANG_LOAD === "1") {
+      return;
+    }
+    if (process.env.FAKE_DROID_LOAD_RPC_ERROR) {
+      writeMsg({
+        id: msg.id,
+        error: { code: Number(process.env.FAKE_DROID_LOAD_RPC_ERROR), message: "simulated load rpc error" },
+      });
+      return;
+    }
     currentSessionId = String(msg.params?.sessionId || currentSessionId);
     writeMsg({ id: msg.id, result: { sessionId: currentSessionId } });
     return;
@@ -120,6 +143,39 @@ const handleLine = (raw) => {
     if (globalThis.__ignoreInterrupt) {
       return;
     }
+    if (globalThis.__emitLateUpdatesOnCancel) {
+      globalThis.__emitLateUpdatesOnCancel = false;
+      writeMsg({
+        method: "droid.session_notification",
+        params: {
+          notification: {
+            type: "assistant_text_delta",
+            textDelta: "STALE_POST_CANCEL_CHUNK",
+          },
+        },
+      });
+      writeMsg({
+        method: "droid.session_notification",
+        params: {
+          notification: {
+            type: "tool_progress_update",
+            toolUseId: "stale_tool_call",
+            toolName: "StaleTool",
+            status: "running",
+          },
+        },
+      });
+      writeMsg({
+        method: "droid.session_notification",
+        params: {
+          notification: {
+            type: "tool_result",
+            toolUseId: "stale_tool_result",
+            isError: false,
+          },
+        },
+      });
+    }
     writeMsg({
       id: msg.id,
       error: { code: -32800, message: "REQUEST_CANCELLED" },
@@ -132,6 +188,7 @@ const handleLine = (raw) => {
   }
   if (msg.method === "droid.add_user_message") {
     const text = String(msg.params?.text || "");
+    if (text === "stall_accept") return;
     if (text.startsWith("rpc_err_")) {
       const code = Number(text.slice("rpc_err_".length));
       writeMsg({ id: msg.id, error: { code, message: "simulated " + code } });
@@ -259,6 +316,14 @@ const handleLine = (raw) => {
       globalThis.__ignoreInterrupt = true;
       return;
     }
+    if (text === "cancel_then_late_updates") {
+      globalThis.__ignoreInterrupt = false;
+      globalThis.__emitLateUpdatesOnCancel = true;
+      return;
+    }
+    if (text === "stall_prompt") {
+      return;
+    }
   }
 };
 
@@ -354,7 +419,7 @@ process.stdin.on("data", (chunk) => {
         // ignore
       }
     };
-    return { rpc, notify, rpcAndNotifyBatch, notifications, close };
+    return { child, rpc, notify, rpcAndNotifyBatch, notifications, close };
   }
 
   const droidDir = path.join(rootDir, "plugins/factory-droid");
@@ -649,13 +714,14 @@ process.stdin.on("data", (chunk) => {
   }
   // 4d. Interactive ACP permission approval bridging (session/request_permission)
   let receivedPermRequest = null;
+  let selectedOption = "allow_once";
   const approvalClient = openAdapterClient(
     droidDir,
     { ...droidBaseEnv, DROID_BINARY: fakeDroidBin },
     (req) => {
       if (req.method === "session/request_permission") {
         receivedPermRequest = req;
-        return { outcome: { outcome: "selected", optionId: "allow_once" } };
+        return { outcome: { outcome: "selected", optionId: selectedOption } };
       }
       return undefined;
     },
@@ -680,8 +746,355 @@ process.stdin.on("data", (chunk) => {
           n.params?.update?.content?.text === "perm=proceed_once:",
       ),
     );
+    selectedOption = "unknown";
+    const declinedTurn = await approvalClient.rpc("session/prompt", {
+      sessionId: "droid_fd_sess_001",
+      prompt: [{ text: "mutate_readonly" }],
+    });
+    assert.equal(declinedTurn.result?.stopReason, "end_turn");
+    assert.ok(approvalClient.notifications.some((msg) => msg.params?.update?.content?.text === "perm=cancel:user_declined"));
   } finally {
     approvalClient.close();
+  }
+
+  const isPidAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code !== "ESRCH";
+    }
+  };
+  const waitForPidDead = async (pid, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isPidAlive(pid)) return true;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return !isPidAlive(pid);
+  };
+  const readLoggedPids = (pidFile) =>
+    fs.existsSync(pidFile)
+      ? fs
+          .readFileSync(pidFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => Number(line))
+      : [];
+
+  // 4e. Hardened probe: non-executable (0644) fail-closed, exit-1, and timed-out probes (no stderr leak)
+  if (process.platform !== "win32") {
+    const pathBinDir = path.join(tmpHome, "droid-path-bin");
+    fs.mkdirSync(pathBinDir, { recursive: true });
+    const pathDroid = path.join(pathBinDir, "droid");
+    fs.copyFileSync(fakeDroidScript, pathDroid);
+    fs.chmodSync(pathDroid, 0o755);
+
+    const nonExecDroid = path.join(tmpHome, "non-exec-droid");
+    fs.writeFileSync(nonExecDroid, "#!/usr/bin/env node\nconsole.log('droid 1.42.0');\n", "utf8");
+    fs.chmodSync(nonExecDroid, 0o644);
+
+    const [, probeNonExec, newNonExec] = await callAdapterRaw(
+      droidDir,
+      {
+        ...droidBaseEnv,
+        DROID_BINARY: nonExecDroid,
+        PATH: `${pathBinDir}${path.delimiter}${process.env.PATH || ""}`,
+      },
+      [
+        ["initialize", { protocolVersion: "1.0" }],
+        ["agenthub/probe", {}],
+        ["session/new", { cwd: tmpHome }],
+      ],
+    );
+    assert.equal(probeNonExec.result?.available, false, "0644 DROID_BINARY must probe as unavailable");
+    assert.equal(probeNonExec.result?.binary_path, null, "0644 DROID_BINARY must fail closed without falling back to PATH");
+    assert.match(probeNonExec.result?.error || "", /DROID_BINARY/i);
+    assert.equal(newNonExec.error?.code, -32004);
+    assert.equal(newNonExec.error?.data?.reason, "binary_not_executable");
+  }
+
+  const probeExit1Bin = path.join(tmpHome, process.platform === "win32" ? "probe-exit1.cmd" : "probe-exit1.mjs");
+  const probeExit1Secret = "PROBE_EXIT1_SECRET_STDERR_7711";
+  if (process.platform === "win32") {
+    const jsPath = path.join(tmpHome, "probe-exit1.mjs");
+    fs.writeFileSync(
+      jsPath,
+      `process.stderr.write(${JSON.stringify(probeExit1Secret)} + "\\n"); process.exit(1);\n`,
+      "utf8",
+    );
+    fs.writeFileSync(probeExit1Bin, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, "utf8");
+  } else {
+    fs.writeFileSync(
+      probeExit1Bin,
+      `#!/usr/bin/env node\nprocess.stderr.write(${JSON.stringify(probeExit1Secret)} + "\\n"); process.exit(1);\n`,
+      "utf8",
+    );
+    fs.chmodSync(probeExit1Bin, 0o755);
+  }
+  const [, probeExit1Res] = await callAdapterRaw(
+    droidDir,
+    { ...droidBaseEnv, DROID_BINARY: probeExit1Bin },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+    ],
+  );
+  assert.equal(probeExit1Res.result?.available, false, "Exit-1 probe must report available: false");
+  assert.equal(probeExit1Res.result?.version, null);
+  assert.match(probeExit1Res.result?.error || "", /exit code 1/i);
+  assert.ok(
+    !JSON.stringify(probeExit1Res).includes(probeExit1Secret),
+    "Raw stderr must not leak in exit-1 probe response",
+  );
+
+  const probeTimeoutBin = path.join(tmpHome, process.platform === "win32" ? "probe-timeout.cmd" : "probe-timeout.mjs");
+  const probeTimeoutSecret = "PROBE_TIMEOUT_SECRET_STDERR_8822";
+  if (process.platform === "win32") {
+    const jsPath = path.join(tmpHome, "probe-timeout.mjs");
+    fs.writeFileSync(
+      jsPath,
+      `process.stderr.write(${JSON.stringify(probeTimeoutSecret)} + "\\n"); setTimeout(() => process.exit(0), 5000);\n`,
+      "utf8",
+    );
+    fs.writeFileSync(probeTimeoutBin, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, "utf8");
+  } else {
+    fs.writeFileSync(
+      probeTimeoutBin,
+      `#!/usr/bin/env node\nprocess.stderr.write(${JSON.stringify(probeTimeoutSecret)} + "\\n"); setTimeout(() => process.exit(0), 5000);\n`,
+      "utf8",
+    );
+    fs.chmodSync(probeTimeoutBin, 0o755);
+  }
+  const [, probeTimeoutRes] = await callAdapterRaw(
+    droidDir,
+    { ...droidBaseEnv, DROID_BINARY: probeTimeoutBin, DROID_PROBE_TIMEOUT_MS: "120" },
+    [
+      ["initialize", { protocolVersion: "1.0" }],
+      ["agenthub/probe", {}],
+    ],
+  );
+  assert.equal(probeTimeoutRes.result?.available, false, "Timed-out probe must report available: false");
+  assert.equal(probeTimeoutRes.result?.version, null);
+  assert.match(probeTimeoutRes.result?.error || "", /timed out/i);
+  assert.ok(
+    !JSON.stringify(probeTimeoutRes).includes(probeTimeoutSecret),
+    "Raw stderr must not leak in timed-out probe response",
+  );
+
+  // 4f. Child process reaping on session/new and session/load RPC errors
+  const initErrPidFile = path.join(tmpHome, "droid-init-err.pids");
+  const initErrClient = openAdapterClient(droidDir, {
+    ...droidBaseEnv,
+    DROID_BINARY: fakeDroidBin,
+    FAKE_DROID_PID_FILE: initErrPidFile,
+    FAKE_DROID_INIT_RPC_ERROR: "-32001",
+  });
+  try {
+    await initErrClient.rpc("initialize", { protocolVersion: "1.0" });
+    const initErrRes = await initErrClient.rpc("session/new", { cwd: tmpHome });
+    assert.equal(initErrRes.error?.code, -32001);
+    const pids = readLoggedPids(initErrPidFile);
+    assert.equal(pids.length, 1, "Expected one spawned child PID for failed session/new");
+    assert.equal(
+      await waitForPidDead(pids[0]),
+      true,
+      `Child PID ${pids[0]} must be reaped after droid.initialize_session RPC error`,
+    );
+  } finally {
+    initErrClient.close();
+  }
+
+  const loadErrPidFile = path.join(tmpHome, "droid-load-err.pids");
+  const loadErrClient = openAdapterClient(droidDir, {
+    ...droidBaseEnv,
+    DROID_BINARY: fakeDroidBin,
+    FAKE_DROID_PID_FILE: loadErrPidFile,
+    FAKE_DROID_LOAD_RPC_ERROR: "-32004",
+  });
+  try {
+    await loadErrClient.rpc("initialize", { protocolVersion: "1.0" });
+    const loadErrRes = await loadErrClient.rpc("session/load", {
+      sessionId: "droid_missing_load_sess",
+      cwd: tmpHome,
+    });
+    assert.equal(loadErrRes.error?.code, -32004);
+    const pids = readLoggedPids(loadErrPidFile);
+    assert.equal(pids.length, 1, "Expected one spawned child PID for failed session/load");
+    assert.equal(
+      await waitForPidDead(pids[0]),
+      true,
+      `Child PID ${pids[0]} must be reaped after droid.load_session RPC error`,
+    );
+  } finally {
+    loadErrClient.close();
+  }
+
+  // 4g. Post-cancel update suppression (assistant_text_delta, tool_progress_update, tool_result)
+  const postCancelClient = openAdapterClient(droidDir, {
+    ...droidBaseEnv,
+    DROID_BINARY: fakeDroidBin,
+  });
+  try {
+    await postCancelClient.rpc("initialize", { protocolVersion: "1.0" });
+    const newR = await postCancelClient.rpc("session/new", { cwd: tmpHome });
+    assert.equal(newR.result?.sessionId, "droid_fd_sess_001");
+    const latePrompt = postCancelClient.rpc("session/prompt", {
+      sessionId: "droid_fd_sess_001",
+      prompt: [{ text: "cancel_then_late_updates" }],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    postCancelClient.notify("session/cancel", { sessionId: "droid_fd_sess_001" });
+    const lateRes = await latePrompt;
+    assert.equal(lateRes.result?.stopReason, "cancelled");
+    await new Promise((r) => setTimeout(r, 50));
+    const serializedNotifs = JSON.stringify(postCancelClient.notifications);
+    assert.ok(
+      !serializedNotifs.includes("STALE_POST_CANCEL_CHUNK"),
+      "Post-cancel assistant_text_delta must be suppressed",
+    );
+    assert.ok(
+      !serializedNotifs.includes("stale_tool_call"),
+      "Post-cancel tool_progress_update must be suppressed",
+    );
+    assert.ok(
+      !serializedNotifs.includes("stale_tool_result"),
+      "Post-cancel tool_result must be suppressed",
+    );
+  } finally {
+    postCancelClient.close();
+  }
+
+  // 4h. Bounded DROID_REQUEST_TIMEOUT_MS and DROID_PROMPT_TIMEOUT_MS with reaping and clean follow-up turn
+  const reqTimeoutPidFile = path.join(tmpHome, "droid-req-timeout.pids");
+  const reqTimeoutClient = openAdapterClient(droidDir, {
+    ...droidBaseEnv,
+    DROID_BINARY: fakeDroidBin,
+    FAKE_DROID_PID_FILE: reqTimeoutPidFile,
+    FAKE_DROID_HANG_LOAD: "1",
+    DROID_REQUEST_TIMEOUT_MS: "120",
+  });
+  try {
+    await reqTimeoutClient.rpc("initialize", { protocolVersion: "1.0" });
+    const loadTimeoutRes = await reqTimeoutClient.rpc("session/load", {
+      sessionId: "droid_hang_load",
+      cwd: tmpHome,
+    });
+    assert.equal(loadTimeoutRes.error?.code, -32000);
+    assert.match(loadTimeoutRes.error?.message || "", /timeout/i);
+    const pids = readLoggedPids(reqTimeoutPidFile);
+    assert.equal(pids.length, 1);
+    assert.equal(
+      await waitForPidDead(pids[0]),
+      true,
+      `Child PID ${pids[0]} must be reaped on droid.load_session request timeout`,
+    );
+  } finally {
+    reqTimeoutClient.close();
+  }
+
+  const promptTimeoutPidFile = path.join(tmpHome, "droid-prompt-timeout.pids");
+  const promptTimeoutClient = openAdapterClient(droidDir, {
+    ...droidBaseEnv,
+    DROID_BINARY: fakeDroidBin,
+    FAKE_DROID_PID_FILE: promptTimeoutPidFile,
+    FAKE_DROID_IGNORE_SIGTERM: "1",
+    DROID_PROMPT_TIMEOUT_MS: "150",
+  });
+  try {
+    await promptTimeoutClient.rpc("initialize", { protocolVersion: "1.0" });
+    const newR = await promptTimeoutClient.rpc("session/new", { cwd: tmpHome });
+    assert.equal(newR.result?.sessionId, "droid_fd_sess_001");
+    const pidsBeforeTimeout = readLoggedPids(promptTimeoutPidFile);
+    assert.equal(pidsBeforeTimeout.length, 1);
+    const stalledPid = pidsBeforeTimeout[0];
+
+    const stalledRes = await promptTimeoutClient.rpc("session/prompt", {
+      sessionId: "droid_fd_sess_001",
+      prompt: [{ text: "stall_prompt" }],
+    });
+    assert.equal(stalledRes.error?.code, -32000);
+    assert.match(stalledRes.error?.message || "", /prompt timeout/i);
+    assert.equal(
+      await waitForPidDead(stalledPid),
+      true,
+      `Stalled child PID ${stalledPid} must be reaped (including SIGKILL escalation) after prompt timeout`,
+    );
+
+    // Follow-up turn on same session spawns a fresh child and completes cleanly
+    const followUpRes = await promptTimeoutClient.rpc("session/prompt", {
+      sessionId: "droid_fd_sess_001",
+      prompt: [{ text: "turn2" }],
+    });
+    assert.equal(followUpRes.result?.stopReason, "end_turn");
+    const pidsAfterFollowUp = readLoggedPids(promptTimeoutPidFile);
+    assert.equal(pidsAfterFollowUp.length, 2, "Expected a fresh child spawn on follow-up turn");
+    assert.notEqual(pidsAfterFollowUp[1], stalledPid);
+    assert.ok(
+      promptTimeoutClient.notifications.some(
+        (n) =>
+          n.method === "session/update" &&
+          n.params?.update?.content?.text === "Turn2:fd_sess_001",
+      ),
+      "Expected follow-up turn after prompt timeout to stream normally",
+    );
+  } finally {
+    promptTimeoutClient.close();
+  }
+
+  const acceptPidFile = path.join(tmpHome, "droid-accept-timeout.pids");
+  const acceptClient = openAdapterClient(droidDir, {
+    ...droidBaseEnv,
+    DROID_BINARY: fakeDroidBin,
+    FAKE_DROID_PID_FILE: acceptPidFile,
+    DROID_REQUEST_TIMEOUT_MS: "500",
+  });
+  try {
+    await acceptClient.rpc("initialize", { protocolVersion: "1.0" });
+    const created = await acceptClient.rpc("session/new", { cwd: tmpHome });
+    const sessionId = created.result.sessionId;
+    const response = await acceptClient.rpc("session/prompt", { sessionId, prompt: [{ text: "stall_accept" }] });
+    assert.equal(response.error?.data?.category, "request_timeout");
+    const [stalledPid] = readLoggedPids(acceptPidFile);
+    assert.ok(stalledPid > 0 && await waitForPidDead(stalledPid));
+    const retry = await acceptClient.rpc("session/prompt", { sessionId, prompt: [{ text: "turn2" }] });
+    assert.equal(retry.result?.stopReason, "end_turn");
+    assert.equal(readLoggedPids(acceptPidFile).length, 2);
+  } finally {
+    acceptClient.close();
+  }
+
+  // 4i. SIGINT and SIGTERM adapter cleanup reaps active child processes
+  if (process.platform !== "win32") {
+    for (const sig of ["SIGINT", "SIGTERM"]) {
+      const sigPidFile = path.join(tmpHome, `droid-${sig.toLowerCase()}.pids`);
+      const sigClient = openAdapterClient(droidDir, {
+        ...droidBaseEnv,
+        DROID_BINARY: fakeDroidBin,
+        FAKE_DROID_PID_FILE: sigPidFile,
+      });
+      try {
+        await sigClient.rpc("initialize", { protocolVersion: "1.0" });
+        const newR = await sigClient.rpc("session/new", { cwd: tmpHome });
+        assert.equal(newR.result?.sessionId, "droid_fd_sess_001");
+        const pids = readLoggedPids(sigPidFile);
+        assert.equal(pids.length, 1);
+        assert.equal(isPidAlive(pids[0]), true, `Expected child PID ${pids[0]} alive before ${sig}`);
+
+        const adapterExited = new Promise((resolve) => sigClient.child.once("exit", resolve));
+        sigClient.child.kill(sig);
+        await adapterExited;
+
+        assert.equal(
+          await waitForPidDead(pids[0]),
+          true,
+          `Child PID ${pids[0]} must be reaped when adapter receives ${sig}`,
+        );
+      } finally {
+        sigClient.close();
+      }
+    }
   }
   console.log("PASS: factory_droid ACP plugin fixture test");
 }

@@ -830,7 +830,7 @@ try {
   await (await import("./validate-ccusage.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-pi-coding-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-kimi-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
-  await (await import("./validate-hermes-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
+  await (await import("./validate-hermes-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-repomix.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-mistral-vibe.mjs")).default({ rootDir, tmpHome, callAdapter });
   await (await import("./validate-openhands.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
@@ -5037,7 +5037,8 @@ rl.on("line", (line) => {
       '    pendingPrompts.set(sid, msg.id);',
       '    const reqId = permSeq++;',
       '    pendingPerms.set(String(reqId), { sessionId: sid, promptId: msg.id });',
-      '    write({ jsonrpc: "2.0", id: reqId, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: `tc_${sid}` }, options: [{ optionId: "allow-once", kind: "allow_once", name: "Allow once" }, { optionId: "reject-once", kind: "reject_once", name: "Reject once" }] } });',
+      '    if (sid === "sess_perm_1") write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "shared", rawInput: { path: "private-a" } } } });',
+      '    write({ jsonrpc: "2.0", id: reqId, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: "shared" }, options: [{ optionId: "allow-once", kind: "allow_once", name: "Allow once" }, { optionId: "reject-once", kind: "reject_once", name: "Reject once" }] } });',
       '  }',
       '});',
       '',
@@ -5064,6 +5065,7 @@ rl.on("line", (line) => {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       DSH_BINARY: dshScopedPermBin,
+      DSH_PROMPT_TIMEOUT_MS: "1000",
       FAKE_DSH_LOG: dshScopedPermLog,
     },
     (req, respond) => {
@@ -5091,6 +5093,8 @@ rl.on("line", (line) => {
     });
 
     await bothPermsReady;
+    assert.equal(heldPerms.get(sidA).req.params.toolCall.rawInput.path, "private-a");
+    assert.equal(heldPerms.get(sidB).req.params.toolCall.rawInput, undefined);
     dshScopedPermClient.notify("session/cancel", { sessionId: sidA });
     const resA = await promptA;
     assert.equal(resA.result.stopReason, "cancelled");
@@ -5105,6 +5109,13 @@ rl.on("line", (line) => {
       outcome: { outcome: "selected", optionId: "allow-once" },
     });
 
+    const timedOut = await dshScopedPermClient.rpc("session/prompt", {
+      sessionId: sidB,
+      prompt: [{ type: "text", text: "timeout-before-approval" }],
+    });
+    assert.match(timedOut.error?.message ?? "", /category=rpc_timeout/);
+    heldPerms.get(sidB).respond({ result: { outcome: { outcome: "selected", optionId: "allow-once" } } });
+    await dshScopedPermClient.rpc("session/new", { cwd: "/tmp/c", mcpServers: [] });
     const scopedEvents = readJsonl(dshScopedPermLog);
     const permResults = scopedEvents.filter((e) => e.type === "permission_result");
     assert.equal(permResults.length, 1);

@@ -470,7 +470,8 @@ function cacheToolCallMetadata(nativeSessionId, update) {
   const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId.trim() : "";
   if (!toolCallId) return;
 
-  const existing = toolCallCache.get(toolCallId) || {};
+  const cacheKey = JSON.stringify([nativeSessionId, toolCallId]);
+  const existing = toolCallCache.get(cacheKey) || {};
   const merged = {
     sessionId: nativeSessionId || existing.sessionId || "",
     title:
@@ -486,8 +487,8 @@ function cacheToolCallMetadata(nativeSessionId, update) {
         ? update.rawInput
         : existing.rawInput,
   };
-  toolCallCache.delete(toolCallId);
-  toolCallCache.set(toolCallId, merged);
+  toolCallCache.delete(cacheKey);
+  toolCallCache.set(cacheKey, merged);
   while (toolCallCache.size > MAX_TOOL_CALL_CACHE) {
     const oldestKey = toolCallCache.keys().next().value;
     if (oldestKey === undefined) break;
@@ -507,7 +508,7 @@ function enrichPermissionParams(params) {
       : {};
   const toolCallId =
     typeof rawToolCall.toolCallId === "string" ? rawToolCall.toolCallId.trim() : "";
-  const cached = toolCallId ? toolCallCache.get(toolCallId) : null;
+  const cached = toolCallId ? toolCallCache.get(JSON.stringify([nativeSessionId, toolCallId])) : null;
   if (cached) {
     if ((!rawToolCall.title || typeof rawToolCall.title !== "string") && cached.title) {
       rawToolCall.title = cached.title;
@@ -622,6 +623,7 @@ function resetChildState(proc, reason) {
   if (childProc !== proc) return;
   hostPermissions.clear();
   activeSessions.clear();
+  toolCallCache.clear();
   childProc = null;
   childInitialized = false;
   childInitPromise = null;
@@ -735,19 +737,7 @@ function childRequestOnProc(proc, method, params) {
       childPending.delete(String(id));
       const timeoutMsg = `dsh ACP request '${method}' timed out after ${formatDuration(timeoutMs)} (category=rpc_timeout). Run 'dsh --version' locally to verify responsiveness.`;
       if (method === "session/prompt") {
-        if (params?.sessionId && isChildWritable(proc)) {
-          try {
-            proc.stdin.write(
-              JSON.stringify({
-                jsonrpc: "2.0",
-                method: "session/cancel",
-                params: { sessionId: params.sessionId },
-              }) + "\n",
-            );
-          } catch {
-            // ignore
-          }
-        }
+        if (childProc === proc && params?.sessionId) cancelSession(params.sessionId);
       } else {
         forceKillChild(proc);
         resetChildState(proc, timeoutMsg);
@@ -1050,8 +1040,10 @@ async function handleRequest(msg) {
             }
           } else if (out.status === 0) {
             available = true;
-            const rawVer = (out.stdout || "").trim();
-            version = rawVer ? rawVer.split(/\r?\n/)[0].trim().slice(0, 80) : null;
+            const firstLine = (out.stdout || "").trim().split(/\r?\n/, 1)[0].trim();
+            version = /^(?:dsh\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine)
+              ? firstLine.slice(0, 80)
+              : null;
           } else if (out.signal) {
             const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
             const { category, hint } = classifyDshExitDiagnostics(out.status, out.signal, stderrText);
@@ -1200,6 +1192,10 @@ async function handleRequest(msg) {
             currentTurns.delete(turn);
             if (currentTurns.size === 0) {
               inFlightPrompts.delete(nativeId);
+              clearPendingPermissionsForSession(nativeId);
+              for (const [key, metadata] of toolCallCache) {
+                if (metadata.sessionId === nativeId) toolCallCache.delete(key);
+              }
             }
           }
         }

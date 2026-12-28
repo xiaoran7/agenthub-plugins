@@ -27,7 +27,7 @@ dsh --profile agenthub-acp --from-default-profile acp
 | `DSH_HOME` | *(inherited)* | Optional DSH home directory override for full profile/state isolation. |
 | `DSH_PROBE_TIMEOUT_MS` | `2500` | Timeout in milliseconds for `agenthub/probe` (`dsh --version`, force-killed with `SIGKILL` on timeout, `1 MiB` buffer cap). |
 | `DSH_REQUEST_TIMEOUT_MS` | `30000` | Timeout in milliseconds for control RPCs (`initialize`, `session/list`, `session/new`, `session/resume`, `session/set_config_option`). Stalled control RPCs force-kill and reset the child so the next request recovers. |
-| `DSH_PROMPT_TIMEOUT_MS` | `600000` | Timeout in milliseconds for `session/prompt`. On timeout, forwards `session/cancel` for the native session ID. |
+| `DSH_PROMPT_TIMEOUT_MS` | `600000` | Timeout in milliseconds for `session/prompt`. Cancels only the affected session and discards stale permission replies. Tool metadata is scoped to its native session, even when tool IDs are reused. |
 
 ## Diagnostics & Failure Handling
 
