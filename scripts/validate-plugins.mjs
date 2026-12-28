@@ -1185,11 +1185,432 @@ try {
 
   console.log("PASS: gemini_cli async cache, history fallback & concurrent initialize tests");
 
+  // 3c. Gemini CLI isolated fake-CLI ACP lifecycle, probe, shim, permission, cancel, init dedupe & reaping tests
+  const gemShimDir = path.join(tmpHome, "gem-win-shims");
+  const gemShimDistDir = path.join(gemShimDir, "node_modules", "@google", "gemini-cli", "dist");
+  fs.mkdirSync(gemShimDistDir, { recursive: true });
+  const gemShimJs = path.join(gemShimDistDir, "index.js");
+  fs.writeFileSync(gemShimJs, "console.log('0.14.2');\n");
+  const gemQuotedTildeShim = path.join(gemShimDir, "gemini-quoted.cmd");
+  fs.writeFileSync(
+    gemQuotedTildeShim,
+    '@ECHO off\r\n"%_prog%" "%~dp0\\node_modules\\@google\\gemini-cli\\dist\\index.js" %*\r\n',
+  );
+  const gemUnquotedTildeShim = path.join(gemShimDir, "gemini-unquoted.cmd");
+  fs.writeFileSync(
+    gemUnquotedTildeShim,
+    "@ECHO off\r\nnode %~dp0\\node_modules\\@google\\gemini-cli\\dist\\index.js %*\r\n",
+  );
+  const gemFallbackShim = path.join(gemShimDir, "gemini-fallback.cmd");
+  fs.writeFileSync(gemFallbackShim, "@ECHO off\r\necho fallback\r\n");
+
+  const { resolveSpawnSpec: resolveGeminiShimSpec } = await import(
+    pathToFileURL(path.join(rootDir, "plugins/gemini-cli/adapter.mjs")).href
+  );
+  const quotedSpec = resolveGeminiShimSpec(gemQuotedTildeShim, ["--experimental-acp"], "win32");
+  assert.equal(quotedSpec.command, process.execPath);
+  assert.deepEqual(quotedSpec.args, [gemShimJs, "--experimental-acp"]);
+  assert.equal(quotedSpec.options.shell, undefined);
+  assert.equal(quotedSpec.options.windowsHide, true);
+
+  const unquotedSpec = resolveGeminiShimSpec(gemUnquotedTildeShim, ["--version"], "win32");
+  assert.equal(unquotedSpec.command, process.execPath);
+  assert.deepEqual(unquotedSpec.args, [gemShimJs, "--version"]);
+  assert.equal(unquotedSpec.options.shell, undefined);
+
+  assert.throws(
+    () => resolveGeminiShimSpec(path.join(gemShimDir, "bad&calc.cmd"), ["--version"], "win32"),
+    /Unsafe shell metacharacter in Windows command path/,
+  );
+  assert.throws(
+    () => resolveGeminiShimSpec(gemFallbackShim, ["--version", "a&b"], "win32"),
+    /Unsafe shell metacharacter in Windows command argument/,
+  );
+
+  if (process.platform !== "win32") {
+    const gemIsoDir = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-gem-fakecli-"));
+    try {
+      const gemIsoHome = path.join(gemIsoDir, "home");
+      fs.mkdirSync(gemIsoHome, { recursive: true });
+      const gemPluginDir = path.join(rootDir, "plugins/gemini-cli");
+      const gemBaseEnv = { HOME: gemIsoHome, USERPROFILE: gemIsoHome, GEMINI_CLI_HOME: gemIsoHome, PATH: "" };
+
+      // Missing binary probe
+      const [gemMissingProbe] = await callAdapter(gemPluginDir, gemBaseEnv, [["agenthub/probe", {}]]);
+      assert.equal(gemMissingProbe.available, false);
+      assert.equal(gemMissingProbe.binary_path, null);
+      assert.equal(gemMissingProbe.version, null);
+      assert.ok(gemMissingProbe.error);
+
+      // Non-executable 0644 file in first PATH dir must be skipped in favor of executable in second PATH dir
+      const shadowDir1 = path.join(gemIsoDir, "path-shadow-1");
+      const shadowDir2 = path.join(gemIsoDir, "path-shadow-2");
+      fs.mkdirSync(shadowDir1, { recursive: true });
+      fs.mkdirSync(shadowDir2, { recursive: true });
+      const nonExecShadow = path.join(shadowDir1, "gemini");
+      fs.writeFileSync(nonExecShadow, "#!/bin/sh\necho 9.9.9\n");
+      fs.chmodSync(nonExecShadow, 0o644);
+      const execReal = path.join(shadowDir2, "gemini");
+      fs.writeFileSync(
+        execReal,
+        `#!${process.execPath}\nprocess.stdout.write("Warning: experimental\\nAccount: secret@example.invalid\\ngemini-cli v0.14.2-beta.1\\n");\n`,
+      );
+      fs.chmodSync(execReal, 0o755);
+
+      const [gemShadowProbe] = await callAdapter(
+        gemPluginDir,
+        { ...gemBaseEnv, PATH: `${shadowDir1}${path.delimiter}${shadowDir2}` },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(gemShadowProbe.available, true);
+      assert.equal(gemShadowProbe.binary_path, execReal);
+      assert.equal(gemShadowProbe.version, "0.14.2-beta.1");
+      assert.equal(gemShadowProbe.error, null);
+      assert.ok(!JSON.stringify(gemShadowProbe).includes("secret@example.invalid"));
+
+      // Probe with non-version noisy stdout must return version: null without leaking raw stdout
+      const noisyNoVerBin = path.join(gemIsoDir, "gemini-noisy-nover");
+      fs.writeFileSync(
+        noisyNoVerBin,
+        `#!${process.execPath}\nprocess.stdout.write("Welcome!\\nAccount: secret2@example.invalid\\n");\n`,
+      );
+      fs.chmodSync(noisyNoVerBin, 0o755);
+      const [gemNoVerProbe] = await callAdapter(
+        gemPluginDir,
+        { ...gemBaseEnv, GEMINI_BINARY: noisyNoVerBin },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(gemNoVerProbe.available, true);
+      assert.equal(gemNoVerProbe.binary_path, noisyNoVerBin);
+      assert.equal(gemNoVerProbe.version, null);
+      assert.ok(!JSON.stringify(gemNoVerProbe).includes("secret2@example.invalid"));
+
+      // Probe timeout against a SIGTERM-ignoring binary must SIGKILL and return binary_path: null
+      const ignoreTermProbeBin = path.join(gemIsoDir, "gemini-probe-ignore-term");
+      fs.writeFileSync(
+        ignoreTermProbeBin,
+        `#!${process.execPath}\nprocess.on("SIGTERM", () => {});\nsetInterval(() => {}, 60000);\n`,
+      );
+      fs.chmodSync(ignoreTermProbeBin, 0o755);
+      const [gemSigkillProbe] = await callAdapter(
+        gemPluginDir,
+        { ...gemBaseEnv, GEMINI_BINARY: ignoreTermProbeBin, GEMINI_PROBE_TIMEOUT_MS: "150" },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(gemSigkillProbe.available, false);
+      assert.equal(gemSigkillProbe.binary_path, null);
+      assert.equal(gemSigkillProbe.version, null);
+      assert.match(gemSigkillProbe.error || "", /timed out|probe timeout/i);
+
+      // Isolated fake Gemini CLI supporting ACP lifecycle, streaming, load, cancel, permissions, init dedupe, and reaping
+      const fakeGemLog = path.join(gemIsoDir, "fake-cli-log.jsonl");
+      const fakeGemPidFile = path.join(gemIsoDir, "fake-cli.pid");
+      const fakeGemFailFlag = path.join(gemIsoDir, "fail-first-init.flag");
+      const fakeGemCli = path.join(gemIsoDir, "fake-gemini-cli.mjs");
+      fs.writeFileSync(
+        fakeGemCli,
+        `#!${process.execPath}
+import fs from "node:fs";
+import readline from "node:readline";
+
+if (process.argv.includes("--version")) {
+  process.stdout.write("gemini-cli 0.14.2\\n");
+  process.exit(0);
+}
+
+const logPath = process.env.FAKE_GEMINI_LOG;
+const pidPath = process.env.FAKE_GEMINI_PID_FILE;
+const failFirstInitPath = process.env.FAKE_GEMINI_FAIL_FIRST_INIT;
+if (process.env.FAKE_GEMINI_IGNORE_SIGTERM === "1") {
+  process.on("SIGTERM", () => {});
+}
+if (pidPath) {
+  fs.writeFileSync(pidPath, String(process.pid));
+}
+
+const appendLog = (entry) => {
+  if (logPath) fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n");
+};
+const writeMsg = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+
+let nextSess = 1;
+const turnsBySess = new Map();
+const pendingPermResolvers = new Map();
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  appendLog({ dir: "in", msg });
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    const resolver = pendingPermResolvers.get(String(msg.id));
+    if (resolver) {
+      pendingPermResolvers.delete(String(msg.id));
+      resolver(msg);
+    }
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    if (failFirstInitPath && fs.existsSync(failFirstInitPath)) {
+      fs.unlinkSync(failFirstInitPath);
+      process.stderr.write("transient startup failure\\n");
+      process.exit(1);
+    }
+    setTimeout(() => {
+      writeMsg({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0", agentInfo: { name: "fake-gemini", version: "0.14.2" } } });
+    }, 60);
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    const sid = "native_s" + nextSess++;
+    turnsBySess.set(sid, []);
+    writeMsg({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid } });
+    return;
+  }
+
+  if (msg.method === "session/load") {
+    const sid = String(msg.params?.sessionId || "");
+    if (!turnsBySess.has(sid)) turnsBySess.set(sid, []);
+    writeMsg({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid, loaded: true } });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const sid = String(msg.params?.sessionId || "");
+    const text = String(msg.params?.prompt?.[0]?.text || "");
+    const turns = turnsBySess.get(sid) || [];
+    turns.push(text);
+    turnsBySess.set(sid, turns);
+
+    if (text.startsWith("perm:")) {
+      const mode = text.slice(5);
+      const permId = mode === "allow_zero" ? 0 : mode === "deny" ? 11 : mode === "error" ? 12 : 13;
+      pendingPermResolvers.set(String(permId), (reply) => {
+        writeMsg({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { stopReason: "end_turn", permMode: mode, receivedReply: reply },
+        });
+      });
+      writeMsg({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: {
+          sessionId: sid,
+          toolCall: { title: "run_shell", toolCallId: "tc_" + mode },
+          options: [
+            { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+            { optionId: "reject_once", kind: "reject_once", name: "Reject once" },
+          ],
+        },
+      });
+      return;
+    }
+
+    writeMsg({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "echo:" + text } },
+      },
+    });
+    writeMsg({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn", turnCount: turns.length },
+    });
+  }
+});
+`,
+      );
+      fs.chmodSync(fakeGemCli, 0o755);
+
+      // 1) Concurrent ensureChildInit deduplication + streaming + two-turn + session/load + session/cancel + permissions
+      const acpSession = startAdapterSession(gemPluginDir, {
+        ...gemBaseEnv,
+        GEMINI_BINARY: fakeGemCli,
+        FAKE_GEMINI_LOG: fakeGemLog,
+      });
+      try {
+        const initRes = await acpSession.rpc("initialize", { protocolVersion: "1.0" });
+        assert.equal(initRes.agentInfo?.version, "1.0.2");
+
+        // Concurrent session/new must share one initialize call
+        const [newA, newB] = await Promise.all([
+          acpSession.rpc("session/new", { cwd: gemIsoHome }),
+          acpSession.rpc("session/new", { cwd: gemIsoHome }),
+        ]);
+        assert.ok(newA.sessionId.startsWith("gemini_native_s"));
+        assert.ok(newB.sessionId.startsWith("gemini_native_s"));
+        assert.notEqual(newA.sessionId, newB.sessionId);
+
+        const logAfterInit = fs
+          .readFileSync(fakeGemLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        const initCount = logAfterInit.filter((e) => e.msg?.method === "initialize").length;
+        assert.equal(initCount, 1, `Expected exactly 1 child initialize under concurrency, got ${initCount}`);
+
+        // Two-turn conversation with streaming session/update prefix rewriting
+        const turn1 = await acpSession.rpc("session/prompt", {
+          sessionId: newA.sessionId,
+          prompt: [{ text: "hello turn 1" }],
+        });
+        assert.equal(turn1.stopReason, "end_turn");
+        assert.equal(turn1.turnCount, 1);
+
+        const turn2 = await acpSession.rpc("session/prompt", {
+          sessionId: newA.sessionId,
+          prompt: [{ text: "hello turn 2" }],
+        });
+        assert.equal(turn2.stopReason, "end_turn");
+        assert.equal(turn2.turnCount, 2);
+
+        const streamedUpdates = acpSession.notifications.filter((n) => n.method === "session/update");
+        assert.ok(streamedUpdates.length >= 2);
+        assert.ok(streamedUpdates.every((u) => u.params?.sessionId === newA.sessionId));
+
+        // session/load resume
+        const loaded = await acpSession.rpc("session/load", { sessionId: newA.sessionId, cwd: gemIsoHome });
+        assert.equal(loaded.sessionId, newA.sessionId);
+        const turn3 = await acpSession.rpc("session/prompt", {
+          sessionId: loaded.sessionId,
+          prompt: [{ text: "resumed turn 3" }],
+        });
+        assert.equal(turn3.turnCount, 3);
+
+        // session/cancel as JSON-RPC request (must reply { cancelled: true }) and as notification (silent)
+        const cancelReqRes = await acpSession.rpc("session/cancel", { sessionId: newA.sessionId });
+        assert.deepEqual(cancelReqRes, { cancelled: true });
+        acpSession.notify("session/cancel", { sessionId: newB.sessionId });
+
+        // Permission allow (with childReqId === 0), deny, error forwarding (no auto-approve), and undefined result -> null
+        const runPermCase = async (mode, responder) => {
+          const seenBefore = acpSession.incomingRequests.length;
+          const promptPromise = acpSession.rpc("session/prompt", {
+            sessionId: newA.sessionId,
+            prompt: [{ text: `perm:${mode}` }],
+          });
+          const req = await acpSession.waitForRequest(
+            (m) => m.method === "session/request_permission" && acpSession.incomingRequests.indexOf(m) >= seenBefore,
+          );
+          assert.equal(req.params?.sessionId, newA.sessionId);
+          responder(req);
+          return promptPromise;
+        };
+
+        const allowZeroRes = await runPermCase("allow_zero", (req) => {
+          acpSession.respond(req.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
+        });
+        assert.equal(allowZeroRes.receivedReply.id, 0);
+        assert.deepEqual(allowZeroRes.receivedReply.result, {
+          outcome: { outcome: "selected", optionId: "allow_once" },
+        });
+
+        const denyRes = await runPermCase("deny", (req) => {
+          acpSession.respond(req.id, { outcome: { outcome: "cancelled" } });
+        });
+        assert.equal(denyRes.receivedReply.id, 11);
+        assert.deepEqual(denyRes.receivedReply.result, { outcome: { outcome: "cancelled" } });
+
+        const errRes = await runPermCase("error", (req) => {
+          acpSession.respondRaw(req.id, { error: { code: -32001, message: "host denied permission" } });
+        });
+        assert.equal(errRes.receivedReply.id, 12);
+        assert.deepEqual(errRes.receivedReply.error, { code: -32001, message: "host denied permission" });
+        assert.equal("result" in errRes.receivedReply, false);
+
+        const undefRes = await runPermCase("undef", (req) => {
+          acpSession.respondRaw(req.id, {});
+        });
+        assert.equal(undefRes.receivedReply.id, 13);
+        assert.equal("result" in undefRes.receivedReply, true);
+        assert.equal(undefRes.receivedReply.result, null);
+
+        const finalLog = fs
+          .readFileSync(fakeGemLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        const cancelLogs = finalLog.filter((e) => e.msg?.method === "session/cancel");
+        assert.equal(cancelLogs.length, 2);
+        assert.equal(cancelLogs[0].msg.params?.sessionId, newA.sessionId.slice("gemini_".length));
+        assert.equal(cancelLogs[1].msg.params?.sessionId, newB.sessionId.slice("gemini_".length));
+      } finally {
+        acpSession.close();
+      }
+
+      // 2) Child crash during in-flight ensureChildInit must clear childInitPromise and allow clean respawn
+      fs.writeFileSync(fakeGemFailFlag, "1");
+      const recoverSession = startAdapterSession(gemPluginDir, {
+        ...gemBaseEnv,
+        GEMINI_BINARY: fakeGemCli,
+        FAKE_GEMINI_FAIL_FIRST_INIT: fakeGemFailFlag,
+      });
+      try {
+        const [r1, r2] = await Promise.all([
+          recoverSession.rpcRaw("session/new", { cwd: gemIsoHome }),
+          recoverSession.rpcRaw("session/new", { cwd: gemIsoHome }),
+        ]);
+        assert.equal(r1.error?.code, -32000);
+        assert.equal(r2.error?.code, -32000);
+
+        const recovered = await recoverSession.rpc("session/new", { cwd: gemIsoHome });
+        assert.ok(recovered.sessionId.startsWith("gemini_native_s"));
+      } finally {
+        recoverSession.close();
+      }
+
+      // 3) SIGTERM-ignoring child must be reaped via SIGKILL on stdin EOF
+      const reapSession = startAdapterSession(gemPluginDir, {
+        ...gemBaseEnv,
+        GEMINI_BINARY: fakeGemCli,
+        FAKE_GEMINI_PID_FILE: fakeGemPidFile,
+        FAKE_GEMINI_IGNORE_SIGTERM: "1",
+        GEMINI_SHUTDOWN_GRACE_MS: "150",
+      });
+      let childPid = null;
+      try {
+        const created = await reapSession.rpc("session/new", { cwd: gemIsoHome });
+        assert.ok(created.sessionId.startsWith("gemini_native_s"));
+        childPid = Number(fs.readFileSync(fakeGemPidFile, "utf8").trim());
+        assert.ok(Number.isInteger(childPid) && childPid > 0);
+      } finally {
+        reapSession.close();
+      }
+      const reapDeadline = Date.now() + 4000;
+      while (Date.now() < reapDeadline) {
+        try {
+          process.kill(childPid, 0);
+        } catch (err) {
+          if (err.code === "ESRCH") break;
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
+    } finally {
+      fs.rmSync(gemIsoDir, { recursive: true, force: true });
+    }
+  }
+  console.log("PASS: gemini_cli isolated fake-CLI protocol, probe, shim, concurrency & reaping tests");
+
   // 4. Version bump and Windows npm .cmd shim resolution checks
   const gemEntry = registry.plugins.find((p) => p.id === "gemini_cli");
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
   const vibeEntry = registry.plugins.find((p) => p.id === "mistral_vibe");
-  assert.equal(gemEntry?.version, "1.0.1");
+  assert.equal(gemEntry?.version, "1.0.2");
   assert.equal(grokEntry?.version, "1.0.1");
   assert.equal(vibeEntry?.version, "1.0.0");
   assert.equal(vibeEntry?.session_prefix, "vibe_");
@@ -7482,6 +7903,7 @@ rl.on("line", async (line) => {
         baseEnv: { HOME: tmpHome, USERPROFILE: tmpHome, GEMINI_CLI_HOME: tmpHome },
         binEnv: "GEMINI_BINARY",
         timeoutEnv: "GEMINI_PROBE_TIMEOUT_MS",
+        expectNullBinaryPathOnFailure: true,
       },
       {
         name: "grok-build",
@@ -7507,7 +7929,10 @@ rl.on("line", async (line) => {
         [["agenthub/probe", {}]],
       );
       assert.equal(probeEacces.available, false, `${target.name} 0644 probe must be unavailable`);
-      assert.equal(probeEacces.binary_path, probeNonExecFile);
+      assert.equal(
+        probeEacces.binary_path,
+        target.expectNullBinaryPathOnFailure ? null : probeNonExecFile,
+      );
       assert.equal(probeEacces.version, null);
       assert.match(probeEacces.error || "", /permission error.*EACCES/i);
 
@@ -7519,7 +7944,10 @@ rl.on("line", async (line) => {
       );
       const exit2Serialized = JSON.stringify(probeExit2);
       assert.equal(probeExit2.available, false, `${target.name} exit-2 probe must be unavailable`);
-      assert.equal(probeExit2.binary_path, genericFailingScript);
+      assert.equal(
+        probeExit2.binary_path,
+        target.expectNullBinaryPathOnFailure ? null : genericFailingScript,
+      );
       assert.equal(probeExit2.version, null);
       assert.ok((probeExit2.error || "").includes("code 2"));
       assert.ok((probeExit2.error || "").includes("process exit error"));
@@ -7533,7 +7961,10 @@ rl.on("line", async (line) => {
         [["agenthub/probe", {}]],
       );
       assert.equal(probeTimeout.available, false, `${target.name} timeout probe must be unavailable`);
-      assert.equal(probeTimeout.binary_path, hangingScript);
+      assert.equal(
+        probeTimeout.binary_path,
+        target.expectNullBinaryPathOnFailure ? null : hangingScript,
+      );
       assert.equal(probeTimeout.version, null);
       assert.match(probeTimeout.error || "", /probe timeout|timed out/i);
 
@@ -7545,7 +7976,10 @@ rl.on("line", async (line) => {
       );
       const signalSerialized = JSON.stringify(probeSignal);
       assert.equal(probeSignal.available, false, `${target.name} signal probe must be unavailable`);
-      assert.equal(probeSignal.binary_path, probeSignalScript);
+      assert.equal(
+        probeSignal.binary_path,
+        target.expectNullBinaryPathOnFailure ? null : probeSignalScript,
+      );
       assert.equal(probeSignal.version, null);
       assert.ok((probeSignal.error || "").includes("SIGTERM"));
       assert.ok((probeSignal.error || "").includes("signal termination"));
