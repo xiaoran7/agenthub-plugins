@@ -3,7 +3,7 @@
   "id": "hermes_agent",
   "name": "Hermes Agent",
   "display_name": "Nous Hermes Agent",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "Nous Research Hermes Agent ACP 适配插件，支持 profile 隔离、多会话并发流式对话、会话恢复与只读状态发现",
   "author": "Tanner",
