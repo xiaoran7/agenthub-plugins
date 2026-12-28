@@ -4,8 +4,38 @@ import readline from "node:readline";
 
 const cliArgs = process.argv.slice(2);
 if (cliArgs.includes("--version")) {
-  process.stdout.write("kiro-cli 3.14.0\n");
-  process.exit(0);
+  const versionMode = process.env.FAKE_KIRO_VERSION_MODE || "v3";
+  const canary = process.env.FAKE_KIRO_STDERR_CANARY || "";
+  if (versionMode === "noisy") {
+    process.stdout.write(`diagnostic ${canary}\n`);
+    process.exit(0);
+  }
+  if (versionMode === "v2") {
+    process.stdout.write("kiro-cli 2.1.0\n");
+    process.exit(0);
+  }
+  if (versionMode === "exit_auth") {
+    process.stderr.write(`Error: Unauthenticated - please sign in ${canary}\n`);
+    process.exit(2);
+  }
+  if (versionMode === "exit_generic") {
+    process.stderr.write(`Fatal internal trace ${canary}\n`);
+    process.exit(1);
+  }
+  if (versionMode === "signal") {
+    process.stderr.write(`Crashed with secret ${canary}\n`);
+    process.kill(process.pid, "SIGKILL");
+  }
+  if (versionMode === "hang") {
+    process.on("SIGTERM", () => {
+      // Deliberately ignore SIGTERM to verify SIGKILL probe termination
+    });
+    setInterval(() => {}, 10_000);
+    // Keep process alive until killed
+  } else {
+    process.stdout.write("kiro-cli 3.14.0\n");
+    process.exit(0);
+  }
 }
 
 const logPath = process.env.FAKE_KIRO_LOG || "";
@@ -130,6 +160,9 @@ rl.on("line", (line) => {
   }
 
   if (mode === "untrusted_reject" && method === "session/new") {
+    if (process.env.FAKE_KIRO_STDERR_CANARY) {
+      process.stderr.write(`unrelated debug token=${process.env.FAKE_KIRO_STDERR_CANARY}\n`);
+    }
     process.stderr.write("workspace-trust: remote session and .kiro/settings/cli.json blocked in untrusted workspace\n");
     send({
       jsonrpc: "2.0",
@@ -137,6 +170,17 @@ rl.on("line", (line) => {
       error: { code: -32602, message: "Remote sessions are disabled in untrusted workspaces" },
     });
     return;
+  }
+
+  if (mode === "stall_new_once" && method === "session/new") {
+    const markerPath = process.env.FAKE_KIRO_STALL_MARKER || "";
+    if (markerPath && !fs.existsSync(markerPath)) {
+      fs.writeFileSync(markerPath, String(process.pid), "utf8");
+      process.on("SIGTERM", () => {
+        // Ignore SIGTERM so adapter must escalate to SIGKILL
+      });
+      return;
+    }
   }
 
   if (method === "session/list") {
@@ -284,7 +328,47 @@ rl.on("line", (line) => {
       : String(params.prompt || "");
 
     if (text === "TRIGGER_CRASH") {
+      if (process.env.FAKE_KIRO_STDERR_CANARY) {
+        process.stderr.write(`panic details ${process.env.FAKE_KIRO_STDERR_CANARY}\n`);
+      }
       process.exit(1);
+    }
+
+    if (text === "TRIGGER_EXIT_AUTH") {
+      process.stderr.write(`Unauthenticated: SSO session expired ${process.env.FAKE_KIRO_STDERR_CANARY || ""}\n`);
+      process.exit(2);
+    }
+
+    if (text === "TRIGGER_EXIT_PERMISSION") {
+      process.stderr.write(`EACCES: permission denied ${process.env.FAKE_KIRO_STDERR_CANARY || ""}\n`);
+      process.exit(1);
+    }
+
+    if (text === "TRIGGER_EXIT_MISSING_DEP") {
+      process.stderr.write(`Error: Cannot find module 'kiro-core' ${process.env.FAKE_KIRO_STDERR_CANARY || ""}\n`);
+      process.exit(127);
+    }
+
+    if (text === "TRIGGER_EXIT_NETWORK") {
+      process.stderr.write(`429 Too Many Requests ${process.env.FAKE_KIRO_STDERR_CANARY || ""}\n`);
+      process.exit(1);
+    }
+
+    if (text === "TRIGGER_STALL_PROMPT") {
+      const permId = `stalled_${nextReqId++}`;
+      pendingClient.set(permId, (reply) => logEvent(`approval_${reply.result?.outcome?.outcome}`, sid));
+      send({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: { sessionId: sid, toolCall: { toolCallId: "stalled" }, options: [] },
+      });
+      const timer = setTimeout(() => {
+        activePrompts.delete(sid);
+        send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      }, 10_000);
+      activePrompts.set(sid, { reqId: id, timer });
+      return;
     }
 
     if (text === "TRIGGER_DELAYED_LIVE") {

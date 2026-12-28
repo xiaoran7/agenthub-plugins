@@ -10,7 +10,9 @@ import {
   resolveSpawnSpec,
   getWorkspaceTrust,
   buildAcpArgs,
+  inspectKiroBinary,
   discoverKiroBinary,
+  parseMajorVersion,
   parseTimestampMs,
   makeRpcError,
   activeTurns,
@@ -24,13 +26,293 @@ import {
   unregisterActiveTurn,
   cancelQueuedTurns,
 } from "./support.mjs";
-export { resolveSpawnSpec, getWorkspaceTrust, buildAcpArgs, discoverKiroBinary } from "./support.mjs";
+export {
+  resolveSpawnSpec,
+  getWorkspaceTrust,
+  buildAcpArgs,
+  inspectKiroBinary,
+  discoverKiroBinary,
+} from "./support.mjs";
 
 
 const PLUGIN_NAME = "agenthub-kiro-cli-acp";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 const UPSTREAM_TARGET_VERSION = "3.14.0";
-const MAX_STDERR_LINES = 50;
+const STDERR_CAPTURE_LIMIT = 4096;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = String(process.env[envName] || "").trim();
+  if (!/^\d+$/.test(raw)) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_TIMEOUT_MS
+    ? parsed
+    : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  let lineRemainder = "";
+  const trustLines = [];
+  let trustBytes = 0;
+
+  const recordTrustLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed || !/workspace-trust:/i.test(trimmed)) return;
+    if (trustBytes >= limit) return;
+    const buf = Buffer.from(trimmed, "utf8");
+    const remaining = limit - trustBytes;
+    const bounded = buf.length > remaining ? buf.subarray(0, remaining).toString("utf8") : trimmed;
+    if (bounded) {
+      trustLines.push(bounded);
+      trustBytes += Buffer.byteLength(bounded, "utf8");
+    }
+  };
+
+  return {
+    append(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      if (bytes < limit) {
+        const remaining = limit - bytes;
+        const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+        text += slice.toString("utf8");
+        bytes += slice.length;
+      }
+      if (trustBytes < limit) {
+        const combined = lineRemainder + buf.toString("utf8");
+        const parts = combined.split(/\r?\n/);
+        lineRemainder = (parts.pop() || "").slice(0, limit);
+        for (const line of parts) {
+          recordTrustLine(line);
+        }
+      }
+    },
+    getText() {
+      return text.trim();
+    },
+    getTrustDiagnostics() {
+      const result = [...trustLines];
+      if (lineRemainder) {
+        const trimmed = lineRemainder.trim();
+        if (trimmed && /workspace-trust:/i.test(trimmed) && trustBytes < limit) {
+          const remaining = limit - trustBytes;
+          const buf = Buffer.from(trimmed, "utf8");
+          const bounded = buf.length > remaining ? buf.subarray(0, remaining).toString("utf8") : trimmed;
+          if (bounded) result.push(bounded);
+        }
+      }
+      return result;
+    },
+  };
+}
+
+function classifyKiroExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'kiro-cli --version' locally to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+(?:token|credentials?|api[\s_-]?key)|sso\s+(?:expired|required|login)|builder\s+id|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Run 'kiro-cli login' in a terminal to sign in or refresh your credentials.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then run 'kiro-cli --version' locally to verify.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found|shared\s+libraries|not\s+found)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Kiro CLI is installed properly or update KIRO_BINARY / KIRO_CLI_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|throttl\w*|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and retry, or run 'kiro-cli --version' locally to inspect diagnostics.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'kiro-cli --version' locally to inspect diagnostics and check your installation or authentication.",
+  };
+}
+
+function formatKiroExitReason(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyKiroExitDiagnostics(code, signal, stderrText);
+  return `Kiro CLI ACP process ${status} (${category}). ${hint}`;
+}
+
+function formatKiroSpawnError(err) {
+  const code = err && typeof err === "object" && "code" in err && err.code ? String(err.code) : "";
+  if (code === "EACCES" || code === "EPERM") {
+    return `Failed to launch Kiro CLI (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update KIRO_BINARY / KIRO_CLI_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Failed to launch Kiro CLI (missing binary or dependency: ENOENT). Verify that Kiro CLI is installed properly or update KIRO_BINARY / KIRO_CLI_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Failed to launch Kiro CLI (invalid executable: ENOEXEC). Verify that KIRO_BINARY / KIRO_CLI_BINARY points to a runnable executable.";
+  }
+  return `Failed to launch Kiro CLI (spawn error${code ? `: ${code}` : ""}). Verify that Kiro CLI is installed and KIRO_BINARY / KIRO_CLI_BINARY points to a valid executable.`;
+}
+
+function classifyKiroProbeSpawnError(err, timeoutMs) {
+  const code = err && typeof err === "object" && "code" in err && err.code ? String(err.code) : "";
+  if (code === "ETIMEDOUT") {
+    return `Kiro CLI version probe timed out after ${formatDuration(timeoutMs)} (probe timeout). Run 'kiro-cli --version' in a terminal to verify the CLI is responsive.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Kiro CLI version probe failed (permission error: ${code}). Ensure the binary is executable (for example, chmod +x) or update KIRO_BINARY / KIRO_CLI_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Kiro CLI version probe failed (missing binary or dependency: ENOENT). Verify that Kiro CLI is installed properly or update KIRO_BINARY / KIRO_CLI_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Kiro CLI version probe failed (invalid executable: ENOEXEC). Verify that KIRO_BINARY / KIRO_CLI_BINARY points to a runnable executable.";
+  }
+  return `Kiro CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Kiro CLI is installed and KIRO_BINARY / KIRO_CLI_BINARY points to a valid executable.`;
+}
+
+function probeKiroBinary() {
+  const { binary: bin, error: inspectError } = inspectKiroBinary();
+  if (!bin) {
+    return {
+      available: false,
+      installed: false,
+      binary_path: null,
+      version: null,
+      error: inspectError,
+    };
+  }
+  const probeTimeoutMs = resolveTimeoutMs("KIRO_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+  let probeSpec;
+  try {
+    probeSpec = resolveSpawnSpec(bin, ["--version"]);
+  } catch {
+    return {
+      available: false,
+      installed: true,
+      binary_path: bin,
+      version: null,
+      error:
+        "Kiro CLI version probe failed (invalid executable specification). Verify KIRO_BINARY / KIRO_CLI_BINARY points to a valid executable.",
+    };
+  }
+  const out = spawnSync(probeSpec.command, probeSpec.args, {
+    encoding: "utf8",
+    timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
+    maxBuffer: 1024 * 1024,
+    ...probeSpec.options,
+  });
+  if (out.error) {
+    return {
+      available: false,
+      installed: true,
+      binary_path: bin,
+      version: null,
+      error: classifyKiroProbeSpawnError(out.error, probeTimeoutMs),
+    };
+  }
+  if (out.signal) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyKiroExitDiagnostics(out.status, out.signal, stderrText);
+    return {
+      available: false,
+      installed: true,
+      binary_path: bin,
+      version: null,
+      error: `Kiro CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
+    };
+  }
+  if (out.status !== 0) {
+    const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+    const { category, hint } = classifyKiroExitDiagnostics(out.status, null, stderrText);
+    return {
+      available: false,
+      installed: true,
+      binary_path: bin,
+      version: null,
+      error: `Kiro CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
+    };
+  }
+  const firstLine = (out.stdout || "").trim().split(/\r?\n/, 1)[0].trim();
+  const version = /^(?:kiro(?:-cli)?\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine)
+    ? firstLine.slice(0, 80)
+    : null;
+  if (!version) {
+    return {
+      available: false,
+      installed: true,
+      binary_path: bin,
+      version: null,
+      error: "Unable to verify Kiro CLI V3. Run 'kiro-cli --version' locally to check the installation.",
+    };
+  }
+  const major = parseMajorVersion(version);
+  if (major !== null && major < 3) {
+    return {
+      available: false,
+      installed: true,
+      binary_path: bin,
+      version,
+      error: `Kiro CLI V3 is required (detected version ${version}; major version ${major} < 3). Upgrade kiro-cli to 3.x or update KIRO_BINARY / KIRO_CLI_BINARY.`,
+    };
+  }
+  return {
+    available: true,
+    installed: true,
+    binary_path: bin,
+    version,
+    error: null,
+  };
+}
+
+function isChildAlive(proc) {
+  return Boolean(proc && !proc.killed && proc.exitCode === null && proc.signalCode === null);
+}
+
+function forceKillChild(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    proc.kill("SIGKILL");
+  } catch {
+    // Ignore if already terminated
+  }
+}
 
 export const FORBIDDEN_V2_FLAGS = Object.freeze([
   "--agent",
@@ -67,43 +349,29 @@ const sessionMeta = new Map();
 const historyCollectors = new Map();
 const inflightHistoryLoads = new Map();
 
-let recentStderr = [];
-let trustDiagnostics = [];
+let childStderrCollector = null;
 let cachedModels = null;
 
-function recordStderrLine(line) {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  recentStderr.push(trimmed);
-  if (recentStderr.length > MAX_STDERR_LINES) {
-    recentStderr.shift();
-  }
-  if (/workspace-trust:/i.test(trimmed)) {
-    trustDiagnostics.push(trimmed);
-    if (trustDiagnostics.length > MAX_STDERR_LINES) {
-      trustDiagnostics.shift();
-    }
-  }
-}
-
-function writeChild(msg) {
-  if (!childProc || childProc.killed || childProc.exitCode !== null) {
+function writeChild(msg, proc = childProc) {
+  if (!isChildAlive(proc)) {
     throw makeRpcError(-32000, "Kiro CLI ACP process is not running");
   }
-  if (!childProc.stdin || childProc.stdin.destroyed || !childProc.stdin.writable) {
+  if (!proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) {
     throw makeRpcError(-32000, "Kiro CLI ACP stdin is not writable");
   }
-  childProc.stdin.write(JSON.stringify(msg) + "\n");
+  proc.stdin.write(JSON.stringify(msg) + "\n");
 }
 
-function cleanupChildState(reasonMessage) {
-  const diagnostics = [...trustDiagnostics];
+function cleanupChildState(proc, reasonMessage, stderrCollector = null) {
+  const diagnostics = stderrCollector ? stderrCollector.getTrustDiagnostics() : [];
   const errData = diagnostics.length > 0 ? { diagnostics } : undefined;
-  for (const [, p] of childPending.entries()) {
+  for (const [reqId, p] of childPending.entries()) {
+    if (p.proc !== proc) continue;
+    childPending.delete(reqId);
     if (p.timer) clearTimeout(p.timer);
     p.reject(makeRpcError(-32000, reasonMessage, errData));
   }
-  childPending.clear();
+  if (childProc !== proc) return;
   hostPermissions.clear();
   for (const [sid, turns] of activeTurns.entries()) {
     for (const turn of turns) {
@@ -118,41 +386,50 @@ function cleanupChildState(reasonMessage) {
   historyCollectors.clear();
   inflightHistoryLoads.clear();
   childProc = null;
+  childStderrCollector = null;
   childInitialized = false;
   childInitPromise = null;
   childCapabilities = null;
 }
 
 function ensureKiroChild() {
-  if (childProc && !childProc.killed && childProc.exitCode === null) {
+  if (isChildAlive(childProc)) {
     return childProc;
   }
-  const bin = discoverKiroBinary();
+  const { binary: bin, error: inspectError } = inspectKiroBinary();
   if (!bin) {
-    throw makeRpcError(
-      -32000,
-      "kiro-cli binary not found in KIRO_BINARY, KIRO_CLI_BINARY, PATH, or ~/.local/bin",
-    );
+    throw makeRpcError(-32000, inspectError);
   }
   const acpArgs = buildAcpArgs(process.env);
   const spec = resolveSpawnSpec(bin, acpArgs);
-  recentStderr = [];
-  trustDiagnostics = [];
+  const stderrCollector = createStderrCollector();
 
   const proc = spawn(spec.command, spec.args, {
     stdio: ["pipe", "pipe", "pipe"],
     ...spec.options,
   });
   childProc = proc;
+  childStderrCollector = stderrCollector;
   childInitialized = false;
+  childInitPromise = null;
   childCapabilities = null;
 
-  proc.stdin?.on("error", () => {
-    // Handled via child exit / pending request rejection
-  });
+  if (proc.stdin) {
+    proc.stdin.on("error", () => {
+      // Handled via child error / close and pending request rejection
+    });
+  }
+  if (proc.stderr) {
+    proc.stderr.on("data", (chunk) => {
+      stderrCollector.append(chunk);
+    });
+  }
+
+  let closed = false;
 
   const stdoutRl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   stdoutRl.on("line", (line) => {
+    if (childProc !== proc) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -166,7 +443,7 @@ function ensureKiroChild() {
     if (msg.id !== undefined && msg.method === undefined) {
       const key = String(msg.id);
       const pending = childPending.get(key);
-      if (pending) {
+      if (pending && pending.proc === proc) {
         childPending.delete(key);
         if (pending.timer) clearTimeout(pending.timer);
         if (msg.error) {
@@ -220,60 +497,71 @@ function ensureKiroChild() {
     // Ignore TurnEnd / non-standard lifecycle notifications so session/prompt settles strictly on JSON-RPC response
   });
 
-  const stderrRl = readline.createInterface({ input: proc.stderr, crlfDelay: Infinity });
-  stderrRl.on("line", (line) => {
-    recordStderrLine(line);
-  });
-
   proc.on("error", (err) => {
-    if (childProc === proc) {
-      cleanupChildState(`Kiro CLI ACP spawn error: ${err.message}`);
-    }
+    if (closed) return;
+    closed = true;
+    cleanupChildState(proc, formatKiroSpawnError(err), stderrCollector);
   });
 
-  proc.on("exit", (code, signal) => {
-    if (childProc === proc) {
-      const suffix = signal ? `signal ${signal}` : `exit code ${code}`;
-      cleanupChildState(`Kiro CLI ACP exited unexpectedly (${suffix})`);
-    }
+  proc.on("close", (code, signal) => {
+    if (closed) return;
+    closed = true;
+    cleanupChildState(
+      proc,
+      formatKiroExitReason(code, signal, stderrCollector.getText()),
+      stderrCollector,
+    );
   });
 
   return proc;
 }
 
-function childRequest(method, params, timeoutMs = 0) {
-  ensureKiroChild();
+function childRequest(method, params, explicitTimeoutMs = 0) {
+  const proc = ensureKiroChild();
   const id = childNextId++;
+  const timeoutMs =
+    explicitTimeoutMs > 0
+      ? explicitTimeoutMs
+      : method === "session/prompt"
+        ? resolveTimeoutMs("KIRO_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS)
+        : resolveTimeoutMs("KIRO_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS);
+
   return new Promise((resolve, reject) => {
-    let timer = null;
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (childPending.has(String(id))) {
-          childPending.delete(String(id));
-          reject(makeRpcError(-32001, `Kiro CLI ACP request "${method}" timed out after ${timeoutMs}ms`));
-        }
-      }, timeoutMs);
-    }
-    childPending.set(String(id), { resolve, reject, timer });
+    const timer = setTimeout(() => {
+      const key = String(id);
+      const pending = childPending.get(key);
+      if (!pending || pending.proc !== proc) return;
+      childPending.delete(key);
+      const timeoutMsg = `Kiro CLI ACP request "${method}" timed out after ${formatDuration(timeoutMs)}. Run 'kiro-cli --version' locally to verify responsiveness.`;
+      if (method === "session/prompt") {
+        if (params?.sessionId && proc === childProc) cancelDispatchedPrompt(params.sessionId);
+      } else {
+        forceKillChild(proc);
+        cleanupChildState(proc, timeoutMsg);
+      }
+      reject(makeRpcError(-32001, timeoutMsg));
+    }, timeoutMs);
+
+    childPending.set(String(id), { resolve, reject, timer, proc });
     try {
-      writeChild({ jsonrpc: "2.0", id, method, params });
+      writeChild({ jsonrpc: "2.0", id, method, params }, proc);
     } catch (err) {
       childPending.delete(String(id));
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       reject(err);
     }
   });
 }
 
 async function ensureChildInit(timeoutMs = 0) {
-  ensureKiroChild();
-  if (childInitialized && childCapabilities) {
+  const proc = ensureKiroChild();
+  if (childInitialized && childCapabilities && childProc === proc) {
     return childCapabilities;
   }
-  if (childInitPromise) {
+  if (childInitPromise && childProc === proc) {
     return childInitPromise;
   }
-  childInitPromise = (async () => {
+  const initPromise = (async () => {
     const res = await childRequest(
       "initialize",
       {
@@ -284,19 +572,26 @@ async function ensureChildInit(timeoutMs = 0) {
       timeoutMs,
     );
     const negotiated = negotiateV3Capabilities(res);
-    childCapabilities = negotiated;
-    childInitialized = true;
+    if (childProc === proc) {
+      childCapabilities = negotiated;
+      childInitialized = true;
+    }
     return negotiated;
   })();
+  childInitPromise = initPromise;
 
   try {
-    return await childInitPromise;
+    return await initPromise;
   } catch (err) {
-    childInitialized = false;
-    childCapabilities = null;
+    if (childProc === proc) {
+      childInitialized = false;
+      childCapabilities = null;
+    }
     throw err;
   } finally {
-    childInitPromise = null;
+    if (childInitPromise === initPromise) {
+      childInitPromise = null;
+    }
   }
 }
 
@@ -311,12 +606,15 @@ async function enrichError(err) {
     }
   })();
 
+  const getTrustDiagnostics = () =>
+    childStderrCollector ? childStderrCollector.getTrustDiagnostics() : [];
+
   // Brief yield if -32602 arrived right before stderr flush completes
-  if (code === -32602 && trustDiagnostics.length === 0) {
+  if (code === -32602 && getTrustDiagnostics().length === 0) {
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
 
-  const diagnostics = [...trustDiagnostics];
+  const diagnostics = getTrustDiagnostics();
   const isTrustRejection =
     code === -32602 &&
     (trust === "untrusted" || diagnostics.length > 0 || /workspace[- ]trust|untrusted/i.test(message));
@@ -497,7 +795,7 @@ async function handleRequest(msg) {
         let negotiationWarning = null;
         if (discoverKiroBinary()) {
           try {
-            negotiated = await ensureChildInit(Math.min(getMetadataTimeoutMs(), 3000));
+            negotiated = await ensureChildInit();
           } catch (err) {
             negotiationWarning = err instanceof Error ? err.message : String(err);
           }
@@ -546,32 +844,7 @@ async function handleRequest(msg) {
       }
 
       case "agenthub/probe": {
-        const bin = discoverKiroBinary();
-        let version = null;
-        if (bin) {
-          try {
-            const probeSpec = resolveSpawnSpec(bin, ["--version"]);
-            const out = spawnSync(probeSpec.command, probeSpec.args, {
-              encoding: "utf8",
-              timeout: 2500,
-              ...probeSpec.options,
-            });
-            if (out.status === 0) {
-              version = ((out.stdout || out.stderr || "").trim()).slice(0, 80) || null;
-            }
-          } catch {
-            version = null;
-          }
-        }
-        sendResult(id, {
-          available: Boolean(bin),
-          installed: Boolean(bin),
-          binary_path: bin,
-          version,
-          error: bin
-            ? null
-            : "kiro-cli binary not found in KIRO_BINARY, KIRO_CLI_BINARY, PATH, or ~/.local/bin",
-        });
+        sendResult(id, probeKiroBinary());
         break;
       }
 
@@ -772,7 +1045,11 @@ function forwardCancel(nativeSid, params = {}) {
   if (cancelledUndispatched && !hasDispatched) {
     return;
   }
-  if (!childProc || childProc.killed || childProc.exitCode !== null) return;
+  cancelDispatchedPrompt(nativeSid, params);
+}
+
+function cancelDispatchedPrompt(nativeSid, params = {}) {
+  if (!isChildAlive(childProc)) return;
   try {
     writeChild({
       jsonrpc: "2.0",
@@ -823,7 +1100,7 @@ if (isMainModule()) {
     if (msg.id !== undefined && msg.method === undefined) {
       const key = String(msg.id);
       const entry = hostPermissions.get(key);
-      if (entry !== undefined && childProc && !childProc.killed && childProc.exitCode === null) {
+      if (entry !== undefined && isChildAlive(childProc)) {
         hostPermissions.delete(key);
         const reply = msg.error
           ? { jsonrpc: "2.0", id: entry.childReqId, error: msg.error }
@@ -851,13 +1128,13 @@ if (isMainModule()) {
   });
 
   rl.on("close", () => {
-    if (childProc && !childProc.killed) {
-      try {
-        childProc.kill();
-      } catch {
-        // ignore
-      }
-    }
-    process.exit(0);
+    const proc = childProc;
+    if (!isChildAlive(proc)) return;
+    proc.stdin.end();
+    proc.kill("SIGTERM");
+    const timer = setTimeout(() => forceKillChild(proc), 500);
+    proc.once("exit", () => clearTimeout(timer));
   });
+  process.once("SIGTERM", () => rl.close());
+  process.once("SIGINT", () => rl.close());
 }

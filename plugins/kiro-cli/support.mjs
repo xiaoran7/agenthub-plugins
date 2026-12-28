@@ -96,34 +96,80 @@ export function buildAcpArgs(env = process.env) {
   return args;
 }
 
-function isRegularFile(filePath) {
+function isExecutableFile(filePath, platform = process.platform) {
   try {
-    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
 }
 
-export function discoverKiroBinary(env = process.env, platform = process.platform) {
-  const overridePrimary = (env.KIRO_BINARY || "").trim();
-  if (overridePrimary) {
-    return isRegularFile(overridePrimary) ? overridePrimary : null;
+function inspectOverridePath(envVar, overridePath, platform) {
+  try {
+    if (!fs.existsSync(overridePath)) {
+      return {
+        binary: null,
+        error: `${envVar} points to a path that does not exist: ${overridePath}. Update or unset ${envVar} to use default kiro-cli discovery.`,
+      };
+    }
+    const stat = fs.statSync(overridePath);
+    if (!stat.isFile()) {
+      return {
+        binary: null,
+        error: `${envVar} must point to a file, not a directory: ${overridePath}. Update or unset ${envVar} to use default kiro-cli discovery.`,
+      };
+    }
+    if (platform !== "win32") {
+      try {
+        fs.accessSync(overridePath, fs.constants.X_OK);
+      } catch (accessErr) {
+        const code =
+          accessErr && typeof accessErr === "object" && "code" in accessErr && accessErr.code
+            ? String(accessErr.code)
+            : "EACCES";
+        return {
+          binary: null,
+          error: `${envVar} points to a non-executable file (${code}): ${overridePath}. Ensure the binary is executable (for example, chmod +x) or update or unset ${envVar}.`,
+        };
+      }
+    }
+    return { binary: overridePath, error: null };
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err && err.code
+        ? String(err.code)
+        : "unknown";
+    return {
+      binary: null,
+      error: `${envVar} cannot be accessed (${code}): ${overridePath}. Update or unset ${envVar} and try again.`,
+    };
   }
-  const overrideSecondary = (env.KIRO_CLI_BINARY || "").trim();
+}
+
+export function inspectKiroBinary(env = process.env, platform = process.platform) {
+  const overridePrimary = String(env?.KIRO_BINARY || "").trim();
+  if (overridePrimary) {
+    return inspectOverridePath("KIRO_BINARY", overridePrimary, platform);
+  }
+  const overrideSecondary = String(env?.KIRO_CLI_BINARY || "").trim();
   if (overrideSecondary) {
-    return isRegularFile(overrideSecondary) ? overrideSecondary : null;
+    return inspectOverridePath("KIRO_CLI_BINARY", overrideSecondary, platform);
   }
 
-  const pathEnv = (env.PATH || "").split(path.delimiter).filter(Boolean);
+  const pathEnv = String(env?.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `kiro-cli${ext}`);
-      if (isRegularFile(full)) return full;
+      if (isExecutableFile(full, platform)) return { binary: full, error: null };
     }
   }
 
-  const home = (env.USERPROFILE || env.HOME || os.homedir() || "").trim();
+  const home = String(env?.USERPROFILE || env?.HOME || os.homedir() || "").trim();
   if (home) {
     const candidates = [
       path.join(home, ".local", "bin", "kiro-cli"),
@@ -132,13 +178,20 @@ export function discoverKiroBinary(env = process.env, platform = process.platfor
       path.join(home, "AppData", "Roaming", "npm", "kiro-cli.bat"),
     ];
     for (const candidate of candidates) {
-      if (isRegularFile(candidate)) return candidate;
+      if (isExecutableFile(candidate, platform)) return { binary: candidate, error: null };
     }
   }
-  return null;
+  return {
+    binary: null,
+    error: "kiro-cli binary not found in KIRO_BINARY, KIRO_CLI_BINARY, PATH, or ~/.local/bin",
+  };
 }
 
-function parseMajorVersion(versionStr) {
+export function discoverKiroBinary(env = process.env, platform = process.platform) {
+  return inspectKiroBinary(env, platform).binary;
+}
+
+export function parseMajorVersion(versionStr) {
   const match = /(\d+)\.(\d+)/.exec(String(versionStr || ""));
   return match ? Number(match[1]) : null;
 }

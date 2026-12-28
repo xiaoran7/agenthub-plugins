@@ -14,7 +14,12 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.equal(kiroEntry.runtime?.transport, "stdio");
   assert.ok(kiroEntry.aliases?.includes("kiro") && kiroEntry.aliases?.includes("kiro-cli"));
 
-  const { FORBIDDEN_V2_FLAGS, resolveSpawnSpec: resolveKiroSpawn } = await import(
+  const {
+    FORBIDDEN_V2_FLAGS,
+    inspectKiroBinary,
+    discoverKiroBinary,
+    resolveSpawnSpec: resolveKiroSpawn,
+  } = await import(
     pathToFileURL(path.join(rootDir, "plugins/kiro-cli/adapter.mjs")).href
   );
 
@@ -139,7 +144,8 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.match(kV2New.error.message, /V3/i);
   console.log("PASS: kiro_cli V2-only binary rejection test");
 
-  // 4d. Untrusted workspace flag & -32602 + workspace-trust: stderr mapping
+  // 4d. Untrusted workspace flag & -32602 + workspace-trust: stderr mapping (without leaking unrelated stderr)
+  const untrustedCanary = "CANARY_UNTRUSTED_SECRET_9481";
   const [, kUntrustedNew] = await callAdapterRaw(
     path.join(rootDir, "plugins/kiro-cli"),
     {
@@ -149,6 +155,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       KIRO_WORKSPACE_TRUST: "untrusted",
       FAKE_KIRO_LOG: fakeKiroLogPath,
       FAKE_KIRO_MODE: "untrusted_reject",
+      FAKE_KIRO_STDERR_CANARY: untrustedCanary,
     },
     [
       ["initialize", { protocolVersion: 1 }],
@@ -166,6 +173,10 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.ok(
     kUntrustedNew.error?.data?.diagnostics?.some((d) => /workspace-trust:/i.test(d)),
     "Expected workspace-trust: stderr diagnostic in structured error data",
+  );
+  assert.ok(
+    !JSON.stringify(kUntrustedNew.error).includes(untrustedCanary),
+    "Unrelated stderr must not leak into -32602 workspace-trust error",
   );
   console.log("PASS: kiro_cli untrusted workspace & -32602 diagnostic test");
 
@@ -711,4 +722,348 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   }
   await runQueuedPromptCancelBehindHistoryTests();
   console.log("PASS: kiro_cli queued prompt cancel behind history (0 child prompt calls & follow-up recovery) tests");
+
+  // 4j. Hardened binary inspection (missing, directory, 0644 EACCES, Windows skip X_OK) & probe failures (crash, timeout, signal, V2)
+  const overrideMissing = path.join(tmpHome, "kiro-missing-override");
+  const missingPrimary = inspectKiroBinary({ KIRO_BINARY: overrideMissing, PATH: "" });
+  assert.equal(missingPrimary.binary, null);
+  assert.match(missingPrimary.error, /KIRO_BINARY/);
+  assert.match(missingPrimary.error, /does not exist/i);
+
+  const missingSecondary = inspectKiroBinary({ KIRO_CLI_BINARY: overrideMissing, PATH: "" });
+  assert.equal(missingSecondary.binary, null);
+  assert.match(missingSecondary.error, /KIRO_CLI_BINARY/);
+  assert.match(missingSecondary.error, /does not exist/i);
+  assert.equal(discoverKiroBinary({ KIRO_CLI_BINARY: overrideMissing, PATH: "" }), null);
+
+  const overrideDir = path.join(tmpHome, "kiro-override-dir");
+  fs.mkdirSync(overrideDir, { recursive: true });
+  const dirInspect = inspectKiroBinary({ KIRO_BINARY: overrideDir, PATH: "" });
+  assert.equal(dirInspect.binary, null);
+  assert.match(dirInspect.error, /KIRO_BINARY/);
+  assert.match(dirInspect.error, /directory/i);
+
+  const [kDirProbe] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PATH: "",
+      KIRO_BINARY: overrideDir,
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kDirProbe.available, false);
+  assert.equal(kDirProbe.installed, false);
+  assert.match(kDirProbe.error, /directory/i);
+
+  const nonExecFile = path.join(tmpHome, "kiro-nonexec-0644");
+  fs.writeFileSync(nonExecFile, "#!/bin/sh\necho 'kiro-cli 3.14.0'\n", "utf8");
+  fs.chmodSync(nonExecFile, 0o644);
+  if (process.platform !== "win32") {
+    const eaccesInspect = inspectKiroBinary({ KIRO_BINARY: nonExecFile, PATH: "" });
+    assert.equal(eaccesInspect.binary, null);
+    assert.match(eaccesInspect.error, /EACCES/);
+    const [kEaccesProbe] = await callAdapter(
+      path.join(rootDir, "plugins/kiro-cli"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        PATH: "",
+        KIRO_BINARY: nonExecFile,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(kEaccesProbe.available, false);
+    assert.equal(kEaccesProbe.installed, false);
+    assert.match(kEaccesProbe.error, /EACCES/);
+  }
+  // Windows platform skips POSIX X_OK check and relies on regular-file validation + resolveSpawnSpec
+  const winInspect = inspectKiroBinary({ KIRO_BINARY: nonExecFile, PATH: "" }, "win32");
+  assert.equal(winInspect.binary, nonExecFile);
+  assert.equal(winInspect.error, null);
+
+  // Crashing probe (exit 2 auth error + canary stderr must not leak)
+  const probeCanary = "CANARY_PROBE_SECRET_7721";
+  const [kCrashAuthProbe] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      FAKE_KIRO_VERSION_MODE: "exit_auth",
+      FAKE_KIRO_STDERR_CANARY: probeCanary,
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kCrashAuthProbe.available, false);
+  assert.equal(kCrashAuthProbe.installed, true);
+  assert.match(kCrashAuthProbe.error, /authentication/i);
+  assert.ok(!kCrashAuthProbe.error.includes(probeCanary), "Probe error must not leak raw stderr");
+
+  // Generic exit 1 probe
+  const [kCrashGenericProbe] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      FAKE_KIRO_VERSION_MODE: "exit_generic",
+      FAKE_KIRO_STDERR_CANARY: probeCanary,
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kCrashGenericProbe.available, false);
+  assert.match(kCrashGenericProbe.error, /code 1/i);
+  assert.ok(!kCrashGenericProbe.error.includes(probeCanary), "Generic probe error must not leak raw stderr");
+
+  // Timeout probe (ignores SIGTERM, must be SIGKILLed within KIRO_PROBE_TIMEOUT_MS)
+  const probeStart = Date.now();
+  const [kTimeoutProbe] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      KIRO_PROBE_TIMEOUT_MS: "150",
+      FAKE_KIRO_VERSION_MODE: "hang",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kTimeoutProbe.available, false);
+  assert.match(kTimeoutProbe.error, /timed out/i);
+  assert.ok(Date.now() - probeStart < 5000, "Probe timeout should terminate promptly via SIGKILL");
+
+  // V2 version probe (2.1.0 must report available: false)
+  const [kV2Probe] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      FAKE_KIRO_VERSION_MODE: "v2",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kV2Probe.available, false);
+  assert.equal(kV2Probe.installed, true);
+  assert.match(kV2Probe.version, /2\.1\.0/);
+  assert.match(kV2Probe.error, /V3/i);
+
+  const [noisyProbe] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      FAKE_KIRO_VERSION_MODE: "noisy",
+      FAKE_KIRO_STDERR_CANARY: probeCanary,
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(noisyProbe.available, false);
+  assert.equal(noisyProbe.version, null);
+  assert.ok(!JSON.stringify(noisyProbe).includes(probeCanary));
+
+  // Invalid timeout env vars fall back to defaults without breaking normal probe
+  const [kInvalidTimeoutProbe] = await callAdapter(
+    path.join(rootDir, "plugins/kiro-cli"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      KIRO_PROBE_TIMEOUT_MS: "0",
+      KIRO_REQUEST_TIMEOUT_MS: "-10",
+      KIRO_PROMPT_TIMEOUT_MS: "999999999999",
+      FAKE_KIRO_VERSION_MODE: "v3",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(kInvalidTimeoutProbe.available, true);
+  assert.match(kInvalidTimeoutProbe.version, /3\.14\.0/);
+  console.log("PASS: kiro_cli hardened binary inspection & probe failure/timeout/V2 tests");
+
+  // 4k. Sanitized child exit classification with canary non-leak checks
+  async function runExitClassificationTests() {
+    const exitCanary = "CANARY_EXIT_SECRET_5519";
+    const cases = [
+      { trigger: "TRIGGER_EXIT_AUTH", expected: /authentication/i },
+      { trigger: "TRIGGER_EXIT_PERMISSION", expected: /permission/i },
+      { trigger: "TRIGGER_EXIT_MISSING_DEP", expected: /missing binary or dependency/i },
+      { trigger: "TRIGGER_EXIT_NETWORK", expected: /network or rate-limit/i },
+      { trigger: "TRIGGER_CRASH", expected: /process exit error/i },
+    ];
+    for (const c of cases) {
+      const [, newResp, promptResp] = await callAdapterRaw(
+        path.join(rootDir, "plugins/kiro-cli"),
+        {
+          HOME: tmpHome,
+          USERPROFILE: tmpHome,
+          KIRO_BINARY: fakeKiroBin,
+          FAKE_KIRO_MODE: "v3",
+          FAKE_KIRO_STDERR_CANARY: exitCanary,
+        },
+        [
+          ["initialize", { protocolVersion: 1 }],
+          ["session/new", { cwd: tmpHome, mcpServers: [] }],
+          ["session/prompt", { sessionId: "kiro_sess_v3_live_1", prompt: [{ text: c.trigger }] }],
+        ],
+      );
+      assert.ok(newResp.result?.sessionId);
+      assert.ok(promptResp.error, `Expected error for ${c.trigger}`);
+      assert.match(
+        promptResp.error.message,
+        c.expected,
+        `Expected ${c.expected} in error for ${c.trigger}, got: ${promptResp.error.message}`,
+      );
+      assert.ok(
+        !JSON.stringify(promptResp.error).includes(exitCanary),
+        `Raw stderr canary leaked for ${c.trigger}`,
+      );
+    }
+  }
+  await runExitClassificationTests();
+  console.log("PASS: kiro_cli sanitized exit classification & canary non-leak tests");
+
+  // 4l. Control timeout recovery (wedged session/new ignores SIGTERM, force-killed & recovered on next request)
+  async function runControlTimeoutRecoveryTest() {
+    const stallMarker = path.join(tmpHome, "kiro-stall-new-marker");
+    if (fs.existsSync(stallMarker)) fs.unlinkSync(stallMarker);
+
+    const pluginDir = path.join(rootDir, "plugins/kiro-cli");
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        KIRO_BINARY: fakeKiroBin,
+        KIRO_REQUEST_TIMEOUT_MS: "180",
+        FAKE_KIRO_MODE: "stall_new_once",
+        FAKE_KIRO_STALL_MARKER: stallMarker,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    let nextId = 1;
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+      }
+    });
+    const rpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      const initResp = await rpc("initialize", { protocolVersion: 1 });
+      assert.equal(initResp.result.agentInfo.version, "3.14.0");
+
+      const firstNew = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+      assert.equal(firstNew.error?.code, -32001);
+      assert.match(firstNew.error?.message || "", /timed out/i);
+
+      // Subsequent request must respawn a fresh child and succeed
+      const secondNew = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+      assert.ok(secondNew.result?.sessionId?.startsWith("kiro_"));
+      const followPrompt = await rpc("session/prompt", {
+        sessionId: secondNew.result.sessionId,
+        prompt: [{ text: "recovered after control timeout" }],
+      });
+      assert.equal(followPrompt.result?.stopReason, "end_turn");
+    } finally {
+      child.kill();
+    }
+  }
+  await runControlTimeoutRecoveryTest();
+  console.log("PASS: kiro_cli control timeout SIGKILL & respawn recovery test");
+
+  // 4m. Prompt timeout forwards session/cancel with native sessionId before rejecting
+  async function runPromptTimeoutCancelForwardTest() {
+    const eventsLogPath = path.join(tmpHome, "fake-kiro-prompt-timeout-events.ndjson");
+    if (fs.existsSync(eventsLogPath)) fs.unlinkSync(eventsLogPath);
+
+    const pluginDir = path.join(rootDir, "plugins/kiro-cli");
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+    const child = spawn(process.execPath, manifest.runtime.args, {
+      cwd: pluginDir,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        KIRO_BINARY: fakeKiroBin,
+        KIRO_PROMPT_TIMEOUT_MS: "150",
+        FAKE_KIRO_MODE: "v3",
+        FAKE_KIRO_EVENTS_LOG: eventsLogPath,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    let nextId = 1;
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg);
+      }
+    });
+    const rpc = (method, params = {}) =>
+      new Promise((resolve) => {
+        const id = nextId++;
+        pending.set(id, { resolve });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      await rpc("initialize", { protocolVersion: 1 });
+      const newResp = await rpc("session/new", { cwd: tmpHome, mcpServers: [] });
+      const prefixedSid = newResp.result.sessionId;
+      const nativeSid = prefixedSid.replace(/^kiro_/, "");
+
+      const timedOutPrompt = await rpc("session/prompt", {
+        sessionId: prefixedSid,
+        prompt: [{ text: "TRIGGER_STALL_PROMPT" }],
+      });
+      assert.equal(timedOutPrompt.error?.code, -32001);
+      assert.match(timedOutPrompt.error?.message || "", /timed out/i);
+
+      const nextPrompt = await rpc("session/prompt", {
+        sessionId: prefixedSid,
+        prompt: [{ text: "continue after timeout" }],
+      });
+      assert.equal(nextPrompt.result?.stopReason, "end_turn");
+      const events = fs
+        .readFileSync(eventsLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      const cancelEvent = events.find((e) => e.method === "session/cancel");
+      assert.ok(cancelEvent, "Expected session/cancel to be forwarded on prompt timeout");
+      assert.ok(events.some((event) => event.method === "approval_cancelled" && event.sessionId === nativeSid));
+      assert.equal(
+        cancelEvent.sessionId,
+        nativeSid,
+        "Forwarded session/cancel must use the native sessionId",
+      );
+    } finally {
+      child.kill();
+    }
+  }
+  await runPromptTimeoutCancelForwardTest();
+  console.log("PASS: kiro_cli prompt timeout session/cancel forwarding test");
 }
