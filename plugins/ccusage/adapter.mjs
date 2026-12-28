@@ -395,11 +395,13 @@ function formatInt(n) {
 }
 
 function formatCost(n) {
-  if (typeof n !== "number" || !Number.isFinite(n)) return "$0.00";
+  if (n === null || n === undefined || typeof n !== "number" || !Number.isFinite(n)) {
+    return "N/A";
+  }
   return `$${n.toFixed(n >= 10 ? 2 : 4)}`;
 }
 
-function extractModels(row) {
+function extractRawModels(row) {
   if (!row || typeof row !== "object") return [];
   const raw =
     row.modelsUsed ??
@@ -416,13 +418,20 @@ function extractModels(row) {
         }
         return "";
       })
-      .filter(Boolean)
-      .slice(0, 4);
+      .filter(Boolean);
   }
   if (typeof row.model === "string" && row.model.trim()) {
     return [row.model.trim()];
   }
   return [];
+}
+
+function extractModels(row) {
+  return extractRawModels(row).slice(0, 4);
+}
+
+function normalizeModelsForKey(row) {
+  return Array.from(new Set(extractRawModels(row))).sort();
 }
 
 function readFirstNonEmptyString(obj, keys) {
@@ -434,6 +443,15 @@ function readFirstNonEmptyString(obj, keys) {
     }
   }
   return null;
+}
+
+function extractRawSessionIdentifier(row) {
+  if (!row || typeof row !== "object") return "";
+  return (
+    readFirstNonEmptyString(row, ["sessionId", "session_id", "id", "period"]) ??
+    readFirstNonEmptyString(row.metadata, ["sessionId", "session_id", "id"]) ??
+    ""
+  );
 }
 
 function extractSessionActivity(row, view) {
@@ -472,10 +490,25 @@ function sortSessionRowsByRecentActivity(rows, view) {
     .map((entry) => entry.row);
 }
 
-function buildCommandArgs(view) {
+const TIMEZONE_PATTERN = /^[A-Za-z0-9_/+.-]{1,64}$/;
+
+function resolveTimezone(env = process.env) {
+  const raw = env?.CCUSAGE_TIMEZONE;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("-")) return null;
+  if (!TIMEZONE_PATTERN.test(trimmed)) return null;
+  return trimmed;
+}
+
+function buildCommandArgs(view, env = process.env) {
   const args = [view.subcommand];
   if (typeof view.last === "number" && view.last > 0) {
     args.push("--last", String(view.last));
+  }
+  const timezone = resolveTimezone(env);
+  if (timezone) {
+    args.push("--timezone", timezone);
   }
   args.push("--json", "--offline");
   return args;
@@ -527,9 +560,59 @@ function parseUsageRow(row) {
   const cacheCreate = rawCacheCreate ?? 0;
   const cache = cacheRead + cacheCreate;
   const total = rawTotal ?? input + output + cache;
-  const cost = rawCost ?? 0;
+  const cost = rawCost;
+  const hasCost = rawCost !== null;
 
-  return { input, output, cache, total, cost };
+  return { input, output, cache, total, cost, hasCost };
+}
+
+function buildDeduplicationKey(row, parsed, view) {
+  const normalizedModels = normalizeModelsForKey(row);
+  if (view.isSessionView) {
+    const rawSessionId = extractRawSessionIdentifier(row);
+    const lastActivity = extractSessionActivity(row, view) ?? "";
+    return JSON.stringify([
+      "session",
+      rawSessionId,
+      lastActivity,
+      parsed.input,
+      parsed.output,
+      parsed.cache,
+      parsed.total,
+      parsed.cost,
+      normalizedModels,
+    ]);
+  }
+  const period = readFirstNonEmptyString(row, view.periodKeys) ?? "";
+  return JSON.stringify([
+    "period",
+    period,
+    parsed.input,
+    parsed.output,
+    parsed.cache,
+    parsed.total,
+    parsed.cost,
+    normalizedModels,
+  ]);
+}
+
+function deduplicateRows(rows, view) {
+  const seen = new Set();
+  const uniqueRows = [];
+  let duplicateCount = 0;
+
+  for (const row of rows) {
+    const parsed = parseUsageRow(row);
+    const key = buildDeduplicationKey(row, parsed, view);
+    if (seen.has(key)) {
+      duplicateCount += 1;
+      continue;
+    }
+    seen.add(key);
+    uniqueRows.push({ row, parsed });
+  }
+
+  return { rows: uniqueRows, duplicateCount };
 }
 
 function formatReportMarkdown(view, payload) {
@@ -564,8 +647,9 @@ function formatReportMarkdown(view, payload) {
 
   const lines = [`## ${view.title}`, ""];
   const orderedRows = view.isSessionView ? sortSessionRowsByRecentActivity(rows, view) : rows;
+  const { rows: uniqueRows, duplicateCount } = deduplicateRows(orderedRows, view);
   const rowLimit = typeof view.maxRows === "number" && view.maxRows > 0 ? view.maxRows : MAX_ROWS;
-  const boundedRows = orderedRows.slice(0, rowLimit);
+  const boundedRows = uniqueRows.slice(0, rowLimit);
 
   if (view.isSessionView) {
     lines.push("| Session | Last Activity | Input | Output | Cache | Total Tokens | Cost | Models |");
@@ -580,9 +664,11 @@ function formatReportMarkdown(view, payload) {
   let sumCache = 0;
   let sumTotal = 0;
   let sumCost = 0;
+  let pricedRowCount = 0;
+  let unpricedRowCount = 0;
 
-  boundedRows.forEach((row, index) => {
-    const { input, output, cache, total, cost } = parseUsageRow(row);
+  boundedRows.forEach(({ row, parsed }, index) => {
+    const { input, output, cache, total, cost, hasCost } = parsed;
     const models = extractModels(row);
     const modelCell = models.length > 0 ? models.join(", ") : "-";
 
@@ -590,7 +676,12 @@ function formatReportMarkdown(view, payload) {
     sumOutput += output;
     sumCache += cache;
     sumTotal += total;
-    sumCost += cost;
+    if (hasCost) {
+      sumCost += cost;
+      pricedRowCount += 1;
+    } else {
+      unpricedRowCount += 1;
+    }
 
     if (view.isSessionView) {
       const rawActivity = extractSessionActivity(row, view);
@@ -608,8 +699,8 @@ function formatReportMarkdown(view, payload) {
     }
   });
 
-  const isBounded = orderedRows.length > rowLimit;
-  const effectiveTotals = isBounded ? null : totals;
+  const isBounded = uniqueRows.length > rowLimit;
+  const effectiveTotals = isBounded || duplicateCount > 0 ? null : totals;
   const totalInput = readNumber(effectiveTotals, ["inputTokens", "input_tokens"]) ?? sumInput;
   const totalOutput = readNumber(effectiveTotals, ["outputTokens", "output_tokens"]) ?? sumOutput;
   const totalsCacheRead = readNumber(effectiveTotals, ["cacheReadTokens", "cache_read_tokens"]);
@@ -619,17 +710,32 @@ function formatReportMarkdown(view, payload) {
       ? (totalsCacheRead ?? 0) + (totalsCacheCreate ?? 0)
       : sumCache;
   const grandTotal = readNumber(effectiveTotals, ["totalTokens", "total_tokens"]) ?? sumTotal;
-  const grandCost = readNumber(effectiveTotals, ["totalCost", "total_cost", "costUSD", "cost"]) ?? sumCost;
+
+  let formattedTotalsCost;
+  if (pricedRowCount === 0) {
+    formattedTotalsCost = "N/A";
+  } else if (unpricedRowCount > 0) {
+    const rowWord = unpricedRowCount === 1 ? "row" : "rows";
+    formattedTotalsCost = `${formatCost(sumCost)} (partial, ${unpricedRowCount} unpriced ${rowWord})`;
+  } else {
+    const rawTotalsCost = readNumber(effectiveTotals, ["totalCost", "total_cost", "costUSD", "cost"]);
+    formattedTotalsCost = formatCost(rawTotalsCost ?? sumCost);
+  }
 
   lines.push("");
   const totalsLabel = isBounded ? "Totals (shown rows)" : "Totals";
   lines.push(
-    `**${totalsLabel}**: ${formatInt(grandTotal)} tokens (in: ${formatInt(totalInput)}, out: ${formatInt(totalOutput)}, cache: ${formatInt(totalCache)}) · **Cost**: ${formatCost(grandCost)}`,
+    `**${totalsLabel}**: ${formatInt(grandTotal)} tokens (in: ${formatInt(totalInput)}, out: ${formatInt(totalOutput)}, cache: ${formatInt(totalCache)}) · **Cost**: ${formattedTotalsCost}`,
   );
 
   if (isBounded) {
     lines.push("");
-    lines.push(`_Showing ${rowLimit} of ${orderedRows.length} rows (output bounded)._`);
+    lines.push(`_Showing ${rowLimit} of ${uniqueRows.length} rows (output bounded)._`);
+  }
+
+  if (duplicateCount > 0) {
+    lines.push("");
+    lines.push(`_Deduplicated ${duplicateCount} duplicate row(s)._`);
   }
 
   return sanitizeText(lines.join("\n"));

@@ -75,6 +75,97 @@ if (args.includes("--version")) {
   process.stdout.end(JSON.stringify({ unexpectedSchema: { foo: "bar" } }));
 } else if (mode === "row_drift_no_metrics") {
   process.stdout.end(JSON.stringify({ daily: [{ unexpected: "new-schema" }] }));
+} else if (mode === "row_drift_null_cost_only") {
+  process.stdout.end(JSON.stringify({ daily: [{ period: "2026-12-26", totalCost: null }] }));
+} else if (mode === "missing_pricing_all") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      { period: "2026-12-26", inputTokens: 1000, outputTokens: 200, totalTokens: 1200, totalCost: null, modelsUsed: ["custom-local-model"] },
+      { period: "2026-12-25", inputTokens: 500, outputTokens: 300, totalTokens: 800, modelsUsed: ["unknown-model"] },
+    ],
+    totals: { inputTokens: 1500, outputTokens: 500, totalTokens: 2000, totalCost: null },
+  }));
+} else if (mode === "missing_pricing_mixed") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      { period: "2026-12-26", inputTokens: 1000, outputTokens: 200, totalTokens: 1200, totalCost: 0.05, modelsUsed: ["claude-sonnet-4"] },
+      { period: "2026-12-25", inputTokens: 500, outputTokens: 300, totalTokens: 800, totalCost: null, modelsUsed: ["custom-local-model"] },
+    ],
+    totals: { inputTokens: 1500, outputTokens: 500, totalTokens: 2000, totalCost: null },
+  }));
+} else if (mode === "duplicate_daily") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      { period: "2026-12-26", inputTokens: 1000, outputTokens: 250, totalTokens: 1250, totalCost: 0.05, modelsUsed: ["claude-sonnet-4"] },
+      { period: "2026-12-26", inputTokens: 1000, outputTokens: 250, totalTokens: 1250, totalCost: 0.05, modelsUsed: ["claude-sonnet-4"] },
+      { period: "2026-12-25", inputTokens: 500, outputTokens: 100, totalTokens: 600, totalCost: 0.02, modelsUsed: ["gpt-5"] },
+    ],
+    totals: { inputTokens: 2500, outputTokens: 600, totalTokens: 3100, totalCost: 0.12 },
+  }));
+} else if (mode === "duplicate_session") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      { period: "raw_secret_dup_session_abc", metadata: { lastActivity: "2026-12-26T12:00:00Z" }, inputTokens: 800, outputTokens: 200, totalTokens: 1000, totalCost: 0.04, modelsUsed: ["claude-sonnet-4"] },
+      { period: "raw_secret_dup_session_abc", metadata: { lastActivity: "2026-12-26T12:00:00Z" }, inputTokens: 800, outputTokens: 200, totalTokens: 1000, totalCost: 0.04, modelsUsed: ["claude-sonnet-4"] },
+      { period: "raw_secret_other_session_xyz", metadata: { lastActivity: "2026-12-26T12:00:00Z" }, inputTokens: 800, outputTokens: 200, totalTokens: 1000, totalCost: 0.04, modelsUsed: ["claude-sonnet-4"] },
+    ],
+    totals: { inputTokens: 2400, outputTokens: 600, totalTokens: 3000, totalCost: 0.12 },
+  }));
+} else if (mode === "duplicate_session_bounded") {
+  const rows = [];
+  for (let i = 1; i <= 11; i++) {
+    const day = String(10 + i).padStart(2, "0");
+    rows.push({
+      period: "raw_secret_bounded_sess_" + i,
+      metadata: { lastActivity: "2026-12-" + day + "T10:00:00Z" },
+      inputTokens: 100,
+      outputTokens: 50,
+      totalTokens: 150,
+      totalCost: 0.01,
+      modelsUsed: ["claude-sonnet-4"],
+    });
+  }
+  // Append 2 exact duplicates of the newest session (day 21)
+  rows.push({ ...rows[10], metadata: { ...rows[10].metadata } });
+  rows.push({ ...rows[10], metadata: { ...rows[10].metadata } });
+  process.stdout.end(JSON.stringify({
+    data: rows,
+    totals: { inputTokens: 9999, outputTokens: 9999, totalTokens: 19998, totalCost: 99.99 },
+  }));
+} else if (mode === "timezone_sessions") {
+  process.stdout.end(JSON.stringify({
+    data: [
+      { period: "raw_secret_tz_tokyo", metadata: { lastActivity: "2026-12-26T00:30:00+09:00" }, inputTokens: 100, outputTokens: 50, totalTokens: 150, totalCost: 0.01, modelsUsed: ["claude-sonnet-4"] },
+      { period: "raw_secret_tz_la", metadata: { lastActivity: "2026-12-25T08:00:00-08:00" }, inputTokens: 200, outputTokens: 100, totalTokens: 300, totalCost: 0.02, modelsUsed: ["gpt-5"] },
+    ],
+    totals: { inputTokens: 300, outputTokens: 150, totalTokens: 450, totalCost: 0.03 },
+  }));
+} else if (mode === "non_disclosure") {
+  process.stdout.end(JSON.stringify({
+    prompt: "TOP_SECRET_PROMPT_LEAK",
+    messages: [{ role: "user", content: "TOP_SECRET_MESSAGE_LEAK" }],
+    transcript: "TOP_SECRET_TRANSCRIPT_LEAK",
+    content: "TOP_SECRET_CONTENT_LEAK",
+    data: [
+      {
+        period: "2026-12-26",
+        inputTokens: 400,
+        outputTokens: 100,
+        totalTokens: 500,
+        totalCost: 0.015,
+        modelsUsed: ["claude-sonnet-4"],
+        prompt: "ROW_SECRET_PROMPT_LEAK",
+        messages: [{ role: "assistant", content: "ROW_SECRET_MESSAGE_LEAK" }],
+        transcript: "ROW_SECRET_TRANSCRIPT_LEAK",
+        content: "ROW_SECRET_CONTENT_LEAK",
+        metadata: {
+          prompt: "META_SECRET_PROMPT_LEAK",
+          transcript: "META_SECRET_TRANSCRIPT_LEAK",
+        },
+      },
+    ],
+    totals: { inputTokens: 400, outputTokens: 100, totalTokens: 500, totalCost: 0.015 },
+  }));
 } else if (mode === "row_valid_zero") {
   process.stdout.end(JSON.stringify({
     daily: [
@@ -603,5 +694,175 @@ if (args.includes("--version")) {
       ccChild.kill();
     }
   }
+  // 4f. Missing-pricing, duplicate-record, timezone-boundary, and non-disclosure regressions
+  const [ccNullCostOnly] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "row_drift_null_cost_only" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  assert.match(
+    ccNullCostOnly.items[0].text,
+    /schema drift/i,
+    "Row with only totalCost: null and no token fields must still trigger schema-drift rejection",
+  );
+
+  const [ccMissingAll] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "missing_pricing_all" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const missingAllText = ccMissingAll.items[0].text;
+  assert.match(missingAllText, /\| 2026-12-26 \| 1,000 \| 200 \| 0 \| 1,200 \| N\/A \| custom-local-model \|/);
+  assert.match(missingAllText, /\| 2026-12-25 \| 500 \| 300 \| 0 \| 800 \| N\/A \| unknown-model \|/);
+  assert.match(
+    missingAllText,
+    /\*\*Totals\*\*: 2,000 tokens \(in: 1,500, out: 500, cache: 0\) · \*\*Cost\*\*: N\/A/,
+  );
+  assert.ok(!missingAllText.includes("$0.0000"), "All-unpriced report must never render $0.0000");
+
+  const [ccMissingMixed] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "missing_pricing_mixed" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const missingMixedText = ccMissingMixed.items[0].text;
+  assert.match(missingMixedText, /\| 2026-12-26 \| 1,000 \| 200 \| 0 \| 1,200 \| \$0\.0500 \| claude-sonnet-4 \|/);
+  assert.match(missingMixedText, /\| 2026-12-25 \| 500 \| 300 \| 0 \| 800 \| N\/A \| custom-local-model \|/);
+  assert.match(
+    missingMixedText,
+    /\*\*Totals\*\*: 2,000 tokens \(in: 1,500, out: 500, cache: 0\) · \*\*Cost\*\*: \$0\.0500 \(partial, 1 unpriced row\)/,
+  );
+
+  const [ccDupDaily] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "duplicate_daily" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const dupDailyText = ccDupDaily.items[0].text;
+  assert.equal(
+    (dupDailyText.match(/\| 2026-12-26 \|/g) || []).length,
+    1,
+    "Identical daily rows must collapse to a single row",
+  );
+  assert.match(
+    dupDailyText,
+    /\*\*Totals\*\*: 1,850 tokens \(in: 1,500, out: 350, cache: 0\) · \*\*Cost\*\*: \$0\.0700/,
+  );
+  assert.ok(!dupDailyText.includes("3,100") && !dupDailyText.includes("$0.1200"), "Deduplicated totals must not use inflated payload.totals");
+  assert.match(dupDailyText, /_Deduplicated 1 duplicate row\(s\)\._/);
+
+  const [ccDupSession] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "duplicate_session" },
+    [["agenthub/history", { sessionId: "ccusage_sessions_10" }]],
+  );
+  const dupSessText = ccDupSession.items[0].text;
+  assert.match(dupSessText, /\| Session #1 \| 2026-12-26T12:00:00Z \|/);
+  assert.match(dupSessText, /\| Session #2 \| 2026-12-26T12:00:00Z \|/);
+  assert.ok(!dupSessText.includes("Session #3"), "Exact duplicate session row must collapse while distinct session ID stays");
+  assert.match(
+    dupSessText,
+    /\*\*Totals\*\*: 2,000 tokens \(in: 1,600, out: 400, cache: 0\) · \*\*Cost\*\*: \$0\.0800/,
+  );
+  assert.match(dupSessText, /_Deduplicated 1 duplicate row\(s\)\._/);
+  assert.ok(!dupSessText.includes("raw_secret_dup_session_abc"), "Deduplicated raw session ID must not leak");
+  assert.ok(!dupSessText.includes("raw_secret_other_session_xyz"), "Distinct raw session ID must not leak");
+
+  const [ccDupBounded] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "duplicate_session_bounded" },
+    [["agenthub/history", { sessionId: "ccusage_sessions_10" }]],
+  );
+  const dupBoundedText = ccDupBounded.items[0].text;
+  assert.match(
+    dupBoundedText,
+    /\*\*Totals \(shown rows\)\*\*: 1,500 tokens \(in: 1,000, out: 500, cache: 0\) · \*\*Cost\*\*: \$0\.1000/,
+  );
+  assert.match(dupBoundedText, /_Showing 10 of 11 rows \(output bounded\)\._/);
+  assert.match(dupBoundedText, /_Deduplicated 2 duplicate row\(s\)\._/);
+  assert.ok(!dupBoundedText.includes("raw_secret_bounded_sess_"), "Bounded session IDs must not leak");
+
+  // Timezone-boundary sorting (+09:00 vs -08:00 across midnight rollover)
+  const [ccTzSort] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "timezone_sessions" },
+    [["agenthub/history", { sessionId: "ccusage_sessions_10" }]],
+  );
+  const tzSortText = ccTzSort.items[0].text;
+  assert.match(tzSortText, /\| Session #1 \| 2026-12-25T08:00:00-08:00 \| 200 \| 100 \| 0 \| 300 \| \$0\.0200 \| gpt-5 \|/);
+  assert.match(tzSortText, /\| Session #2 \| 2026-12-26T00:30:00\+09:00 \| 100 \| 50 \| 0 \| 150 \| \$0\.0100 \| claude-sonnet-4 \|/);
+  assert.ok(!tzSortText.includes("raw_secret_tz_"), "Timezone session IDs must not leak");
+
+  // Valid vs invalid CCUSAGE_TIMEZONE CLI pass-through
+  const tzLogPath = path.join(ccFakeDir, "tz-invocations.jsonl");
+  await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CCUSAGE_BINARY: ccFakeBin,
+      FAKE_CCUSAGE_LOG: tzLogPath,
+      CCUSAGE_TIMEZONE: "Asia/Shanghai",
+    },
+    [
+      ["agenthub/history", { sessionId: "ccusage_daily_7d" }],
+      ["agenthub/history", { sessionId: "ccusage_sessions_10" }],
+    ],
+  );
+  for (const unsafeTz of ["--help", "-UTC", "Asia/Shanghai;rm -rf /", "UTC$(id)", "A".repeat(65)]) {
+    await callAdapter(
+      path.join(rootDir, "plugins/ccusage"),
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        CCUSAGE_BINARY: ccFakeBin,
+        FAKE_CCUSAGE_LOG: tzLogPath,
+        CCUSAGE_TIMEZONE: unsafeTz,
+      },
+      [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+    );
+  }
+  const tzInvocations = fs
+    .readFileSync(tzLogPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(tzInvocations.length, 7);
+  assert.deepEqual(tzInvocations[0].args, ["daily", "--last", "7", "--timezone", "Asia/Shanghai", "--json", "--offline"]);
+  assert.deepEqual(tzInvocations[1].args, ["session", "--timezone", "Asia/Shanghai", "--json", "--offline"]);
+  for (let i = 2; i < tzInvocations.length; i++) {
+    assert.deepEqual(
+      tzInvocations[i].args,
+      ["daily", "--last", "7", "--json", "--offline"],
+      `Unsafe CCUSAGE_TIMEZONE at index ${i} must be ignored`,
+    );
+  }
+
+  // Raw transcript / prompt non-disclosure
+  const [ccNonDisclosure] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "non_disclosure" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  const nonDisclosureText = ccNonDisclosure.items[0].text;
+  assert.match(nonDisclosureText, /\| 2026-12-26 \| 400 \| 100 \| 0 \| 500 \| \$0\.0150 \| claude-sonnet-4 \|/);
+  for (const secret of [
+    "TOP_SECRET_PROMPT_LEAK",
+    "TOP_SECRET_MESSAGE_LEAK",
+    "TOP_SECRET_TRANSCRIPT_LEAK",
+    "TOP_SECRET_CONTENT_LEAK",
+    "ROW_SECRET_PROMPT_LEAK",
+    "ROW_SECRET_MESSAGE_LEAK",
+    "ROW_SECRET_TRANSCRIPT_LEAK",
+    "ROW_SECRET_CONTENT_LEAK",
+    "META_SECRET_PROMPT_LEAK",
+    "META_SECRET_TRANSCRIPT_LEAK",
+  ]) {
+    assert.ok(
+      !nonDisclosureText.includes(secret),
+      `Rendered Markdown must never disclose raw field "${secret}"`,
+    );
+  }
+
   console.log("PASS: ccusage read-only utility plugin fixture test");
 }
