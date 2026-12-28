@@ -13,6 +13,7 @@ export const CAPABILITY_KEYS = Object.freeze([
 export const DEFAULT_MIN_RUNNER_VERSION = "2.8.0";
 
 export const PLUGIN_ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
+export const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
@@ -35,6 +36,8 @@ export const RESERVED_IDENTIFIER_PREFIXES = Object.freeze([
   "deepseek_harness",
 ]);
 
+export const FORBIDDEN_RUNTIME_ENV_PREFIXES = Object.freeze(["AGENTHUB_"]);
+
 export const FORBIDDEN_RUNTIME_ENV_KEYS = Object.freeze([
   "NODE_OPTIONS",
   "LD_PRELOAD",
@@ -52,6 +55,14 @@ export const FORBIDDEN_RUNTIME_ENV_KEYS = Object.freeze([
   "PYTHONPATH",
   "RUBYOPT",
   "PERL5OPT",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
 ]);
 
 export const FORBIDDEN_NODE_FLAGS = Object.freeze([
@@ -105,7 +116,11 @@ export function isReservedNativeAgent(id) {
 
 export function isForbiddenRuntimeEnvKey(key) {
   if (typeof key !== "string") return false;
-  return FORBIDDEN_RUNTIME_ENV_KEY_SET.has(key.trim().toUpperCase());
+  const upper = key.trim().toUpperCase();
+  return (
+    FORBIDDEN_RUNTIME_ENV_KEY_SET.has(upper) ||
+    FORBIDDEN_RUNTIME_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
+  );
 }
 
 export function isForbiddenNodeArg(arg) {
@@ -263,8 +278,8 @@ export function validateRuntimeSpec(runtime, options = {}) {
     throw new Error(formatError(context, "runtime.args must be a non-empty array of strings"));
   }
   for (const arg of runtime.args) {
-    if (typeof arg !== "string") {
-      throw new Error(formatError(context, "runtime.args entries must be strings"));
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      throw new Error(formatError(context, "runtime.args entries must be NUL-free strings"));
     }
   }
 
@@ -326,9 +341,12 @@ export function validateRuntimeSpec(runtime, options = {}) {
       if (isForbiddenRuntimeEnvKey(key)) {
         throw new Error(formatError(context, `Forbidden runtime.env key "${key}"`));
       }
-      if (typeof value !== "string") {
+      if (!ENV_KEY_RE.test(key)) {
+        throw new Error(formatError(context, `Invalid runtime.env key "${key}"`));
+      }
+      if (typeof value !== "string" || value.includes("\0")) {
         throw new Error(
-          formatError(context, `runtime.env.${key} must be a string (got ${typeof value})`),
+          formatError(context, `runtime.env.${key} must be a NUL-free string`),
         );
       }
     }

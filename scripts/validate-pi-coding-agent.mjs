@@ -347,6 +347,7 @@ let lastEntryId = null;
 let entrySeq = 0;
 let turnCount = 0;
 let waitingAbort = null;
+let waitingUiResponse = null;
 
 logEvent({ kind: "spawn", args, offline, pid: process.pid });
 
@@ -395,6 +396,7 @@ const handleLine = (raw) => {
   logEvent({ kind: "cmd", type: cmd.type, cmd });
 
   if (cmd.type === "get_state") {
+    if (process.env.FAKE_PI_HANG_STATE) return;
     emit({ type: "response", id: cmd.id, command: "get_state", success: true, data: { sessionId, sessionFile } });
     return;
   }
@@ -431,6 +433,18 @@ const handleLine = (raw) => {
     emit({ type: "response", id: cmd.id, command: "switch_session", success: true, data: { cancelled: false } });
     return;
   }
+  if (cmd.type === "extension_ui_response") {
+    if (waitingUiResponse && cmd.id === waitingUiResponse.id) {
+      const done = waitingUiResponse.done;
+      waitingUiResponse = null;
+      done(cmd);
+    }
+    return;
+  }
+  if (cmd.type === "abort_retry") {
+    emit({ type: "response", id: cmd.id, command: "abort_retry", success: true });
+    return;
+  }
   if (cmd.type === "abort") {
     emit({ type: "response", id: cmd.id, command: "abort", success: true });
     if (waitingAbort) {
@@ -442,6 +456,37 @@ const handleLine = (raw) => {
   }
   if (cmd.type === "prompt") {
     const message = String(cmd.message || "");
+    if (message.includes("__EXTENSION_UI__")) {
+      emit({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } });
+      emit({ type: "extension_ui_request", id: "ui_notify_1", method: "notify", message: "info banner" });
+      emit({ type: "extension_ui_request", method: "confirm", title: "missing id should be ignored" });
+      waitingUiResponse = {
+        id: "ui_confirm_1",
+        done: (resp) => {
+          emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ui-cancelled:" + String(Boolean(resp.cancelled)) } });
+          emit({ type: "agent_end", willRetry: false });
+          emit({ type: "agent_settled", aborted: false });
+        },
+      };
+      emit({ type: "extension_ui_request", id: "ui_confirm_1", method: "confirm", title: "Proceed?" });
+      return;
+    }
+    if (message.includes("__CANCEL_DURING_RETRY__")) {
+      emit({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } });
+      emit({ type: "agent_end", willRetry: true });
+      emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3 });
+      waitingAbort = () => {
+        emit({ type: "auto_retry_end", attempt: 1, success: false });
+        emit({ type: "agent_end", willRetry: false });
+        emit({ type: "agent_settled", aborted: true });
+      };
+      return;
+    }
+    if (message.includes("__HANG_PROMPT__")) {
+      emit({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } });
+      waitingAbort = () => emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "stale-timeout-output" } });
+      return;
+    }
     if (message.includes("__HANDLED__")) {
       emit({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "handled" } });
       return;
@@ -724,6 +769,63 @@ process.stdin.on("end", () => {
       "subsequent prompt during late response from cancelled turn",
     );
     assert.equal(afterLateCancelRes.result?.stopReason, "end_turn");
+
+    // 4. extension_ui_request (confirm + notify + missing-id) auto-cancels without hanging session/prompt
+    const uiOutcome = await withTimeout(
+      piClient.rpc("session/prompt", {
+        sessionId: createdPiSessionId,
+        prompt: [{ text: "__EXTENSION_UI__" }],
+      }),
+      1500,
+      "extension_ui_request auto-cancel",
+    );
+    assert.equal(uiOutcome.stopReason, "end_turn");
+    assert.ok(
+      piClient.updates.some(
+        (u) => u.update?.sessionUpdate === "agent_message_chunk" && u.update.content.text === "ui-cancelled:true",
+      ),
+      "Expected confirm extension_ui_request to receive cancelled: true",
+    );
+    const uiLogs = fs
+      .readFileSync(fakePiLog, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .filter((e) => e.kind === "cmd" && e.type === "extension_ui_response");
+    assert.equal(uiLogs.length, 1, "Expected extension_ui_response only for valid blocking confirm request");
+    assert.equal(uiLogs[0].cmd.id, "ui_confirm_1");
+    assert.equal(uiLogs[0].cmd.cancelled, true);
+
+    // 5. Cancelling during auto_retry_start sends abort_retry before abort
+    const logsBeforeRetryCancel = fs
+      .readFileSync(fakePiLog, "utf8")
+      .split("\n")
+      .filter(Boolean).length;
+    const retryCancelPromise = piClient.rpc("session/prompt", {
+      sessionId: createdPiSessionId,
+      prompt: [{ text: "__CANCEL_DURING_RETRY__" }],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    piClient.notify("session/cancel", { sessionId: createdPiSessionId });
+    const retryCancelOutcome = await withTimeout(
+      retryCancelPromise,
+      1500,
+      "cancel during auto_retry_start",
+    );
+    assert.equal(retryCancelOutcome.stopReason, "cancelled");
+    const retryCancelCmds = fs
+      .readFileSync(fakePiLog, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .slice(logsBeforeRetryCancel)
+      .map((l) => JSON.parse(l))
+      .filter((e) => e.kind === "cmd")
+      .map((e) => e.type);
+    const abortRetryIdx = retryCancelCmds.indexOf("abort_retry");
+    const abortIdx = retryCancelCmds.indexOf("abort");
+    assert.ok(abortRetryIdx !== -1, "Expected abort_retry to be sent when cancelling during retry");
+    assert.ok(abortIdx !== -1, "Expected abort to be sent after abort_retry");
+    assert.ok(abortRetryIdx < abortIdx, "Expected abort_retry to be sent before abort");
   } finally {
     const exitCode = await piClient.closeGracefully();
     assert.equal(exitCode, 0, `Pi adapter did not exit cleanly on stdin EOF: ${piClient.getStderr()}`);
@@ -892,6 +994,188 @@ process.stdin.on("data", (chunk) => {
     assert.match(genericErrResp.error.message, /process exit error/i);
   } finally {
     await piFailClient.closeGracefully();
+  }
+
+  // 4f. Probe hardening: 0644 non-executable (+ recovery without restart), exit-2 canary non-leak,
+  //     directory PI_BINARY override, missing PI_CODING_AGENT_BINARY override, and PI_PROBE_TIMEOUT_MS
+  const nodeBinPath = path.dirname(process.execPath);
+  if (process.platform !== "win32") {
+    const nonExecPiScript = path.join(fakePiDir, "fake-pi-nonexec.mjs");
+    fs.writeFileSync(
+      nonExecPiScript,
+      `#!/usr/bin/env node\nprocess.stdout.write("1.12.0\\n");\nprocess.exit(0);\n`,
+      { mode: 0o644 },
+    );
+    fs.chmodSync(nonExecPiScript, 0o644);
+    const nonExecClient = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PI_CODING_AGENT_DIR: piAgentDir,
+      PI_BINARY: nonExecPiScript,
+      PATH: nodeBinPath,
+    });
+    try {
+      const probeDenied = await nonExecClient.rpc("agenthub/probe", {});
+      assert.equal(probeDenied.available, false);
+      assert.equal(probeDenied.binary_path, nonExecPiScript);
+      assert.equal(probeDenied.version, null);
+      assert.match(probeDenied.error, /permission|EACCES/i);
+
+      // Fix permissions on disk without restarting the adapter: failed probes must not be cached
+      fs.chmodSync(nonExecPiScript, 0o755);
+      const probeRecovered = await nonExecClient.rpc("agenthub/probe", {});
+      assert.equal(probeRecovered.available, true);
+      assert.equal(probeRecovered.version, "1.12.0");
+      assert.equal(probeRecovered.error, null);
+    } finally {
+      await nonExecClient.closeGracefully();
+    }
+  }
+
+  const probeExit2Script = path.join(fakePiDir, "fake-pi-probe-exit2.mjs");
+  const probeCanary = "PI_PROBE_SECRET_CANARY_98231";
+  fs.writeFileSync(
+    probeExit2Script,
+    `#!/usr/bin/env node\nprocess.stderr.write("Fatal error for ${piSyntheticEmail} ${piSyntheticPath} ${probeCanary}\\n");\nprocess.exit(2);\n`,
+    { mode: 0o755 },
+  );
+  let probeExit2Bin = probeExit2Script;
+  if (process.platform === "win32") {
+    probeExit2Bin = path.join(fakePiDir, "pi-probe-exit2.cmd");
+    fs.writeFileSync(probeExit2Bin, `@ECHO off\r\n"%_prog%" "%dp0%\\fake-pi-probe-exit2.mjs" %*\r\n`);
+  } else {
+    fs.chmodSync(probeExit2Script, 0o755);
+  }
+  const [probeExit2] = await callAdapter(
+    path.join(rootDir, "plugins/pi-coding-agent"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PI_CODING_AGENT_DIR: piAgentDir,
+      PI_BINARY: probeExit2Bin,
+      PATH: nodeBinPath,
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(probeExit2.available, false);
+  assert.equal(probeExit2.version, null);
+  assert.match(probeExit2.error, /exited with code 2/i);
+  const serializedProbeExit2 = JSON.stringify(probeExit2);
+  assert.ok(!serializedProbeExit2.includes(probeCanary), "Raw stderr canary leaked into probe error");
+  assert.ok(!serializedProbeExit2.includes(piSyntheticEmail), "Raw stderr email leaked into probe error");
+  assert.ok(!serializedProbeExit2.includes(piSyntheticPath), "Raw stderr path leaked into probe error");
+
+  const [probeDirOverride] = await callAdapter(
+    path.join(rootDir, "plugins/pi-coding-agent"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PI_CODING_AGENT_DIR: piAgentDir,
+      PI_BINARY: fakePiDir,
+      PATH: "",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(probeDirOverride.available, false);
+  assert.equal(probeDirOverride.binary_path, null);
+  assert.ok(probeDirOverride.error.includes("PI_BINARY"), "Directory override error must name PI_BINARY");
+  assert.ok(probeDirOverride.error.includes(fakePiDir), "Directory override error must name the invalid directory path");
+  assert.match(probeDirOverride.error, /directory/i);
+
+  const missingAltPath = path.join(tmpHome, "missing-pi-coding-agent-binary");
+  const [probeAltMissing] = await callAdapter(
+    path.join(rootDir, "plugins/pi-coding-agent"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PI_CODING_AGENT_DIR: piAgentDir,
+      PI_BINARY: "",
+      PI_CODING_AGENT_BINARY: missingAltPath,
+      PATH: "",
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(probeAltMissing.available, false);
+  assert.ok(probeAltMissing.error.includes("PI_CODING_AGENT_BINARY"), "Override error must name PI_CODING_AGENT_BINARY");
+  assert.ok(probeAltMissing.error.includes(missingAltPath), "Override error must name the missing path");
+
+  const probeSlowScript = path.join(fakePiDir, "fake-pi-probe-slow.mjs");
+  fs.writeFileSync(
+    probeSlowScript,
+    `#!/usr/bin/env node\nsetTimeout(() => { process.stdout.write("1.12.0\\n"); process.exit(0); }, 2000);\n`,
+    { mode: 0o755 },
+  );
+  let probeSlowBin = probeSlowScript;
+  if (process.platform === "win32") {
+    probeSlowBin = path.join(fakePiDir, "pi-probe-slow.cmd");
+    fs.writeFileSync(probeSlowBin, `@ECHO off\r\n"%_prog%" "%dp0%\\fake-pi-probe-slow.mjs" %*\r\n`);
+  } else {
+    fs.chmodSync(probeSlowScript, 0o755);
+  }
+  const [probeTimedOut] = await callAdapter(
+    path.join(rootDir, "plugins/pi-coding-agent"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PI_CODING_AGENT_DIR: piAgentDir,
+      PI_BINARY: probeSlowBin,
+      PI_PROBE_TIMEOUT_MS: "200",
+      PATH: nodeBinPath,
+    },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(probeTimedOut.available, false);
+  assert.equal(probeTimedOut.version, null);
+  assert.match(probeTimedOut.error, /timed out/i);
+
+  // 4g. PI_PROMPT_TIMEOUT_MS prompt timeout triggers abort and rejects cleanly
+  const piTimeoutLog = path.join(tmpHome, "fake-pi-timeout-log.jsonl");
+  const piTimeoutClient = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    PI_CODING_AGENT_DIR: piAgentDir,
+    PI_BINARY: fakePiBin,
+    FAKE_PI_LOG_FILE: piTimeoutLog,
+    PI_PROMPT_TIMEOUT_MS: "750",
+  });
+  try {
+    const timeoutSess = await piTimeoutClient.rpc("session/new", { cwd: piWorkDir });
+    const timeoutResp = await piTimeoutClient.rpcRaw("session/prompt", {
+      sessionId: timeoutSess.sessionId,
+      prompt: [{ text: "__HANG_PROMPT__" }],
+    });
+    assert.equal(timeoutResp.error?.code, -32000);
+    assert.match(timeoutResp.error?.message || "", /timed out/i);
+    const next = await piTimeoutClient.rpc("session/prompt", {
+      sessionId: timeoutSess.sessionId,
+      prompt: [{ text: "after-timeout" }],
+    });
+    assert.equal(next.stopReason, "end_turn");
+    assert.ok(!JSON.stringify(piTimeoutClient.updates).includes("stale-timeout-output"));
+    assert.ok(JSON.stringify(piTimeoutClient.updates).includes("after-timeout"));
+    const timeoutLogs = fs
+      .readFileSync(piTimeoutLog, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    assert.ok(
+      timeoutLogs.some((e) => e.kind === "cmd" && e.type === "abort"),
+      "Expected prompt timeout to send abort to Pi child process",
+    );
+    assert.ok(timeoutLogs.some((event) => event.kind === "spawn" && event.args.includes("--session")));
+  } finally {
+    await piTimeoutClient.closeGracefully();
+  }
+
+  const stalled = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), {
+    ...piLiveEnv, FAKE_PI_HANG_STATE: "1", PI_RPC_REQUEST_TIMEOUT_MS: "500",
+  });
+  try {
+    const response = await stalled.rpcRaw("session/new", { cwd: piWorkDir });
+    assert.equal(response.error?.code, -32000);
+    assert.match(response.error.message, /timeout waiting for get_state/);
+  } finally {
+    await stalled.closeGracefully();
   }
   console.log("PASS: pi_coding_agent ACP plugin fixture test");
 }

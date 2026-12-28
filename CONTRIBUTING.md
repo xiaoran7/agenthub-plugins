@@ -67,19 +67,19 @@ The harness verifies:
 | `id` | Yes | `string` | `2..64` chars matching `^[a-z][a-z0-9_-]{1,63}$`; must not be a reserved native agent ID. |
 | `name` | Yes | `string` | Short plugin name. |
 | `display_name` | No | `string` | UI display name (defaults to `name`). |
-| `version` | Yes | `string` | SemVer version string (e.g. `"1.0.0"`). |
-| `category` | No | `string` | Defaults to `"agent"`. |
+| `version` | Yes | `string` | Strict SemVer version string (e.g. `"1.0.0"`). |
+| `category` | No | `string` | Allowed values: `"agent"`, `"gateway"`, or `"tool"` (defaults to `"agent"`). |
 | `description` | No | `string` | Human-readable summary. |
 | `author` | No | `string` | Maintainer or organization name. |
 | `license` | No | `string` | SPDX license identifier (e.g. `"MIT"`). |
 | `homepage` | No | `string` | Documentation or repository URL. |
-| `min_runner_version` | No | `string` | Minimum `agenthub-runner` version (e.g. `"2.8.0"`). |
+| `min_runner_version` | No | `string` | Minimum `agenthub-runner` strict SemVer version string (e.g. `"2.8.0"`). |
 | `session_prefix` | No | `string` | Primary session ID prefix (defaults to `"<id>_"`); must be `4..64` chars. |
 | `session_prefixes` | No | `string[]` | Additional legacy session ID prefixes; each must be `4..64` chars. |
 | `icon` | Yes | `string` | Safe relative path to an existing `.svg` or `.png` file inside the plugin directory. |
 | `aliases` | No | `string[]` | Alternative provider names; each must be `4..64` chars. |
 | `runtime` | Yes | `object` | `{ protocol: "acp", command: "node", args: ["adapter.mjs"], binary_hints?: [...], env?: {} }`. |
-| `capabilities` | Yes | `object` | Boolean flags: `discover`, `launch`, `resume`, `models`, `history`, `approvals`. |
+| `capabilities` | Yes | `object` | Strict boolean flags only: `discover`, `launch`, `resume`, `models`, `history`, `approvals` (unknown keys are rejected). |
 
 ## AgentHub Runner Security & Identifier Rules
 
@@ -89,7 +89,7 @@ The harness verifies:
 - **Identifier length & reserved prefixes**: `session_prefix`, every entry in `session_prefixes`, and every entry in `aliases` must be `4..64` characters, cannot match a reserved native ID (with or without trailing `_`), and cannot start with `codex`, `claude_`, `antigravity_`, `acp_`, or `deepseek_harness`.
 - **Safe relative paths**: `icon` and `runtime.args[0]` must be relative paths using `/` separators with no leading `/` or `\`, no `\`, `:`, `\0`, `.`, or `..` segments, and the target file must exist inside the plugin directory.
 - **Portable runtime command**: `runtime.protocol` must be `"acp"` and `runtime.command` must be `"node"` (non-Node native executables are rejected unless `AGENTHUB_ALLOW_NATIVE_PLUGINS=1`). `runtime.args[0]` must end with `.mjs` or `.js`.
-- **Forbidden `runtime.env` keys**: `NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `PATH`, `PATHEXT`, `COMSPEC`, `SHELL`, `IFS`, `BASH_ENV`, `ENV`, `PYTHONSTARTUP`, `PYTHONPATH`, `RUBYOPT`, `PERL5OPT`.
+- **Forbidden `runtime.env` keys**: Any key starting with `AGENTHUB_` (case-insensitive), plus the 24 exact keys `NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `PATH`, `PATHEXT`, `COMSPEC`, `SHELL`, `IFS`, `BASH_ENV`, `ENV`, `PYTHONSTARTUP`, `PYTHONPATH`, `RUBYOPT`, `PERL5OPT`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`.
 - **Forbidden Node.js flags in `runtime.args`**: `-e`, `--eval`, `-p`, `--print`, `-r`, `--require`, `--import`, `--loader`, `--experimental-loader`, `--experimental-vm-modules` (and `--<flag>=...` forms).
 - **Windows `.cmd` / `.bat` shim safety**: Under Node.js 22+/24+ on Windows, spawning `.cmd`/`.bat` directly without `shell: true` throws `EINVAL`. Resolve npm `.cmd` shims to their JS entrypoint and invoke `process.execPath` directly; if falling back to `shell: true` + `windowsHide: true`, reject arguments containing `&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, `'`, `\r`, or `\n`.
 
@@ -125,6 +125,8 @@ When contributing a plugin under `plugins/<dir>/`:
    node scripts/check-syntax.mjs
    node scripts/check-hygiene.mjs
    node scripts/test-adapter-contract.mjs --dir examples/minimal-acp
+   node scripts/check-plugin-manifests.mjs
+   node scripts/check-plugin-manifests.mjs --self-test
    node scripts/validate-plugins.mjs
    node scripts/build-registry.mjs
    git diff --exit-code registry.json
