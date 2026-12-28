@@ -1343,7 +1343,7 @@
       "id": "openhands",
       "name": "OpenHands",
       "display_name": "OpenHands CLI",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "OpenHands CLI ACP 适配插件，支持本地会话发现、历史读取、双向路径映射、确定性进程清理与原生 openhands acp 协议代理",
       "author": "Tanner",
@@ -1379,8 +1379,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/openhands/adapter.mjs",
-          "sha256": "036ca49909f3a010d3df74a292013a8c3c61b5cb65daa0bf38d1134ee11012d0",
-          "size": 17017
+          "sha256": "f4c424aae101feb68eae456cb908ac864a9e05cf2883750874e8419b23d6a4fb",
+          "size": 26461
         },
         {
           "path": "icon.svg",
@@ -1391,14 +1391,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/openhands/plugin.json",
-          "sha256": "9fff924c5d360227dea2576d73b0a08f1455057bfc80f98bf60f6c24e1ba217d",
+          "sha256": "614c430921c5ebd8d9e4ef832ddac48bd43c243236405c790435639c9716cd01",
           "size": 924
         },
         {
           "path": "support.mjs",
           "url": "plugins/openhands/support.mjs",
-          "sha256": "5e7e0f80e8675e96d8c0119930d8025b581bb2ca256faa5100cbb00c291b578e",
-          "size": 24232
+          "sha256": "43870e1979d666a18b8045506376a382b635f46370d8b02767ebd0e03da2c643",
+          "size": 25300
         }
       ]
     },
