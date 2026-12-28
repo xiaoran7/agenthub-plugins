@@ -513,8 +513,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/factory-droid/adapter.mjs",
-          "sha256": "cd8c933cd7b3d6a6038b140104b9a3dd646f84a641690f9c8d147590077e1b96",
-          "size": 19111
+          "sha256": "b44cbe1a968b679663cc10d3c10d2266b128c55a3911cdb64d0a242fbb38849b",
+          "size": 24787
         },
         {
           "path": "icon.svg",
@@ -531,8 +531,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/factory-droid/support.mjs",
-          "sha256": "307a9b76c0987f2baa296caaba3bcfdcb9071217d1b5536438779667ab9a5c7e",
-          "size": 15975
+          "sha256": "d1537fc1bf300c396addb20402f4614c7b4a6c3f971d6e6250fbaa7b5ab36f2d",
+          "size": 18870
         }
       ]
     },

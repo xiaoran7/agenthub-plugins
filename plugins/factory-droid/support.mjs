@@ -5,7 +5,11 @@ import path from "node:path";
 const FACTORY_API_VERSION = "1.0.0";
 const FACTORY_PROTOCOL_VERSION = "1.509.0";
 const SESSION_PREFIX = "droid_";
+const DEFAULT_PROBE_TIMEOUT_MS = 2_500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const MISSING_CLI_HINT =
+  "Factory Droid CLI (droid) not found. Set DROID_BINARY or install droid@1.42.0 in PATH or ~/.local/bin.";
 
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -25,6 +29,26 @@ function homeDir() {
 function factoryHomeDir() {
   const override = (process.env.FACTORY_HOME || "").trim();
   return override || path.join(homeDir(), ".factory");
+}
+
+export function parseBoundedTimeoutMs(envName, fallbackMs, minMs, maxMs) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  if (Number.isInteger(parsed) && parsed >= minMs && parsed <= maxMs) return parsed;
+  return fallbackMs;
+}
+
+export function getProbeTimeoutMs() {
+  return parseBoundedTimeoutMs("DROID_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS, 50, 30_000);
+}
+
+export function getRequestTimeoutMs() {
+  return parseBoundedTimeoutMs("DROID_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS, 50, 300_000);
+}
+
+export function getPromptTimeoutMs() {
+  return parseBoundedTimeoutMs("DROID_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS, 50, 3_600_000);
 }
 
 function getCancelGraceMs() {
@@ -101,13 +125,52 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-export function discoverDroidBinary() {
+function isExecutableFile(candidate, platform = process.platform) {
+  if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+    return false;
+  }
+  if (platform !== "win32") {
+    fs.accessSync(candidate, fs.constants.X_OK);
+  }
+  return true;
+}
+
+export function inspectDroidBinary(platform = process.platform) {
   const override = (process.env.DROID_BINARY || "").trim();
   if (override) {
     try {
-      return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          reason: "binary_not_found",
+          error: `DROID_BINARY points to a path that does not exist: ${override}. Update or unset DROID_BINARY to use default Factory Droid CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          reason: "binary_not_executable",
+          error: `DROID_BINARY must point to a file, not a directory: ${override}. Update or unset DROID_BINARY to use default Factory Droid CLI discovery.`,
+        };
+      }
+      if (platform !== "win32") {
+        try {
+          fs.accessSync(override, fs.constants.X_OK);
+        } catch {
+          return {
+            binary: null,
+            reason: "binary_not_executable",
+            error: `DROID_BINARY is not executable: ${override}. Run chmod +x or update DROID_BINARY.`,
+          };
+        }
+      }
+      return { binary: override, reason: null, error: null };
     } catch {
-      return null;
+      return {
+        binary: null,
+        reason: "binary_inaccessible",
+        error: `DROID_BINARY cannot be accessed: ${override}. Update or unset DROID_BINARY and try again.`,
+      };
     }
   }
   const home = homeDir();
@@ -121,24 +184,32 @@ export function discoverDroidBinary() {
   ];
   for (const c of candidates) {
     try {
-      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+      if (isExecutableFile(c, platform)) return { binary: c, reason: null, error: null };
     } catch {
-      // ignore inaccessible candidate
+      // ignore inaccessible or non-executable candidate
     }
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `droid${ext}`);
       try {
-        if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+        if (isExecutableFile(full, platform)) return { binary: full, reason: null, error: null };
       } catch {
-        // ignore inaccessible candidate
+        // ignore inaccessible or non-executable candidate
       }
     }
   }
-  return null;
+  return {
+    binary: null,
+    reason: "binary_not_found",
+    error: MISSING_CLI_HINT,
+  };
+}
+
+export function discoverDroidBinary(platform = process.platform) {
+  return inspectDroidBinary(platform).binary;
 }
 
 export function mapPermissionModeToAutonomyLevel(permissionMode) {
@@ -353,7 +424,7 @@ function writeDroidMessage(session, payload) {
   session.child.stdin.write(JSON.stringify(envelope) + "\n");
 }
 
-function droidRequest(session, method, params = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
+function droidRequest(session, method, params = {}, timeoutMs = getRequestTimeoutMs()) {
   return new Promise((resolve, reject) => {
     const id = `req_${session.nextRpcId++}`;
     const timer = setTimeout(() => {
@@ -402,6 +473,7 @@ function handleDroidNotification(session, msg) {
 
   switch (notifType) {
     case "assistant_text_delta": {
+      if (!session.activeTurn || session.activeTurn.cancelled) break;
       const delta = String(notif.textDelta ?? notif.delta ?? notif.text ?? "");
       if (delta) {
         sendUpdate(session.nativeId, {
@@ -412,6 +484,7 @@ function handleDroidNotification(session, msg) {
       break;
     }
     case "tool_progress_update": {
+      if (!session.activeTurn || session.activeTurn.cancelled) break;
       const toolCallId = String(notif.toolUseId || notif.toolCallId || notif.id || "droid_tool");
       const title = String(notif.toolName || notif.name || notif.message || "Tool");
       const update = {
@@ -425,6 +498,7 @@ function handleDroidNotification(session, msg) {
       break;
     }
     case "tool_result": {
+      if (!session.activeTurn || session.activeTurn.cancelled) break;
       const toolCallId = String(notif.toolUseId || notif.toolCallId || notif.id || "droid_tool");
       const isError = Boolean(notif.isError || notif.error);
       sendUpdate(session.nativeId, {
@@ -477,7 +551,7 @@ async function listModels() {
   return listModelsFromSettings();
 }
 
-async function cancelSession(nativeId) {
+async function cancelSession(nativeId, onEscalate = null) {
   const session = sessions.get(nativeId);
   if (!session) return false;
   const turn = session.activeTurn;
@@ -494,7 +568,9 @@ async function cancelSession(nativeId) {
   if (!turn.cancelEscalationTimer) {
     turn.cancelEscalationTimer = setTimeout(() => {
       if (session.activeTurn === turn) {
-        if (session.child && !session.child.killed) {
+        if (typeof onEscalate === "function") {
+          onEscalate(session);
+        } else if (session.child && !session.child.killed) {
           try {
             session.child.kill("SIGTERM");
           } catch {
