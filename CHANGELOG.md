@@ -5,7 +5,7 @@
 ### Added & Changed
 
 - `kimi_cli`: verify the timeout cancellation log after the next prompt completes instead of reading the fixture's JSON file during an in-progress write.
-- **`gitleaks` (`plugins/gitleaks`)**: Added a zero-dependency, read-only Gitleaks tool plugin (`category: "tool"`, `session_prefix: "gitleaks_"`, `capabilities: { discover: true, history: true, launch: false, resume: false, models: false, approvals: false }`) targeting upstream Gitleaks `v8.30.1`. Exposes bounded working-tree (`gitleaks dir`) and staged Git (`gitleaks git --staged`, emitted only when `.git` exists) scan views per canonicalized allowlisted local directory (`GITLEAKS_ALLOWED_DIRS` / `GITLEAKS_ALLOWLIST_FILE`), enforces `--report-format json --report-path - --redact=100 --exit-code 0 --no-banner --no-color --log-level error --max-target-megabytes 1 --max-archive-depth 0 --max-decode-depth 0 .` without `--follow-symlinks`, renders metadata-only redacted summaries (omitting `Secret`, `Match`, `Line`, `Email`, and `Author`), normalizes `[]` and `null` outputs, handles truncated/malformed/schema-drifted JSON without crashing, supports `session/cancel` process termination, rejects unsupported session RPCs with `-32601`, resolves Windows `.cmd`/`.bat`/`.exe` shims, and adds isolated fake-CLI tests in `scripts/validate-gitleaks.mjs` wired into `scripts/validate-plugins.mjs`.
+- **`gitleaks` (`plugins/gitleaks`)**：为明确允许的本地目录提供只读工作树和暂存区扫描，只展示脱敏元数据。隔离外部 Git 路径，拒绝扫描模式错配、远端路径与符号链接；取消、超时和宿主关闭时回收扫描进程。
 
 - `cline_cli`: cap probe and RPC timeouts, force-stop probes and stalled control processes even when they ignore SIGTERM, and retry with a fresh process. Bound stderr diagnostics to 4 KiB and report categories, not raw stderr. A prompt timeout sends a native-session cancellation request.
 - Share Runner manifest checks across the registry, adapter contract and auditor. Reject unsafe environment overrides, malformed arguments and unknown v1 capabilities. Tools and gateways must explicitly disable launch and resume.
@@ -61,6 +61,7 @@
 
 ### Fixed & Improved
 
+- **`qoder_cli` (`1.0.1`)**：离线版本只认 Qoder 包，探测与退出诊断不回显私有输出。校验 ACP v1，控制超时后重建进程，提示词超时取消对应会话，结束后丢弃过期审批。
 - **`openclaw` (`1.0.1`)**：探测失败不返回命令路径，版本字段不回显诊断。校验 ACP v1；控制请求超时、握手不兼容或关闭时回收子进程。提示词超时仅取消对应会话，丢弃过期审批。补并发恢复、超时与脱敏回归。
 - **`copilot_cli` (`1.0.1`)**：检查命令路径及 ACP 版本，拒绝不兼容的初始化；探测回收子进程后再返回，避免泄露版本、登录与探测错误中的私有数据。补齐超时、重试、审批清理与协议回归。
 - **`cursor_cli` (`1.0.1`)**：二进制路径检查、限时探测与脱敏诊断。初始化超时或关闭时回收子进程；提示词超时只取消当前会话，完成后清除遗留审批。补充正常退出却输出私有诊断的探测回归。

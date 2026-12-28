@@ -8,7 +8,7 @@ Read-only AgentHub tool plugin (`category: "tool"`) that runs bounded working-tr
 - Exact bounded CLI flags used by this adapter:
   - Working-tree view (`gitleaks_dir_<slug>_<hash>`):
     `gitleaks dir --report-format json --report-path - --redact=100 --exit-code 0 --no-banner --no-color --log-level error --max-target-megabytes 1 --max-archive-depth 0 --max-decode-depth 0 .`
-  - Staged Git view (`gitleaks_staged_<slug>_<hash>`, emitted only when `.git` exists):
+  - Staged Git view (`gitleaks_staged_<slug>_<hash>`, only with a local `.git` directory; linked worktrees and `.git` symlinks are excluded):
     `gitleaks git --staged --report-format json --report-path - --redact=100 --exit-code 0 --no-banner --no-color --log-level error --max-target-megabytes 1 --max-archive-depth 0 --max-decode-depth 0 .`
 - `--follow-symlinks` is intentionally omitted so symlink traversal remains disabled by default.
 
@@ -36,7 +36,8 @@ Read-only AgentHub tool plugin (`category: "tool"`) that runs bounded working-tr
 - **Explicit local allowlist only**: Every directory entry is canonicalized with `fs.realpathSync`. Relative paths, flags, remote URLs, symlink directory targets, `..` traversal, and non-allowlisted directories are rejected with JSON-RPC `-32602` before spawning `gitleaks`.
 - **Metadata-only redacted output**: Passes `--redact=100` to Gitleaks and strictly renders only `RuleID`, `Description`, relative `File`, `StartLine`, `EndLine`, short `Commit`, `Entropy`, and `Tags`. Never renders `Secret`, `Match`, `Line`, `Email`, or `Author`, and applies regex secret redaction to all output and error strings.
 - **No raw stderr leakage**: Child `stderr` is bounded to 4 KiB for local error classification only and is never echoed into JSON-RPC errors or ACP history messages.
-- **Bounded scope and runtime**: Never scans full Git commit history or remote repositories; enforces a 4.5s default timeout (capped at 5000ms) and 256 KiB stdout cap.
+- **Bounded scope and runtime**: Resolves the scanner before changing directories. Scans drop inherited `GIT_*` settings such as `GIT_DIR` and `GIT_INDEX_FILE`. Cancellation, timeout and host shutdown terminate the scan. The default timeout is 4.5s (maximum 5s), with a 256 KiB output cap.
+- Only allowlist trusted local projects. Their Git and Gitleaks configuration can affect scans; this plugin is not a sandbox. A clean result covers only the selected view and limits above.
 
 ## Verified vs. Unverified Boundaries
 

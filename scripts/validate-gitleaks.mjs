@@ -130,7 +130,7 @@ if (args[0] === "version") {
 if (process.env.MOCK_GITLEAKS_LOG) {
   fs.appendFileSync(
     process.env.MOCK_GITLEAKS_LOG,
-    JSON.stringify({ cwd: process.cwd(), args, noColor: process.env.NO_COLOR || null }) + "\\n",
+    JSON.stringify({ cwd: process.cwd(), args, noColor: process.env.NO_COLOR || null, gitDir: process.env.GIT_DIR, index: process.env.GIT_INDEX_FILE }) + "\\n",
   );
 }
 if (process.env.MOCK_GITLEAKS_PID_FILE) {
@@ -379,8 +379,22 @@ process.stdout.write(JSON.stringify(findings) + "\\n");
     [["agenthub/probe", {}]],
   );
   assert.equal(rProbeFail.available, false);
+  assert.equal(rProbeFail.binary_path, null);
   assert.match(rProbeFail.error || "", /permission error/i);
   assertNoForbiddenCanaries(rProbeFail, FORBIDDEN_CANARIES);
+
+  const rejected = await callAdapterRaw(
+    pluginDir,
+    { GITLEAKS_BINARY: mockBin, GITLEAKS_ALLOWLIST_FILE: allowlistFile, MOCK_GITLEAKS_LOG: mockLog },
+    [
+      ["agenthub/history", { sessionId: plainDirSession.id, mode: "staged" }],
+      ["agenthub/history", { sessionId: gitStagedSession.id, mode: "dir" }],
+      ["agenthub/history", { sessionId: "RAW_LINE_CANARY_const_apiKey_secret" }],
+    ],
+  );
+  for (const response of rejected) assert.equal(response.error?.code, -32602);
+  assertNoForbiddenCanaries(rejected, FORBIDDEN_CANARIES);
+  assert.equal(fs.existsSync(mockLog), false);
 
   // 5. History success for dir and git --staged + exact flags + metadata-only redaction
   const [rDirHist, rStagedHist] = await callAdapter(
@@ -388,7 +402,9 @@ process.stdout.write(JSON.stringify(findings) + "\\n");
     {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
-      GITLEAKS_BINARY: mockBin,
+      GITLEAKS_BINARY: path.relative(pluginDir, mockBin),
+      GIT_DIR: outsideRepo,
+      GIT_INDEX_FILE: path.join(outsideRepo, "other-index"),
       GITLEAKS_ALLOWLIST_FILE: allowlistFile,
       MOCK_GITLEAKS_LOG: mockLog,
     },
@@ -426,6 +442,8 @@ process.stdout.write(JSON.stringify(findings) + "\\n");
   for (const call of loggedCalls) {
     assert.equal(call.args.includes("--follow-symlinks"), false, "--follow-symlinks must never be passed");
     assert.equal(call.noColor, "1");
+    assert.equal(call.gitDir, undefined);
+    assert.equal(call.index, undefined);
   }
 
   // 6. Clean/empty findings ([] and null)
@@ -503,7 +521,7 @@ process.stdout.write(JSON.stringify(findings) + "\\n");
   assertNoForbiddenCanaries(rExitErr, FORBIDDEN_CANARIES);
 
   // 9. session/cancel (notification and request) on slow fake CLI
-  for (const cancelStyle of ["notification", "request"]) {
+  for (const cancelStyle of ["notification", "request", "eof"]) {
     const pidFile = path.join(tmpHome, `gitleaks-cancel-${cancelStyle}.pid`);
     fs.rmSync(pidFile, { force: true });
     const child = spawn(process.execPath, ["adapter.mjs"], {
@@ -515,6 +533,7 @@ process.stdout.write(JSON.stringify(findings) + "\\n");
         GITLEAKS_BINARY: mockBin,
         GITLEAKS_ALLOWLIST_FILE: allowlistFile,
         MOCK_GITLEAKS_MODE: "slow",
+        MOCK_GITLEAKS_IGNORE_TERM: "1",
         MOCK_GITLEAKS_PID_FILE: pidFile,
       },
       stdio: ["pipe", "pipe", "pipe"],
@@ -550,6 +569,11 @@ process.stdout.write(JSON.stringify(findings) + "\\n");
       assert.ok(Number.isInteger(slowPid) && slowPid > 0);
 
       let cancelReqResp = null;
+      if (cancelStyle === "eof") {
+        child.stdin.end();
+        assert.equal(await waitForPidExit(slowPid), true, "Host EOF must reap a scanner ignoring SIGTERM");
+        continue;
+      }
       if (cancelStyle === "notification") {
         child.stdin.write(
           JSON.stringify({
@@ -613,6 +637,15 @@ process.stdout.write(JSON.stringify(findings) + "\\n");
 
   // 11. Windows .cmd, .bat, and .exe shim resolution via resolveSpawnSpec(..., "win32")
   const gitleaksAdapter = await import(pathToFileURL(path.join(pluginDir, "adapter.mjs")).href);
+  const marker = "ghp_" + "x".repeat(50);
+  const metadata = gitleaksAdapter.parseAndFormatGitleaksOutput({
+    stdout: JSON.stringify([{ RuleID: "generic", File: "../outside-canary", Commit: "hidden-data", Tags: [marker] }]),
+    mode: "dir",
+    targetName: "fixture",
+    targetRealPath: plainRepo,
+  });
+  assert.equal(metadata.findingsCount, 1);
+  assertNoForbiddenCanaries(metadata, ["outside-canary", "hidden-data", marker.slice(0, 20)]);
   const winShimDir = path.join(tmpHome, "win-gitleaks-shim");
   fs.mkdirSync(path.join(winShimDir, "bin"), { recursive: true });
   const fakeJsEntry = path.join(winShimDir, "bin", "gitleaks.cjs");

@@ -126,7 +126,7 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
 export function discoverGitleaksBinary() {
   const override = (process.env.GITLEAKS_BINARY || "").trim();
   if (override) {
-    return isRegularFile(override) ? override : null;
+    return isRegularFile(override) ? path.resolve(override) : null;
   }
   const home = homeDir();
   const candidates = [
@@ -138,14 +138,14 @@ export function discoverGitleaksBinary() {
     path.join(home, "go", "bin", "gitleaks.exe"),
   ];
   for (const c of candidates) {
-    if (isRegularFile(c)) return c;
+    if (isRegularFile(c)) return path.resolve(c);
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `gitleaks${ext}`);
-      if (isRegularFile(full)) return full;
+      if (isRegularFile(full)) return path.resolve(full);
     }
   }
   return null;
@@ -180,7 +180,7 @@ export function isRemoteOrFlagInput(value) {
   if (typeof value !== "string") return true;
   const trimmed = value.trim();
   if (!trimmed || trimmed.includes("\0")) return true;
-  if (trimmed.startsWith("-")) return true;
+  if (trimmed.startsWith("-") || /^[\\/]{2}/.test(trimmed)) return true;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return true;
   if (/^git@[^:\s]+:/i.test(trimmed)) return true;
   return false;
@@ -200,8 +200,7 @@ function isAbsoluteLocalPath(value) {
 
 function hasGitMetadata(realPath) {
   try {
-    fs.lstatSync(path.join(realPath, ".git"));
-    return true;
+    return fs.lstatSync(path.join(realPath, ".git")).isDirectory();
   } catch {
     return false;
   }
@@ -394,12 +393,18 @@ export function resolveTargetScan(params) {
   if (rawSessionId) {
     for (const entry of allowed) {
       if (rawSessionId === entry.dirId) {
+        if (rawMode && rawMode !== "dir") {
+          throw { code: -32602, message: "Mode does not match the requested scan session" };
+        }
         if (matchedDir && matchedDir.realPath !== entry.realPath) {
           throw { code: -32602, message: "sessionId does not match the requested allowlisted directory" };
         }
         return { id: entry.dirId, mode: "dir", realPath: entry.realPath, name: entry.name };
       }
       if (rawSessionId === entry.stagedId) {
+        if (rawMode && rawMode !== "staged") {
+          throw { code: -32602, message: "Mode does not match the requested scan session" };
+        }
         if (!entry.hasGit) {
           throw { code: -32602, message: "Staged Git scan requires a .git directory in the allowlisted workspace" };
         }
@@ -409,7 +414,7 @@ export function resolveTargetScan(params) {
         return { id: entry.stagedId, mode: "staged", realPath: entry.realPath, name: entry.name };
       }
     }
-    throw { code: -32602, message: `Unknown or unselected Gitleaks scan sessionId: ${rawSessionId}` };
+    throw { code: -32602, message: "Unknown or unselected Gitleaks scan sessionId" };
   }
 
   if (!matchedDir) {
@@ -451,21 +456,14 @@ function toRelativePosixFile(rawFile, targetRealPath) {
     candidate = candidate.slice(normalizedRoot.length + 1);
   }
   candidate = candidate.replace(/^\.\/+/, "");
-  if (path.isAbsolute(candidate) || /^[A-Za-z]:\//.test(candidate)) {
-    const rel = path.relative(targetRealPath, rawFile).replace(/\\/g, "/");
-    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      candidate = rel;
-    } else {
-      candidate = path.basename(candidate);
-    }
-  }
-  return candidate.slice(0, 200) || "(unknown)";
+  if (isRemoteOrFlagInput(candidate) || hasPathTraversal(candidate) || path.isAbsolute(candidate) || /^[A-Za-z]:/.test(candidate)) return "(unknown)";
+  return sanitizeShortText(candidate, 200) || "(unknown)";
 }
 
 function sanitizeShortText(value, maxLen = 160) {
   if (typeof value !== "string") return "";
-  return stripAnsi(value)
-    .replace(/[\r\n\t]+/g, " ")
+  return redactSecrets(stripAnsi(value))
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxLen);
@@ -478,7 +476,7 @@ function formatShortCommit(rawCommit) {
   if (/^[0-9a-f]{7,40}$/i.test(cleaned)) {
     return cleaned.slice(0, 12);
   }
-  return sanitizeShortText(cleaned, 12);
+  return "";
 }
 
 function extractSafeFindingMetadata(rawFinding, targetRealPath) {

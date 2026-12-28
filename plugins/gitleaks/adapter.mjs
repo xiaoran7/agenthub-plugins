@@ -49,24 +49,20 @@ const MISSING_CLI_GUIDANCE =
 
 const activeProcesses = new Map();
 
-function killProcessCleanly(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+function stopScan(child) {
+  if (!child?.pid) return;
   try {
-    child.kill("SIGTERM");
-  } catch {
-    return;
-  }
-  const forceTimer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+    if (process.platform !== "win32") {
+      process.kill(-child.pid, "SIGKILL");
+    } else if (child.exitCode === null && child.signalCode === null) {
+      const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 500,
+      });
+      if (result.status !== 0) child.kill("SIGKILL");
     }
-  }, 300);
-  forceTimer.unref();
-  child.once("close", () => clearTimeout(forceTimer));
+  } catch {}
 }
 
 function cancelActiveProcess(sessionId) {
@@ -75,24 +71,26 @@ function cancelActiveProcess(sessionId) {
   const record = activeProcesses.get(key);
   if (!record) return false;
   record.cancelled = true;
-  killProcessCleanly(record.child);
+  stopScan(record.child);
   return true;
 }
 
 function cancelAllActiveProcesses() {
   for (const record of activeProcesses.values()) {
     record.cancelled = true;
-    killProcessCleanly(record.child);
+    stopScan(record.child);
   }
   activeProcesses.clear();
 }
 
 function runGitleaksScan(binary, target, args, { maxStdoutBytes, timeoutMs }) {
   const spawnSpec = resolveSpawnSpec(binary, args);
-  const childEnv = {
-    ...process.env,
-    NO_COLOR: "1",
-  };
+  const childEnv = { ...process.env, NO_COLOR: "1" };
+  for (const key of Object.keys(childEnv)) {
+    if (/^GIT_/i.test(key)) delete childEnv[key];
+  }
+  childEnv.GIT_TERMINAL_PROMPT = "0";
+  childEnv.GIT_OPTIONAL_LOCKS = "0";
 
   cancelActiveProcess(target.id);
 
@@ -100,6 +98,7 @@ function runGitleaksScan(binary, target, args, { maxStdoutBytes, timeoutMs }) {
     const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: target.realPath,
       env: childEnv,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
       ...spawnSpec.options,
     });
@@ -124,36 +123,21 @@ function runGitleaksScan(binary, target, args, { maxStdoutBytes, timeoutMs }) {
       }
     };
 
-    const forceKill = () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }
-    };
-
     const timer = setTimeout(() => {
       record.timedOut = true;
-      forceKill();
+      stopScan(child);
     }, timeoutMs);
     timer.unref();
 
     child.stdout.on("data", (chunk) => {
+      if (stdoutTruncated) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (buf.length === 0) return;
-      if (stdoutBytes >= maxStdoutBytes) {
-        stdoutTruncated = true;
-        forceKill();
-        return;
-      }
       const remaining = maxStdoutBytes - stdoutBytes;
       if (buf.length > remaining) {
         stdoutChunks.push(buf.subarray(0, remaining));
         stdoutBytes += remaining;
         stdoutTruncated = true;
-        forceKill();
+        stopScan(child);
       } else {
         stdoutChunks.push(buf);
         stdoutBytes += buf.length;
@@ -299,7 +283,7 @@ function handleProbe() {
   }
   return {
     available,
-    binary_path: binary,
+    binary_path: available ? binary : null,
     version,
     error: probeError ? redactSecrets(probeError) : null,
   };
