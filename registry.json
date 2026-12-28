@@ -1137,6 +1137,12 @@
           "size": 10763
         },
         {
+          "path": "http-usage-source.mjs",
+          "url": "plugins/magpie/http-usage-source.mjs",
+          "sha256": "68c0fc105c8c934733aafbf1a4683a336ff0e52e1722a9f2db6a4e1af12bed3b",
+          "size": 8088
+        },
+        {
           "path": "icon.svg",
           "url": "plugins/magpie/icon.svg",
           "sha256": "6b620920abb76f2feb5d47b9a1bcae5f9efdd927b2f993de13edb76a5cc0e6b2",
@@ -1157,8 +1163,8 @@
         {
           "path": "usage.mjs",
           "url": "plugins/magpie/usage.mjs",
-          "sha256": "2ffd712b7a40977e6b1314dae8f71156732013e8416b50a0e1c6c0f5a9a67d34",
-          "size": 25383
+          "sha256": "fece981b789c79bf208b4709d64e1c558a14f81bfd1dfa1794b1f13b6445c46c",
+          "size": 28143
         }
       ]
     },
