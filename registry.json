@@ -1592,7 +1592,7 @@
       "id": "repomix",
       "name": "Repomix",
       "display_name": "Repomix Context Preview",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "tool",
       "description": "Read-only Repomix tool plugin for previewing explicitly allowlisted local directories with token budgets and sensitive-file exclusions",
       "author": "Tanner",
@@ -1627,8 +1627,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/repomix/adapter.mjs",
-          "sha256": "d328720873d3c1238fc7780ffd6a8d0ba24d817bc28e5061268d64e30c7fb19d",
-          "size": 11256
+          "sha256": "e49cbfa2541bebc923a168467bcbb6f5753af0b98934e9bd0778f17333f98506",
+          "size": 13102
         },
         {
           "path": "icon.svg",
@@ -1639,14 +1639,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/repomix/plugin.json",
-          "sha256": "f13eaaeb7440fe6faae7e3c226c2cfaf6348cf63619e476ced9099bfc36b517d",
+          "sha256": "672a95b806384ef78dfbce5b3cbba8cd9cbd39efc9b93208171234080c5fa450",
           "size": 885
         },
         {
           "path": "support.mjs",
           "url": "plugins/repomix/support.mjs",
-          "sha256": "4e96b0cafa0225db76460fd431716e994a1c6aa9bb9fc49d7b6e549fcb37dd92",
-          "size": 21301
+          "sha256": "b6a6989840121caadfbd64eedd0f89b0aaf45091ef839c01091f456f89e724dc",
+          "size": 24802
         }
       ]
     },

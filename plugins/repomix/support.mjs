@@ -24,6 +24,15 @@ export const FORBIDDEN_CLI_FLAGS = Object.freeze([
   "--watch",
 ]);
 
+export const LEGACY_REPOPACK_FILES = Object.freeze([
+  "repopack.config.json",
+  ".repopackignore",
+  "repopack-instruction.md",
+  "repopack-output.txt",
+  "repopack-output.xml",
+  "repopack-output.md",
+]);
+
 const PREFLIGHT_SKIP_DIRS = new Set([".git", "node_modules"]);
 const MAX_PREFLIGHT_FILES = 10_000;
 
@@ -138,7 +147,7 @@ export function redactSecrets(input) {
     /(\b(?:api[_-]?key|secret|token|password|passwd|private[_-]?key)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
   ];
   for (const re of patterns) {
-    text = text.replace(re, (match, prefix) => (prefix ? `${prefix}[REDACTED]` : "[REDACTED]"));
+    text = text.replace(re, (match, prefix) => typeof prefix === "string" ? `${prefix}[REDACTED]` : "[REDACTED]");
   }
   return text;
 }
@@ -455,9 +464,77 @@ function preflightDirectory(rootRealPath, { maxFileBytes, ignorePatterns }) {
   };
 }
 
-export function buildRepomixArgs({ ignorePatterns, tokenBudget, topFilesLen = DEFAULT_TOP_FILES_LEN }) {
+export function detectLegacyRepopackFiles(rootRealPath) {
+  const found = [];
+  for (const name of LEGACY_REPOPACK_FILES) {
+    try {
+      fs.lstatSync(path.join(rootRealPath, name));
+      found.push(name);
+    } catch {
+      // not present
+    }
+  }
+  return found;
+}
+
+export function buildIsolatedRepomixConfig({
+  outputPath,
+  ignorePatterns,
+  tokenBudget,
+  maxFileBytes,
+  topFilesLen = DEFAULT_TOP_FILES_LEN,
+}) {
+  if (typeof outputPath !== "string" || !outputPath.trim() || /[\0\r\n]/.test(outputPath)) {
+    throw new Error("Repomix isolated config requires a valid temporary outputPath");
+  }
+  return {
+    input: {
+      maxFileSize: maxFileBytes,
+      processors: [],
+    },
+    output: {
+      filePath: outputPath,
+      style: "plain",
+      files: false,
+      copyToClipboard: false,
+      topFilesLength: topFilesLen,
+      tokenCountTree: true,
+      tokenBudget,
+      git: {
+        includeDiffs: false,
+        includeLogs: false,
+      },
+    },
+    ignore: {
+      useGitignore: true,
+      useDotIgnore: true,
+      useDefaultPatterns: true,
+      customPatterns: [...ignorePatterns],
+    },
+    security: {
+      enableSecurityCheck: true,
+    },
+  };
+}
+
+export function buildRepomixArgs({
+  outputPath,
+  configPath,
+  ignorePatterns,
+  tokenBudget,
+  topFilesLen = DEFAULT_TOP_FILES_LEN,
+}) {
+  if (typeof outputPath !== "string" || !outputPath.trim() || /[\0\r\n]/.test(outputPath)) {
+    throw new Error("Repomix preview requires a valid temporary outputPath");
+  }
+  if (typeof configPath !== "string" || !configPath.trim() || /[\0\r\n]/.test(configPath)) {
+    throw new Error("Repomix preview requires a valid temporary configPath");
+  }
   const args = [
-    "--stdout",
+    "-o",
+    outputPath,
+    "--config",
+    configPath,
     "--style",
     "plain",
     "--no-files",
@@ -475,10 +552,60 @@ export function buildRepomixArgs({ ignorePatterns, tokenBudget, topFilesLen = DE
       throw new Error(`Forbidden Repomix CLI flag detected: ${forbidden}`);
     }
   }
+  if (args.includes("--stdout")) {
+    throw new Error("Repomix preview must not pass --stdout");
+  }
   if (!args.includes("--no-files")) {
     throw new Error("Repomix preview must always include --no-files");
   }
   return args;
+}
+
+const ANSI_CSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+
+export function stripAnsi(input) {
+  return String(input || "").replace(ANSI_CSI_RE, "");
+}
+
+export function sanitizeTempPaths(text, { tempDir, outputPath, configPath }) {
+  let out = String(text || "");
+  if (!out) return "";
+  const deduped = new Map();
+  const addVariants = (rawPath, token) => {
+    if (typeof rawPath !== "string" || !rawPath) return;
+    const candidates = new Set([rawPath]);
+    try {
+      const real = fs.realpathSync(rawPath);
+      if (real) candidates.add(real);
+    } catch {
+      // path may not exist yet or already be removed
+    }
+    for (const c of [...candidates]) {
+      const posix = c.replace(/\\/g, "/");
+      if (posix !== c) candidates.add(posix);
+    }
+    for (const c of candidates) {
+      if (!deduped.has(c)) deduped.set(c, token);
+    }
+  };
+  addVariants(outputPath, "[temporary-output]");
+  addVariants(configPath, "[isolated-config]");
+  addVariants(tempDir, "[temporary-dir]");
+  if (tempDir) {
+    try {
+      const realTempDir = fs.realpathSync(tempDir);
+      if (realTempDir !== tempDir) {
+        if (outputPath) addVariants(path.join(realTempDir, path.basename(outputPath)), "[temporary-output]");
+        if (configPath) addVariants(path.join(realTempDir, path.basename(configPath)), "[isolated-config]");
+      }
+    } catch {
+      // ignore
+    }
+  }
+  for (const [needle, token] of [...deduped.entries()].sort((a, b) => b[0].length - a[0].length)) {
+    out = out.split(needle).join(token);
+  }
+  return out;
 }
 
 const SUMMARY_LINE_PREFIX_RE =
@@ -486,8 +613,8 @@ const SUMMARY_LINE_PREFIX_RE =
 const SUMMARY_VALUE_RE =
   /^(0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:[ \t]+tokens?)?[ \t]*$/i;
 
-function parseTotalTokens(stdoutText) {
-  const lines = String(stdoutText || "").split(/\r?\n/);
+export function parseTotalTokens(stdoutText) {
+  const lines = stripAnsi(stdoutText).split(/\r?\n/);
   const matchedValues = [];
   let hasMalformedSummary = false;
 
@@ -668,4 +795,4 @@ function discoverEntries() {
   }));
 }
 
-export { parsePositiveInt, resolveTargetDirectory, collectIgnorePatterns, preflightDirectory, formatRepomixSpawnError, classifyRepomixProbeSpawnError, discoverEntries };
+export { parsePositiveInt, isContainedOrEqual, resolveTargetDirectory, collectIgnorePatterns, preflightDirectory, formatRepomixSpawnError, classifyRepomixProbeSpawnError, discoverEntries };

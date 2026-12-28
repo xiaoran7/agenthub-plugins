@@ -3,7 +3,7 @@
   "id": "repomix",
   "name": "Repomix",
   "display_name": "Repomix Context Preview",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "tool",
   "description": "Read-only Repomix tool plugin for previewing explicitly allowlisted local directories with token budgets and sensitive-file exclusions",
   "author": "Tanner",

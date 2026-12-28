@@ -59,6 +59,7 @@
 ### Fixed & Improved
 
 - **`kiro_cli` (`1.0.1`)**: Hardened `agenthub/probe`, child exit diagnostics, and RPC timeouts: added `inspectKiroBinary` for missing, directory, and POSIX `EACCES` (`X_OK`) checks on `KIRO_BINARY` / `KIRO_CLI_BINARY` (skipping POSIX `X_OK` on Windows); replaced the inline probe with `probeKiroBinary` (`KIRO_PROBE_TIMEOUT_MS` default `2500` ms, `1 MiB` `maxBuffer`, `SIGKILL`) returning `available: false` with sanitized errors on spawn failures, timeouts, signals, non-zero exits, or V2 (`major < 3`) versions; capped child `stderr` at 4 KiB with fixed exit categories and zero raw `stderr` leakage while preserving structured `-32602` `workspace-trust:` diagnostics; scoped child state and single-fire `error`/`close` handlers to `proc` with `signalCode === null` guards; enforced `KIRO_REQUEST_TIMEOUT_MS` (`30000` ms, force-killing wedged children for recovery) and `KIRO_PROMPT_TIMEOUT_MS` (`600000` ms, forwarding `session/cancel` with native `sessionId`); and expanded isolated fake-CLI tests in `scripts/validate-kiro-cli.mjs`.
+- **`repomix` (`1.0.1`)**：临时输出和配置位于目标目录外，固定安全检查并隔离 Windows 与 Unix 配置目录，预检旧版迁移文件；强制清理超时进程，过滤临时路径与敏感输出，核验令牌预算及失败路径。
 - **`factory_droid` (`1.0.1`)**：显式路径和可执行权限检查、限时探测、进程回收与取消后输出隔离。修复发送消息等待确认超时后仍复用旧进程的问题，拒绝无效授权回包和重复加载；新增 PID、重试和审批回归。
 - **`hermes_agent` (`1.0.1`)**：探测、握手和提示词分别限时，探测只返回版本与诊断分类。初始化超时强制回收，关闭时给进程 500ms 退出；隔离旧进程回写和会话权限，单次超时不影响同配置下其他会话。
 - **`ccusage` (`1.0.1`)**：缺失价格显示 `N/A`，部分计价与零费用分开统计；支持 `CCUSAGE_TIMEZONE`。先去重再截断、汇总，不混淆跨项目、缓存读写不同或无明确标识的用量，报告不展示原始会话或项目标识。
