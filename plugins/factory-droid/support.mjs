@@ -429,7 +429,7 @@ function droidRequest(session, method, params = {}, timeoutMs = getRequestTimeou
     const id = `req_${session.nextRpcId++}`;
     const timer = setTimeout(() => {
       session.pendingRequests.delete(id);
-      reject(new RpcError(-32000, `Factory Droid RPC timeout waiting for ${method}`));
+      reject(new RpcError(-32000, `Factory Droid RPC timeout waiting for ${method}`, { category: "request_timeout" }));
     }, timeoutMs);
     session.pendingRequests.set(id, { resolve, reject, timer, method });
     try {

@@ -47,7 +47,7 @@ export {
 
 
 const PLUGIN_NAME = "agenthub-factory-droid-acp";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 const CHILD_KILL_GRACE_MS = 200;
 const activeChildren = new Set();
 
@@ -134,6 +134,7 @@ function handleDroidPermissionRequest(session, msg) {
   const hostReqId = `droid_perm_${hostPermCounter++}`;
   hostPendingPermissions.set(hostReqId, {
     session,
+    turn: session.activeTurn,
     childReqId: reqId,
     allowOptionId,
   });
@@ -175,6 +176,8 @@ function reapChildProcess(child, { graceMs = CHILD_KILL_GRACE_MS } = {}) {
   }
   return new Promise((resolve) => {
     let settled = false;
+    let killTimer;
+    let doneTimer;
     const finish = () => {
       if (settled) return;
       settled = true;
@@ -191,7 +194,7 @@ function reapChildProcess(child, { graceMs = CHILD_KILL_GRACE_MS } = {}) {
       finish();
       return;
     }
-    const killTimer = setTimeout(() => {
+    killTimer = setTimeout(() => {
       if (isChildAlive(child)) {
         try {
           child.kill("SIGKILL");
@@ -201,7 +204,7 @@ function reapChildProcess(child, { graceMs = CHILD_KILL_GRACE_MS } = {}) {
       }
     }, graceMs);
     killTimer.unref?.();
-    const doneTimer = setTimeout(finish, graceMs + 150);
+    doneTimer = setTimeout(finish, graceMs + 150);
     doneTimer.unref?.();
   });
 }
@@ -310,6 +313,10 @@ function spawnDroidProcess(session) {
 
     // Bidirectional request from droid->adapter
     if (msg.id !== undefined && msg.method === "droid.request_permission") {
+      if (!session.activeTurn || session.activeTurn.cancelled) {
+        droidRespond(session, msg.id, { selectedOption: "cancel", reason: "user_declined" });
+        return;
+      }
       handleDroidPermissionRequest(session, msg);
       return;
     }
@@ -383,10 +390,11 @@ function createSessionState({ nativeId, cwd, model, permissionMode }) {
 }
 
 async function ensureSessionLoaded(session) {
-  if (session.child && isChildAlive(session.child) && session.initialized) {
+  if (isChildAlive(session.child)) {
+    if (!session.initialized) throw new RpcError(-32006, "Factory Droid session is already loading");
     return;
   }
-  spawnDroidProcess(session);
+  const child = spawnDroidProcess(session);
   try {
     const res = await droidRequest(session, "droid.load_session", {
       sessionId: session.nativeId,
@@ -400,7 +408,7 @@ async function ensureSessionLoaded(session) {
     }
     session.initialized = true;
   } catch (err) {
-    await terminateSessionChild(session, { reasonError: err });
+    if (session.child === child) await terminateSessionChild(session, { reasonError: err });
     throw err;
   }
 }
@@ -501,7 +509,10 @@ async function handleRequest(msg) {
           });
           break;
         }
-        const version = (out.stdout || "").trim().slice(0, 80) || null;
+        const firstLine = (out.stdout || "").trim().split(/\r?\n/, 1)[0].trim();
+        const version = /^(?:(?:factory )?droid\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine)
+          ? firstLine.slice(0, 80)
+          : null;
         sendResult(id, {
           available: true,
           binary_path: binary,
@@ -675,6 +686,9 @@ async function handleRequest(msg) {
           });
         } catch (err) {
           if (session.activeTurn === turn) {
+            if (err?.data?.category === "request_timeout") {
+              await terminateSessionChild(session, { reasonError: err });
+            }
             if (err?.code === -32800 && turn.cancelled) {
               settleActiveTurn(session, { stopReason: "cancelled" });
             } else {
@@ -714,12 +728,14 @@ async function handleRequest(msg) {
 
 async function shutdownAllSessions() {
   const tasks = [];
+  const unbound = new Set(activeChildren);
   for (const session of sessions.values()) {
     if (session.child) {
+      unbound.delete(session.child);
       tasks.push(terminateSessionChild(session, { closeGracefully: true }));
     }
   }
-  for (const child of Array.from(activeChildren)) {
+  for (const child of unbound) {
     tasks.push(reapChildProcess(child));
   }
   await Promise.allSettled(tasks);
@@ -749,7 +765,8 @@ if (isMain) {
           hostPendingPermissions.delete(String(msg.id));
           const outcome = msg.result?.outcome || {};
           const optId = String(outcome.optionId || "");
-          const allow = outcome.outcome === "selected" && !optId.startsWith("reject");
+          const allow = outcome.outcome === "selected" && optId === "allow_once" &&
+            pendingPerm.session.activeTurn === pendingPerm.turn && !pendingPerm.turn.cancelled;
           if (allow) {
             droidRespond(pendingPerm.session, pendingPerm.childReqId, {
               selectedOption: pendingPerm.allowOptionId,

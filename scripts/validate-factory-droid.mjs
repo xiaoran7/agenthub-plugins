@@ -188,6 +188,7 @@ const handleLine = (raw) => {
   }
   if (msg.method === "droid.add_user_message") {
     const text = String(msg.params?.text || "");
+    if (text === "stall_accept") return;
     if (text.startsWith("rpc_err_")) {
       const code = Number(text.slice("rpc_err_".length));
       writeMsg({ id: msg.id, error: { code, message: "simulated " + code } });
@@ -713,13 +714,14 @@ process.stdin.on("data", (chunk) => {
   }
   // 4d. Interactive ACP permission approval bridging (session/request_permission)
   let receivedPermRequest = null;
+  let selectedOption = "allow_once";
   const approvalClient = openAdapterClient(
     droidDir,
     { ...droidBaseEnv, DROID_BINARY: fakeDroidBin },
     (req) => {
       if (req.method === "session/request_permission") {
         receivedPermRequest = req;
-        return { outcome: { outcome: "selected", optionId: "allow_once" } };
+        return { outcome: { outcome: "selected", optionId: selectedOption } };
       }
       return undefined;
     },
@@ -744,6 +746,13 @@ process.stdin.on("data", (chunk) => {
           n.params?.update?.content?.text === "perm=proceed_once:",
       ),
     );
+    selectedOption = "unknown";
+    const declinedTurn = await approvalClient.rpc("session/prompt", {
+      sessionId: "droid_fd_sess_001",
+      prompt: [{ text: "mutate_readonly" }],
+    });
+    assert.equal(declinedTurn.result?.stopReason, "end_turn");
+    assert.ok(approvalClient.notifications.some((msg) => msg.params?.update?.content?.text === "perm=cancel:user_declined"));
   } finally {
     approvalClient.close();
   }
@@ -1032,6 +1041,28 @@ process.stdin.on("data", (chunk) => {
     );
   } finally {
     promptTimeoutClient.close();
+  }
+
+  const acceptPidFile = path.join(tmpHome, "droid-accept-timeout.pids");
+  const acceptClient = openAdapterClient(droidDir, {
+    ...droidBaseEnv,
+    DROID_BINARY: fakeDroidBin,
+    FAKE_DROID_PID_FILE: acceptPidFile,
+    DROID_REQUEST_TIMEOUT_MS: "500",
+  });
+  try {
+    await acceptClient.rpc("initialize", { protocolVersion: "1.0" });
+    const created = await acceptClient.rpc("session/new", { cwd: tmpHome });
+    const sessionId = created.result.sessionId;
+    const response = await acceptClient.rpc("session/prompt", { sessionId, prompt: [{ text: "stall_accept" }] });
+    assert.equal(response.error?.data?.category, "request_timeout");
+    const [stalledPid] = readLoggedPids(acceptPidFile);
+    assert.ok(stalledPid > 0 && await waitForPidDead(stalledPid));
+    const retry = await acceptClient.rpc("session/prompt", { sessionId, prompt: [{ text: "turn2" }] });
+    assert.equal(retry.result?.stopReason, "end_turn");
+    assert.equal(readLoggedPids(acceptPidFile).length, 2);
+  } finally {
+    acceptClient.close();
   }
 
   // 4i. SIGINT and SIGTERM adapter cleanup reaps active child processes

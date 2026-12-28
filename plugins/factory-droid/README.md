@@ -39,7 +39,7 @@ On Windows, POSIX `X_OK` checks are skipped and `.cmd`/`.bat` npm shims are reso
 
 ## Process Lifecycle & Bounded Timeouts
 
-- **Child reaping**: Spawned `droid exec` child processes are reaped (`SIGTERM` with `SIGKILL` escalation) when `droid.initialize_session` or `droid.load_session` fails, when a prompt times out, on `session/cancel` escalation, and when the adapter receives stdin EOF, `SIGINT`, or `SIGTERM`. Stale `stdout`/`error`/`close` events from detached children are ignored so follow-up turns spawn a fresh child cleanly.
+- **Child reaping**: `SIGTERM` escalates to `SIGKILL` for failed initialization or load, stalled message acknowledgment, prompt timeout, cancellation and shutdown. A concurrent load returns a session conflict. Requests for approval outside a live turn and unrecognized approval replies are declined.
 - **Post-cancel update gating**: `assistant_text_delta`, `tool_progress_update`, and `tool_result` notifications are dropped once a turn is cancelled or no active turn exists.
 - **Environment timeout overrides** (invalid or out-of-range values fall back to defaults):
   - `DROID_PROBE_TIMEOUT_MS`: default `2500` ms (bounded `50..30000`)
