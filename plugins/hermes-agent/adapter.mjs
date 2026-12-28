@@ -204,7 +204,6 @@ function runProbeStep(bin, subArgs, profileCtx, childEnv, probeTimeoutMs, probeL
     ok: true,
     fatal: false,
     stdout: out.stdout || "",
-    stderr: out.stderr || "",
     error: null,
   };
 }
@@ -235,11 +234,10 @@ function runProbe(profileCtx) {
 
   let version = null;
   if (versionStep.ok) {
-    const firstLine = (versionStep.stdout || versionStep.stderr || "")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find(Boolean);
-    version = firstLine ? firstLine.slice(0, 80) : null;
+    const firstLine = versionStep.stdout.trim().split(/\r?\n/, 1)[0].trim();
+    if (/^(?:hermes(?:[- ]acp)?\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(firstLine)) {
+      version = firstLine.slice(0, 80);
+    }
   }
 
   const checkStep = runProbeStep(bin, ["--check"], profileCtx, childEnv, probeTimeoutMs, "health check probe");
@@ -424,25 +422,17 @@ function ensureChildState(profileCtx, extraMeta = {}) {
     }
     state.pending.clear();
     clearHostPermissionsForChild(state);
-    for (const nativeSid of state.sessions.keys()) {
-      const byProfile = nativeToRoutes.get(nativeSid);
-      if (byProfile) {
-        byProfile.delete(profileCtx.key);
-        if (byProfile.size === 0) {
-          nativeToRoutes.delete(nativeSid);
-        }
-      }
-    }
-    state.sessions.clear();
     state.initialized = false;
     state.initPromise = null;
     if (childStates.get(profileCtx.key) === state) {
+      for (const nativeSid of state.sessions.keys()) unregisterSessionRoute(profileCtx.key, nativeSid);
       childStates.delete(profileCtx.key);
     }
   };
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
+    if (childStates.get(state.key) !== state) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -526,13 +516,7 @@ function childRequest(state, method, params, timeoutMs) {
         state.pending.delete(key);
         if (method === "initialize" && !state.initialized) {
           clearHostPermissionsForChild(state);
-          if (state.proc && !state.proc.killed) {
-            try {
-              state.proc.kill("SIGTERM");
-            } catch {
-              // ignore
-            }
-          }
+          if (state.proc.exitCode === null && state.proc.signalCode === null) state.proc.kill("SIGKILL");
           state.initialized = false;
           state.initPromise = null;
           if (childStates.get(state.key) === state) {
@@ -782,13 +766,14 @@ async function handleRequest(msg) {
 
 function shutdownChildren() {
   for (const state of childStates.values()) {
-    if (state.proc && !state.proc.killed) {
-      try {
-        state.proc.kill();
-      } catch {
-        // ignore
-      }
-    }
+    const proc = state.proc;
+    if (proc.exitCode !== null || proc.signalCode !== null) continue;
+    proc.stdin.end();
+    proc.kill("SIGTERM");
+    const timer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    }, 500);
+    proc.once("exit", () => clearTimeout(timer));
   }
   hostPermissions.clear();
   childStates.clear();
@@ -841,8 +826,7 @@ if (isMain) {
     }
   });
 
-  rl.on("close", () => {
-    shutdownChildren();
-    process.exit(0);
-  });
+  rl.on("close", shutdownChildren);
+  process.once("SIGTERM", () => rl.close());
+  process.once("SIGINT", () => rl.close());
 }

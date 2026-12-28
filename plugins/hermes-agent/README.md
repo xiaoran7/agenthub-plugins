@@ -45,7 +45,7 @@ This adapter **never** starts, restarts, stops, or mutates any Hermes gateway da
 - Syntax (`scripts/check-syntax.mjs`) and UTF-8 / LF hygiene (`scripts/check-hygiene.mjs`).
 - Missing binary, invalid/directory `HERMES_BINARY` / `HERMES_ACP_BINARY` overrides, `0644` (`EACCES`) non-executable probe and spawn handling without crashing the adapter, and graceful read-only degradation when `state.db` or `config.yaml` is absent or unreadable.
 - Sanitized probe and child exit diagnostics (auth failure, exit-2 failure, `SIGTERM` signal exit) with bounded 4 KiB `stderr` capture and zero raw `stderr` secret/canary leaks.
-- Bounded timeouts: `HERMES_PROBE_TIMEOUT_MS` (`SIGKILL` on `SIGTERM`-ignoring probe), `HERMES_ACP_REQUEST_TIMEOUT_MS` (`initialize` timeout terminating hung child with clean respawn recovery), and `HERMES_ACP_PROMPT_TIMEOUT_MS` (`session/cancel` recovery and sibling session survival on the same profile).
+- The probe accepts version lines only from `stdout`. Probe and initialization timeouts kill hung children even when they ignore `SIGTERM`. Normal shutdown allows 500 ms for cleanup; a prompt timeout sends `session/cancel` without stopping sibling sessions on the same profile.
 - `hostPermissions` cleanup on child exit, `session/cancel`, `session/close`, and prompt timeout.
 - Two-turn `session/prompt` streaming, `session/update` prefixing, bidirectional `session/request_permission`, and read-only `discover`/`history`/`models` against an isolated fake CLI + synthetic SQLite/YAML profile.
 - Two-profile isolation (`HERMES_HOME` vs. `HERMES_PROFILE` / `-p`) verifying zero cross-profile leakage.

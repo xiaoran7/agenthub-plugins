@@ -771,6 +771,19 @@ rl.on("line", (line) => {
   assert.ok(!hExit2ProbeSerialized.includes(hermesEmailCanary));
   assert.ok(!hExit2ProbeSerialized.includes(hermesSecretCanary));
 
+  const noisyHermes = makeFakeHermesBin(
+    "hermes-noisy",
+    `process.stderr.write("Secret: ${hermesSecretCanary}\\n");\n`,
+  );
+  const [noisyProbe] = await callAdapter(
+    hermesPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, PATH: "", HERMES_HOME: hermesEmptyHome, HERMES_BINARY: noisyHermes },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(noisyProbe.available, true);
+  assert.equal(noisyProbe.version, "unknown");
+  assert.ok(!JSON.stringify(noisyProbe).includes(hermesSecretCanary));
+
   // Probe timeout fixture (SIGTERM-ignoring binary killed by SIGKILL)
   const hangHermesBin = makeFakeHermesBin(
     "hermes-hang",
@@ -918,7 +931,8 @@ rl.on("line", (line) => {
   const msg = JSON.parse(t);
   if (msg.method === "initialize") {
     if (!fs.existsSync(marker)) {
-      fs.writeFileSync(marker, "hung\\n");
+      fs.writeFileSync(marker, String(process.pid));
+      process.on("SIGTERM", () => {});
       setInterval(() => {}, 60_000);
       return;
     }
@@ -952,6 +966,9 @@ rl.on("line", (line) => {
 
     const recoveredNew = await reqTimeoutClient.rpc("session/new", { cwd: tmpHome });
     assert.equal(recoveredNew.sessionId, "hermes_recovered_after_init_timeout");
+    const hungPid = Number(fs.readFileSync(initHungMarker, "utf8"));
+    assert.ok(Number.isInteger(hungPid) && hungPid > 0);
+    assert.throws(() => process.kill(hungPid, 0), { code: "ESRCH" });
   } finally {
     reqTimeoutClient.close();
   }
