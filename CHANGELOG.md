@@ -4,6 +4,7 @@
 
 ### Added & Changed
 
+- **`scc` (`plugins/scc`)**: Added a zero-dependency, read-only `category: "tool"` codebase metrics plugin (`session_prefix: "scc_"`, `capabilities: { discover: true, history: true, launch: false, resume: false, models: false, approvals: false }`) wrapping upstream `boyter/scc` `v4.1.0`. Enforces an explicit canonicalized local directory allowlist (`SCC_ALLOWED_DIRS` or `SCC_ALLOWLIST_FILE` / `~/.agenthub/scc-dirs.json`), emits two static `resumable: false` views per directory (`scc_summary_*` and `scc_hotspots_*`) without spawning `scc`, executes bounded JSON2 scans (`--format json2 --no-config --no-large --large-line-count 40000 --large-byte-count 1000000 --no-duplicates`), enforces `FORBIDDEN_CLI_FLAGS`, 4.5s default timeout (`SCC_TIMEOUT_MS`, capped at 5500ms), 256 KiB stdout cap (`SCC_MAX_STDOUT_BYTES`), Windows shim resolution (`resolveSpawnSpec`), and process-tree reaping on timeout, `session/cancel`, and stdin EOF; added isolated fake-CLI tests in `scripts/validate-scc.mjs` wired into `scripts/validate-plugins.mjs`.
 - `pi_coding_agent`：将会话扫描、路径边界校验、记录解析与查找改为有界并发异步 I/O，按 `(mtimeMs, size, ctimeMs, ino)` 缓存解析结果并建立 `nativeId` 索引；补齐热缓存、等长原子替换失效、重名取新、目录切换清理、瞬时读错重试与符号链接逃逸拦截回归。
 - `openhands`：会话发现和历史读取改为有界异步处理，未变的事件与元数据复用缓存，读失败的摘要不缓存，下次发现重试。
 - `scripts`：补齐运行时环境变量与 Node 参数禁用清单，拒绝选项式入口和指向插件目录外的入口。统一审计与构建对工具、网关六项能力的校验，拦截重复别名及跨插件 ID、别名、默认前缀和旧前缀冲突。贡献指南同步更新。
