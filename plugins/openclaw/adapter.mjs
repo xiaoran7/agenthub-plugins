@@ -248,6 +248,7 @@ function unregisterPromptTurn(nativeSessionId, turn) {
   turns.delete(turn);
   if (turns.size === 0) {
     activePromptTurns.delete(nativeSessionId);
+    clearPendingPermissionsForSession(nativeSessionId);
   }
 }
 
@@ -287,14 +288,14 @@ function forceKillChild(proc) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   try {
     if (process.platform === "win32" && proc.pid) {
-      spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+      const result = spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
         timeout: 2000,
       });
-    } else {
-      proc.kill("SIGKILL");
+      if (result.status === 0) return;
     }
+    proc.kill("SIGKILL");
   } catch {
     // ignore
   }
@@ -337,6 +338,10 @@ function resetChildState(proc, err) {
 function ensureOpenClawChild() {
   if (isChildWritable(childProc)) {
     return childProc;
+  }
+  if (childProc) {
+    forceKillChild(childProc);
+    resetChildState(childProc, new Error("openclaw_acp_write_failed: child stdin closed"));
   }
   const { binary: bin, error: inspectError } = inspectOpenClawBinary();
   if (!bin) {
@@ -425,7 +430,8 @@ function ensureOpenClawChild() {
   return proc;
 }
 
-function childRequestOnProc(proc, method, params) {
+function childRequest(method, params) {
+  const proc = childProc;
   const id = childNextId++;
   const timeoutMs =
     method === "session/prompt"
@@ -476,11 +482,6 @@ function childRequestOnProc(proc, method, params) {
   });
 }
 
-function childRequest(method, params) {
-  const proc = ensureOpenClawChild();
-  return childRequestOnProc(proc, method, params);
-}
-
 async function ensureChildInit() {
   const proc = ensureOpenClawChild();
   if (childInitialized) return;
@@ -490,14 +491,18 @@ async function ensureChildInit() {
   }
   initPromise = (async () => {
     try {
-      await childRequestOnProc(proc, "initialize", {
+      const init = await childRequest("initialize", {
         protocolVersion: 1,
         clientInfo: { name: "AgentHub", version: "2.8.0" },
         clientCapabilities: {},
       });
-      if (childProc === proc) {
-        childInitialized = true;
+      if (init?.protocolVersion !== 1) {
+        const error = new Error("openclaw_acp_startup_failed: expected ACP protocol version 1");
+        forceKillChild(proc);
+        resetChildState(proc, error);
+        throw error;
       }
+      if (childProc === proc) childInitialized = true;
     } finally {
       if (childProc === proc) {
         initPromise = null;
@@ -593,11 +598,9 @@ async function handleRequest(msg) {
             }
           } else if (out.status === 0) {
             available = true;
-            const firstLine = (out.stdout || "")
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .find(Boolean);
-            version = firstLine ? firstLine.slice(0, 120) : null;
+            const firstLine = out.stdout.trim().split(/\r?\n/, 1)[0].trim();
+            const match = firstLine.match(/^((?:openclaw\s+)?v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?)(?:\s+\([a-f\d]+\))?$/i);
+            version = match?.[1].slice(0, 120) ?? null;
           } else if (out.signal) {
             error = `openclaw_probe_failed: openclaw --version terminated by signal ${out.signal} (check your local openclaw CLI installation)`;
           } else {
@@ -612,7 +615,7 @@ async function handleRequest(msg) {
         }
         sendResult(id, {
           available,
-          binary_path: bin,
+          binary_path: available ? bin : null,
           version,
           error,
         });
@@ -797,13 +800,7 @@ if (isMain) {
   });
 
   rl.on("close", () => {
-    if (childProc && !childProc.killed) {
-      try {
-        childProc.kill();
-      } catch {
-        // ignore
-      }
-    }
+    forceKillChild(childProc);
     process.exit(0);
   });
 }

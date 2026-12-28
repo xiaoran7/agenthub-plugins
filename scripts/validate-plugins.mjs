@@ -5866,7 +5866,7 @@ rl.on("line", (line) => {
     );
 
     assert.ok(ocNonExecList.error, "non-executable binary should fail session/list");
-    assert.match(ocNonExecList.error.message, /OPENCLAW_BINARY.*non-executable/i);
+    assert.match(ocNonExecList.error.message, /OPENCLAW_BINARY.*non-executable file \(EACCES\)/i);
     const serializedNonExecErr = JSON.stringify(ocNonExecList);
     assert.ok(
       !serializedNonExecErr.includes(nonExecBin) &&
@@ -5890,6 +5890,7 @@ rl.on("line", (line) => {
       ],
     );
     assert.equal(ocBadInterpProbe.result?.available, false);
+    assert.equal(ocBadInterpProbe.result?.binary_path, null);
     assert.equal(ocBadInterpProbe.result?.version, null);
     assert.match(ocBadInterpProbe.result?.error || "", /^openclaw_probe_spawn_error/);
     assert.ok(
@@ -5899,7 +5900,7 @@ rl.on("line", (line) => {
     );
 
     assert.ok(ocSpawnErrList.error, "bad-interpreter binary should fail with spawn error");
-    assert.match(ocSpawnErrList.error.message, /^openclaw_acp_spawn_error \([A-Z0-9_]+\):/);
+    assert.match(ocSpawnErrList.error.message, /^openclaw_acp_spawn_error \(ENOENT\):/);
     assert.match(ocSpawnErrList.error.message, /local OpenClaw Gateway is running/i);
     const serializedSpawnErr = JSON.stringify(ocSpawnErrList);
     assert.ok(
@@ -6278,7 +6279,9 @@ rl.on("line", (line) => {
     ocProbeFailScript,
     [
       'const mode = process.env.FAKE_OC_PROBE_MODE || "exit1";',
-      'if (mode === "exit1") {',
+      'if (mode === "noisy") {',
+      '  process.stdout.write("SYNTHETIC_PRIVATE_ENV=/private/config\\n");',
+      '} else if (mode === "exit1") {',
       '  process.stderr.write("SYNTHETIC_PROBE_STDERR_SECRET /private/openclaw.key\\n");',
       '  process.exit(1);',
       '} else if (mode === "signal") {',
@@ -6312,12 +6315,21 @@ rl.on("line", (line) => {
     fs.chmodSync(ocProbeFailBin, 0o755);
   }
 
+  const [ocNoisyProbe] = await callAdapter(
+    openclawDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCLAW_BINARY: ocProbeFailBin, FAKE_OC_PROBE_MODE: "noisy" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocNoisyProbe.version, null);
+  assert.ok(!JSON.stringify(ocNoisyProbe).includes("SYNTHETIC_PRIVATE_ENV"));
+
   const [ocExit1Probe] = await callAdapter(
     openclawDir,
     { HOME: tmpHome, USERPROFILE: tmpHome, OPENCLAW_BINARY: ocProbeFailBin, FAKE_OC_PROBE_MODE: "exit1" },
     [["agenthub/probe", {}]],
   );
   assert.equal(ocExit1Probe.available, false);
+  assert.equal(ocExit1Probe.binary_path, null);
   assert.equal(ocExit1Probe.version, null);
   assert.match(ocExit1Probe.error || "", /^openclaw_probe_failed:.*exited with code 1/);
   assert.ok(!(ocExit1Probe.error || "").includes("SYNTHETIC_PROBE_STDERR_SECRET"));
@@ -6331,6 +6343,7 @@ rl.on("line", (line) => {
       [["agenthub/probe", {}]],
     );
     assert.equal(ocSigProbe.available, false);
+    assert.equal(ocSigProbe.binary_path, null);
     assert.equal(ocSigProbe.version, null);
     assert.match(ocSigProbe.error || "", /^openclaw_probe_failed:.*signal SIGTERM/);
     assert.ok(!(ocSigProbe.error || "").includes("SYNTHETIC_PROBE_SIGNAL_SECRET"));
@@ -6350,6 +6363,7 @@ rl.on("line", (line) => {
   );
   const probeElapsed = Date.now() - probeTimeoutStart;
   assert.equal(ocTimeoutProbe.available, false);
+  assert.equal(ocTimeoutProbe.binary_path, null);
   assert.equal(ocTimeoutProbe.version, null);
   assert.match(ocTimeoutProbe.error || "", /^openclaw_probe_timeout:.*timed out/);
   assert.ok(!(ocTimeoutProbe.error || "").includes("SYNTHETIC_PROBE_TIMEOUT_SECRET"));
@@ -6370,6 +6384,7 @@ rl.on("line", (line) => {
       'fs.writeFileSync(countFile, String(spawnNum), "utf8");',
       'const stallMethod = process.env.FAKE_OC_STALL_METHOD || "initialize";',
       'const initDelayMs = Number(process.env.FAKE_OC_SECOND_INIT_DELAY_MS || "0");',
+      'let initialized = false;',
       'const logFile = process.env.FAKE_OC_LOG;',
       'const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
       'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
@@ -6385,7 +6400,10 @@ rl.on("line", (line) => {
       '    return;',
       '  }',
       '  if (msg.method === "initialize") {',
-      '    const reply = () => write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "openclaw-acp-fake", version: "2026.12.21" } } });',
+      '    if (initialized) throw new Error("double initialization");',
+      '    initialized = true;',
+      '    const protocolVersion = spawnNum === 1 && stallMethod === "wrong-version" ? 2 : 1;',
+      '    const reply = () => write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion, agentInfo: { name: "openclaw-acp-fake", version: "2026.12.21" } } });',
       '    if (spawnNum >= 2 && initDelayMs > 0) setTimeout(reply, initDelayMs);',
       '    else reply();',
       '  } else if (msg.method === "session/list") {',
@@ -6416,6 +6434,25 @@ rl.on("line", (line) => {
     );
     fs.chmodSync(ocTimeoutBin, 0o755);
   }
+
+  fs.writeFileSync(ocTimeoutCountFile, "0", "utf8");
+  await withOpenClawSession(
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCLAW_BINARY: ocTimeoutBin,
+      FAKE_OC_SPAWN_COUNT_FILE: ocTimeoutCountFile,
+      FAKE_OC_STALL_METHOD: "wrong-version",
+    },
+    async ({ rpcRaw, rpc }) => {
+      const failed = await rpcRaw("session/new", { cwd: "." });
+      assert.match(failed.error?.message || "", /expected ACP protocol version 1/);
+      const [created, listed] = await Promise.all([rpc("session/new"), rpc("session/list")]);
+      assert.equal(created.sessionId, "openclaw_oc_timeout_2");
+      assert.equal(listed.sessions[0].sessionId, "openclaw_oc_recovered_1");
+      assert.equal(Number(fs.readFileSync(ocTimeoutCountFile, "utf8")), 2);
+    },
+  );
 
   // Stalled initialize -> timeout, force-kill, immediate respawn with delayed init (stale-child exit isolation)
   fs.writeFileSync(ocTimeoutCountFile, "0", "utf8");
@@ -6513,6 +6550,7 @@ rl.on("line", (line) => {
       '    const reqId = permSeq++;',
       '    pendingPerms.set(String(reqId), { sessionId: sid, promptId: msg.id });',
       '    write({ jsonrpc: "2.0", id: reqId, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: "tc_perm" }, options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }] } });',
+      '    if (msg.params.prompt[0].text === "completed") write({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
       '  }',
       '});',
       '',
@@ -6602,6 +6640,13 @@ rl.on("line", (line) => {
     assert.ok(cancelEvts.some((e) => e.type === "cancel" && e.sessionId === "oc_perm_2"));
 
     // Late permission reply after prompt timeout must be ignored
+    ocHeldPerms.get(sidB).respond({ result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+    ocHeldPerms.delete(sidB);
+    const completed = await ocPermClient.rpc("session/prompt", {
+      sessionId: sidB,
+      prompt: [{ type: "text", text: "completed" }],
+    });
+    assert.equal(completed.result?.stopReason, "end_turn");
     ocHeldPerms.get(sidB).respond({ result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
     await ocPermClient.rpc("session/new", { cwd: ".", mcpServers: [] });
     const permEvts = readJsonl(ocPermTimeoutLog).filter((e) => e.type === "permission_result");

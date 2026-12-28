@@ -42,11 +42,12 @@ Optional environment defaults (applied only when not explicitly set in `_meta`):
 
 ## Probe & Timeout Configuration
 
-- **Fail-closed probe (`agenthub/probe`)**: Verifies POSIX execute permissions (`X_OK`) and runs `openclaw --version` with `killSignal: "SIGKILL"` and a 1 MiB output cap. Missing, directory, or non-executable `OPENCLAW_BINARY` overrides, spawn errors, non-zero exit codes, signal terminations, and timeouts all return `available: false` with sanitized diagnostics (never leaking `OPENCLAW_BINARY` host paths or raw child stderr).
+- **Probe (`agenthub/probe`)**: Checks POSIX execute permissions and runs `openclaw --version` with a 1 MiB output cap. An invalid `OPENCLAW_BINARY`, spawn failure, nonzero exit, signal or timeout returns `available: false` and `binary_path: null` without raw diagnostics. A successful probe returns the binary path and a recognizable version or `null`. It does not establish Gateway connectivity.
+- **Child lifecycle**: Concurrent requests share one ACP v1 initialization. Incompatible handshakes and host shutdown terminate the child. The next request after a failed handshake starts a fresh process.
 - **Configurable timeouts** (positive integer milliseconds):
   - `OPENCLAW_PROBE_TIMEOUT_MS`: `openclaw --version` probe timeout (default `2500` ms).
   - `OPENCLAW_REQUEST_TIMEOUT_MS`: control RPC timeout (`initialize`, `session/list`, `session/new`, `session/load`, `session/resume`; default `30000` ms — well above OpenClaw's 5000 ms `ACP_GATEWAY_DISCONNECT_GRACE_MS` reconnect window). On timeout, the hung child is force-killed and state is reset so `agenthub/discover` degrades to `{ sessions: [] }` and subsequent calls respawn cleanly.
-  - `OPENCLAW_PROMPT_TIMEOUT_MS`: `session/prompt` timeout (default `600000` ms). On timeout, the adapter clears pending permissions for that session and sends `session/cancel` for the native session ID.
+  - `OPENCLAW_PROMPT_TIMEOUT_MS`: `session/prompt` timeout (default `600000` ms). On timeout, the adapter sends `session/cancel` for the native session ID. Pending permissions for that session expire on cancellation, timeout or completion of its last active turn.
 
 ## Offline Diagnostics & Disconnect Recovery
 
