@@ -4,6 +4,8 @@
 
 ### Added & Changed
 
+- `kimi_cli`: verify the timeout cancellation log after the next prompt completes instead of reading the fixture's JSON file during an in-progress write.
+
 - `cline_cli`: cap probe and RPC timeouts, force-stop probes and stalled control processes even when they ignore SIGTERM, and retry with a fresh process. Bound stderr diagnostics to 4 KiB and report categories, not raw stderr. A prompt timeout sends a native-session cancellation request.
 - Share Runner manifest checks across the registry, adapter contract and auditor. Reject unsafe environment overrides, malformed arguments and unknown v1 capabilities. Tools and gateways must explicitly disable launch and resume.
 - `magpie`: compile override prices once per JSONL or row batch. Exact model keys precede wildcards, and edits to a plain price table take effect on the next batch.
@@ -58,6 +60,7 @@
 
 ### Fixed & Improved
 
+- **`cursor_cli` (`1.0.1`)**：二进制路径检查、限时探测与脱敏诊断。初始化超时或关闭时回收子进程；提示词超时只取消当前会话，完成后清除遗留审批。补充正常退出却输出私有诊断的探测回归。
 - **`kiro_cli` (`1.0.1`)**：校验二进制路径与版本，探测异常不回显命令输出。控制超时回收阻塞进程，退出时限时清理；提示词超时同时取消对应审批，保留后续排队轮次。覆盖超时后续用和异常诊断回归。
 - **`dsh_acp` (`1.0.1`)**：检查显式二进制路径、限时探测与控制请求，进程退出仅返回诊断分类。提示词超时取消对应会话并拒绝过期授权，隔离不同会话重用相同工具编号时的输入信息。
 - **`repomix` (`1.0.1`)**：临时输出和配置位于目标目录外，固定安全检查并隔离 Windows 与 Unix 配置目录，预检旧版迁移文件；强制清理超时进程，过滤临时路径与敏感输出，核验令牌预算及失败路径。

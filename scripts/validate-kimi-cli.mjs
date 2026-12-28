@@ -1023,16 +1023,14 @@ rl.on("line", (line) => {
     assert.match(ptTimedOut.error?.message || "", /timed out/i);
     assert.match(ptTimedOut.error?.message || "", /session\/prompt/i);
 
-    await new Promise((r) => setTimeout(r, 80));
-    const stateAfterPromptTimeout = JSON.parse(fs.readFileSync(promptTimeoutStatePath, "utf8"));
-    assert.deepEqual(stateAfterPromptTimeout.cancelled, ["prompt-timeout-01"]);
-
     kimiPromptTimeoutClient.clearUpdates();
     const ptRecovered = await kimiPromptTimeoutClient.rpc("session/prompt", {
       sessionId: "kimi_prompt-timeout-01",
       prompt: [{ text: "after-prompt-timeout" }],
     });
     assert.equal(ptRecovered.result?.stopReason, "end_turn");
+    const stateAfterPromptTimeout = JSON.parse(fs.readFileSync(promptTimeoutStatePath, "utf8"));
+    assert.deepEqual(stateAfterPromptTimeout.cancelled, ["prompt-timeout-01"]);
     assert.equal(kimiPromptTimeoutClient.updates.length, 2);
     assert.equal(kimiPromptTimeoutClient.updates[0].update.content.text, "thought-1:after-prompt-timeout");
     assert.equal(kimiPromptTimeoutClient.updates[1].update.content.text, "answer-1:after-prompt-timeout");
