@@ -236,13 +236,38 @@ function buildChildEnv(profileCtx, extraMeta = {}) {
   return env;
 }
 
-export function discoverHermesBinary(env = process.env, platform = process.platform) {
+function isRegularFile(filePath) {
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function inspectHermesBinary(env = process.env, platform = process.platform) {
+  const hasHermesBinary = Boolean(String(env.HERMES_BINARY || "").trim());
+  const overrideVar = hasHermesBinary ? "HERMES_BINARY" : "HERMES_ACP_BINARY";
   const override = String(env.HERMES_BINARY || env.HERMES_ACP_BINARY || "").trim();
   if (override) {
     try {
-      return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
-    } catch {
-      return null;
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `${overrideVar} points to a path that does not exist: ${override}. Update or unset ${overrideVar} to use default Hermes CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `${overrideVar} must point to a file, not a directory: ${override}. Update or unset ${overrideVar} to use default Hermes CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `${overrideVar} cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset ${overrideVar} and try again.`,
+      };
     }
   }
   const home = homeDir(env);
@@ -257,11 +282,7 @@ export function discoverHermesBinary(env = process.env, platform = process.platf
     path.join(home, "AppData", "Roaming", "npm", "hermes-acp.cmd"),
   ];
   for (const c of candidates) {
-    try {
-      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
-    } catch {
-      // ignore
-    }
+    if (isRegularFile(c)) return { binary: c, error: null };
   }
   const pathEnv = String(env.PATH || "").split(path.delimiter).filter(Boolean);
   const names = ["hermes", "hermes-acp"];
@@ -270,15 +291,19 @@ export function discoverHermesBinary(env = process.env, platform = process.platf
     for (const name of names) {
       for (const ext of exts) {
         const full = path.join(dir, `${name}${ext}`);
-        try {
-          if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
-        } catch {
-          // ignore
-        }
+        if (isRegularFile(full)) return { binary: full, error: null };
       }
     }
   }
-  return null;
+  return {
+    binary: null,
+    error:
+      "Hermes CLI was not found in HERMES_BINARY, HERMES_ACP_BINARY, PATH, or ~/.local/bin. Install Hermes Agent or set HERMES_BINARY to its executable path.",
+  };
+}
+
+export function discoverHermesBinary(env = process.env, platform = process.platform) {
+  return inspectHermesBinary(env, platform).binary;
 }
 
 function normalizeTimestampMs(value) {

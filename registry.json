@@ -788,7 +788,7 @@
       "id": "hermes_agent",
       "name": "Hermes Agent",
       "display_name": "Nous Hermes Agent",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Nous Research Hermes Agent ACP 适配插件，支持 profile 隔离、多会话并发流式对话、会话恢复与只读状态发现",
       "author": "Tanner",
@@ -825,8 +825,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/hermes-agent/adapter.mjs",
-          "sha256": "2adc3c3f53d86170f31a9b21006c114afc9d4fffa66bf4f8bb66934a5484392b",
-          "size": 18140
+          "sha256": "7c173546a89e0ac077169890f167d2560d14dd3a90788f6c70ebc2169cf96e1d",
+          "size": 28179
         },
         {
           "path": "icon.svg",
@@ -837,14 +837,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/hermes-agent/plugin.json",
-          "sha256": "36cf68e2b722e408d6fdab8a574faf1cabd368e6c3fd5675b5f433e80712b337",
+          "sha256": "67714bff44753be6d24fff579ae1c7e36d38b07bf464ccbccdc7afb1a3502578",
           "size": 923
         },
         {
           "path": "support.mjs",
           "url": "plugins/hermes-agent/support.mjs",
-          "sha256": "84bc1216bac0668646cf6919024fcace09aae951335349f8b649788d1e46abc7",
-          "size": 24411
+          "sha256": "c6d6e26e3cf1116e221442ffdf0b3b4fa7e7cdb69b2849c43a02824ea442023a",
+          "size": 25596
         }
       ]
     },
