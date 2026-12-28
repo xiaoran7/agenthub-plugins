@@ -6,7 +6,7 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-ccusage-tool";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 
 const PROBE_TIMEOUT_MS = 2500;
 const HISTORY_TIMEOUT_MS = 4500;
@@ -395,9 +395,7 @@ function formatInt(n) {
 }
 
 function formatCost(n) {
-  if (n === null || n === undefined || typeof n !== "number" || !Number.isFinite(n)) {
-    return "N/A";
-  }
+  if (!Number.isFinite(n)) return "N/A";
   return `$${n.toFixed(n >= 10 ? 2 : 4)}`;
 }
 
@@ -560,39 +558,21 @@ function parseUsageRow(row) {
   const cacheCreate = rawCacheCreate ?? 0;
   const cache = cacheRead + cacheCreate;
   const total = rawTotal ?? input + output + cache;
-  const cost = rawCost;
-  const hasCost = rawCost !== null;
-
-  return { input, output, cache, total, cost, hasCost };
+  return { input, output, cache, cacheRead, cacheCreate, total, cost: rawCost };
 }
 
 function buildDeduplicationKey(row, parsed, view) {
-  const normalizedModels = normalizeModelsForKey(row);
-  if (view.isSessionView) {
-    const rawSessionId = extractRawSessionIdentifier(row);
-    const lastActivity = extractSessionActivity(row, view) ?? "";
-    return JSON.stringify([
-      "session",
-      rawSessionId,
-      lastActivity,
-      parsed.input,
-      parsed.output,
-      parsed.cache,
-      parsed.total,
-      parsed.cost,
-      normalizedModels,
-    ]);
-  }
-  const period = readFirstNonEmptyString(row, view.periodKeys) ?? "";
+  const identity = view.isSessionView
+    ? extractRawSessionIdentifier(row)
+    : readFirstNonEmptyString(row, view.periodKeys);
+  if (!identity) return null;
+  const projectKeys = ["projectPath", "project_path", "project"];
   return JSON.stringify([
-    "period",
-    period,
-    parsed.input,
-    parsed.output,
-    parsed.cache,
-    parsed.total,
-    parsed.cost,
-    normalizedModels,
+    identity,
+    view.isSessionView ? extractSessionActivity(row, view) : null,
+    readFirstNonEmptyString(row, projectKeys) ?? readFirstNonEmptyString(row.metadata, projectKeys),
+    parsed,
+    normalizeModelsForKey(row),
   ]);
 }
 
@@ -604,11 +584,11 @@ function deduplicateRows(rows, view) {
   for (const row of rows) {
     const parsed = parseUsageRow(row);
     const key = buildDeduplicationKey(row, parsed, view);
-    if (seen.has(key)) {
+    if (key !== null && seen.has(key)) {
       duplicateCount += 1;
       continue;
     }
-    seen.add(key);
+    if (key !== null) seen.add(key);
     uniqueRows.push({ row, parsed });
   }
 
@@ -668,7 +648,7 @@ function formatReportMarkdown(view, payload) {
   let unpricedRowCount = 0;
 
   boundedRows.forEach(({ row, parsed }, index) => {
-    const { input, output, cache, total, cost, hasCost } = parsed;
+    const { input, output, cache, total, cost } = parsed;
     const models = extractModels(row);
     const modelCell = models.length > 0 ? models.join(", ") : "-";
 
@@ -676,7 +656,7 @@ function formatReportMarkdown(view, payload) {
     sumOutput += output;
     sumCache += cache;
     sumTotal += total;
-    if (hasCost) {
+    if (cost !== null) {
       sumCost += cost;
       pricedRowCount += 1;
     } else {

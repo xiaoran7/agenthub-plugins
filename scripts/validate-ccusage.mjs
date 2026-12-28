@@ -102,6 +102,17 @@ if (args.includes("--version")) {
     ],
     totals: { inputTokens: 2500, outputTokens: 600, totalTokens: 3100, totalCost: 0.12 },
   }));
+} else if (mode === "similar_rows") {
+  const shared = { date: "2026-12-26", inputTokens: 100, cacheReadTokens: 10, projectPath: "private-alpha" };
+  process.stdout.end(JSON.stringify({
+    data: [
+      shared,
+      { ...shared, cacheReadTokens: 0, cacheCreationTokens: 10 },
+      { ...shared, projectPath: "private-beta" },
+      { inputTokens: 5 },
+      { inputTokens: 5 },
+    ],
+  }));
 } else if (mode === "duplicate_session") {
   process.stdout.end(JSON.stringify({
     data: [
@@ -750,6 +761,14 @@ if (args.includes("--version")) {
   );
   assert.ok(!dupDailyText.includes("3,100") && !dupDailyText.includes("$0.1200"), "Deduplicated totals must not use inflated payload.totals");
   assert.match(dupDailyText, /_Deduplicated 1 duplicate row\(s\)\._/);
+
+  const [similar] = await callAdapter(
+    path.join(rootDir, "plugins/ccusage"),
+    { HOME: tmpHome, USERPROFILE: tmpHome, CCUSAGE_BINARY: ccFakeBin, FAKE_CCUSAGE_MODE: "similar_rows" },
+    [["agenthub/history", { sessionId: "ccusage_daily_7d" }]],
+  );
+  assert.match(similar.items[0].text, /340 tokens \(in: 310, out: 0, cache: 30\)/);
+  assert.doesNotMatch(similar.items[0].text, /Deduplicated|private-alpha|private-beta/);
 
   const [ccDupSession] = await callAdapter(
     path.join(rootDir, "plugins/ccusage"),
