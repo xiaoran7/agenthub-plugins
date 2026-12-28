@@ -24,16 +24,28 @@ Zero-dependency ACP (Agent Client Protocol) stdio adapter for [Factory Droid CLI
 | `history` | No | Local session JSONL history replay is intentionally disabled until verified against live fixtures. |
 | `images` | No | Text prompt streaming only. |
 
-## Binary Discovery
+## Binary Discovery & Probing
 
 The adapter probes for the `droid` executable in the following order:
 
-1. `DROID_BINARY` environment variable (explicit override; if set to a missing path, returns a structured not-found error instead of silently falling back)
+1. `DROID_BINARY` environment variable (explicit override; if set to a missing, directory, or non-executable path on POSIX, fails closed with an explicit error instead of falling back to `PATH`)
 2. `~/.local/bin/droid` (and `.exe`/`.cmd` on Windows)
 3. npm global shims (`~/.npm-global/bin/droid`, `~/AppData/Roaming/npm/droid.cmd`)
-4. `PATH` lookup
+4. `PATH` lookup (verifying POSIX `X_OK` execute permissions on non-Windows platforms)
 
-On Windows, `.cmd`/`.bat` npm shims are resolved directly to `node <entrypoint>` via `resolveSpawnSpec` to avoid `EINVAL` and shell metacharacter injection.
+On Windows, POSIX `X_OK` checks are skipped and `.cmd`/`.bat` npm shims are resolved directly to `node <entrypoint>` via `resolveSpawnSpec` to avoid `EINVAL` and shell metacharacter injection.
+
+`agenthub/probe` runs `droid --version` with a bounded timeout (`DROID_PROBE_TIMEOUT_MS`, default `2500` ms) and `SIGKILL` on timeout. Spawn errors (`EACCES`, `ETIMEDOUT`, etc.), signal terminations, and non-zero exit codes all report `available: false` with sanitized diagnostics and never expose raw `stderr`.
+
+## Process Lifecycle & Bounded Timeouts
+
+- **Child reaping**: `SIGTERM` escalates to `SIGKILL` for failed initialization or load, stalled message acknowledgment, prompt timeout, cancellation and shutdown. A concurrent load returns a session conflict. Requests for approval outside a live turn and unrecognized approval replies are declined.
+- **Post-cancel update gating**: `assistant_text_delta`, `tool_progress_update`, and `tool_result` notifications are dropped once a turn is cancelled or no active turn exists.
+- **Environment timeout overrides** (invalid or out-of-range values fall back to defaults):
+  - `DROID_PROBE_TIMEOUT_MS`: default `2500` ms (bounded `50..30000`)
+  - `DROID_REQUEST_TIMEOUT_MS`: default `30000` ms (bounded `50..300000`)
+  - `DROID_PROMPT_TIMEOUT_MS`: default `600000` ms (bounded `50..3600000`)
+  - `DROID_CANCEL_GRACE_MS`: default `1500` ms (bounded `50..30000`)
 
 ## Permissions & Read-Only Default
 
@@ -74,11 +86,12 @@ When `droid.request_permission` arrives in read-only mode (`autonomyLevel: "off"
 
 - Manifest schema v1 and `registry.json` SHA-256 / byte-length determinism (`scripts/build-registry.mjs`)
 - ESM syntax and UTF-8 / LF hygiene (`scripts/check-syntax.mjs`, `scripts/check-hygiene.mjs`)
-- Binary probe (present and missing `DROID_BINARY` structured error)
+- Binary probe (present, missing, non-executable `0644` fail-closed override, exit-1, and timed-out probes without leaking raw `stderr`)
 - Model listing via `~/.factory/settings.json` fallback and live `droid.list_models`
 - Read-only default enforcement (`autonomyLevel: "off"`), `droid.request_permission` refusal, and explicit `permissionMode` override mapping
 - 2-turn streaming conversation (`assistant_text_delta` including U+2028/U+2029, `tool_progress_update`, `tool_result`, `droid_working_state_changed: "idle"`) and `session/load` resume via `droid.load_session`
-- Long-running cancellation via `droid.interrupt_session`, `-32800`, and `SIGTERM` escalation
+- Long-running cancellation via `droid.interrupt_session`, `-32800`, `SIGTERM` escalation, and post-cancel notification suppression
+- Child process reaping (`SIGTERM` -> `SIGKILL`) on `droid.initialize_session` / `droid.load_session` errors, bounded `DROID_REQUEST_TIMEOUT_MS` / `DROID_PROMPT_TIMEOUT_MS` timeouts with clean follow-up turns, and `SIGINT` / `SIGTERM` shutdown cleanup
 - JSON-RPC error code mapping (`-32001`, `-32004`, `-32005`, `-32006`) and CLI exit-code mapping (`1`, `2`, `143`)
 - Windows `.cmd` npm shim resolution and unsafe metacharacter rejection (`resolveSpawnSpec`)
 
