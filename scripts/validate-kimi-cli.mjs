@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Kimi CLI isolated fake-CLI ACP proxy fixture
@@ -301,40 +301,24 @@ rl.on("line", (line) => {
   }
 
   function startKimiInteractiveAdapter(pluginDir, envOverrides) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: { ...process.env, ...envOverrides },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
     const updates = [];
     const permissionRequests = [];
     let permissionHandler = null;
-    let nextId = 1;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.method === "session/update") {
-        updates.push(msg.params);
-        return;
-      }
-      if (msg.method === "session/request_permission" && msg.id !== undefined) {
-        permissionRequests.push(msg);
-        if (permissionHandler) {
-          const result = permissionHandler(msg);
-          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+    const session = startAdapterSession(pluginDir, envOverrides, {
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
+          updates.push(msg.params);
         }
-      }
+      },
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
+          permissionRequests.push(msg);
+          if (permissionHandler) {
+            const result = permissionHandler(msg);
+            session.respond(msg.id, result);
+          }
+        }
+      },
     });
 
     return {
@@ -346,31 +330,15 @@ rl.on("line", (line) => {
       setPermissionHandler(fn) {
         permissionHandler = fn;
       },
-      rpc(method, params = {}) {
-        return new Promise((resolve) => {
-          const id = nextId++;
-          pending.set(id, { resolve });
-          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-        });
-      },
-      notify(method, params = {}) {
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-      },
+      rpc: session.rpcRaw,
+      notify: session.notify,
       rpcAndNotify(method, params = {}, notifyMethod, notifyParams = {}) {
-        return new Promise((resolve) => {
-          const id = nextId++;
-          pending.set(id, { resolve });
-          const batch =
-            JSON.stringify({ jsonrpc: "2.0", id, method, params }) +
-            "\n" +
-            JSON.stringify({ jsonrpc: "2.0", method: notifyMethod, params: notifyParams }) +
-            "\n";
-          child.stdin.write(batch);
-        });
+        return session.writeBatch([
+          { request: true, method, params },
+          { method: notifyMethod, params: notifyParams },
+        ])[0];
       },
-      close() {
-        child.kill();
-      },
+      close: session.close,
     };
   }
 

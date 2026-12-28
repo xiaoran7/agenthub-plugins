@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const EXPECTED_BOUNDED_FLAGS = [
@@ -524,76 +523,34 @@ process.stdout.write(JSON.stringify(findings) + "\\n");
   for (const cancelStyle of ["notification", "request", "eof"]) {
     const pidFile = path.join(tmpHome, `gitleaks-cancel-${cancelStyle}.pid`);
     fs.rmSync(pidFile, { force: true });
-    const child = spawn(process.execPath, ["adapter.mjs"], {
-      cwd: pluginDir,
-      env: {
-        ...process.env,
-        HOME: tmpHome,
-        USERPROFILE: tmpHome,
-        GITLEAKS_BINARY: mockBin,
-        GITLEAKS_ALLOWLIST_FILE: allowlistFile,
-        MOCK_GITLEAKS_MODE: "slow",
-        MOCK_GITLEAKS_IGNORE_TERM: "1",
-        MOCK_GITLEAKS_PID_FILE: pidFile,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      }
+    const session = startAdapterSession(pluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      GITLEAKS_BINARY: mockBin,
+      GITLEAKS_ALLOWLIST_FILE: allowlistFile,
+      MOCK_GITLEAKS_MODE: "slow",
+      MOCK_GITLEAKS_IGNORE_TERM: "1",
+      MOCK_GITLEAKS_PID_FILE: pidFile,
     });
     try {
       const startMs = Date.now();
-      const histPromise = new Promise((resolve) => {
-        pending.set(1, { resolve });
-        child.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "agenthub/history",
-            params: { sessionId: plainDirSession.id },
-          }) + "\n",
-        );
-      });
+      const params = { sessionId: plainDirSession.id };
+      const histPromise = session.rpcRaw("agenthub/history", params);
       const started = await waitForFile(pidFile, 2500);
       assert.ok(started, `Expected slow fake gitleaks CLI to write PID file (${cancelStyle})`);
       const slowPid = Number(fs.readFileSync(pidFile, "utf8").trim());
       assert.ok(Number.isInteger(slowPid) && slowPid > 0);
 
-      let cancelReqResp = null;
       if (cancelStyle === "eof") {
-        child.stdin.end();
+        session.close();
+        await assert.rejects(histPromise, /Adapter exited unexpectedly/);
         assert.equal(await waitForPidExit(slowPid), true, "Host EOF must reap a scanner ignoring SIGTERM");
         continue;
       }
       if (cancelStyle === "notification") {
-        child.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            method: "session/cancel",
-            params: { sessionId: plainDirSession.id },
-          }) + "\n",
-        );
+        session.notify("session/cancel", params);
       } else {
-        cancelReqResp = await new Promise((resolve) => {
-          pending.set(2, { resolve });
-          child.stdin.write(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: 2,
-              method: "session/cancel",
-              params: { sessionId: plainDirSession.id },
-            }) + "\n",
-          );
-        });
+        const cancelReqResp = await session.rpcRaw("session/cancel", params);
         assert.equal(cancelReqResp.result?.cancelled, true);
       }
 
@@ -607,7 +564,7 @@ process.stdout.write(JSON.stringify(findings) + "\\n");
         assert.equal(exited, true, `Expected cancelled slow gitleaks process ${slowPid} to exit`);
       }
     } finally {
-      child.kill();
+      session.close();
     }
   }
 

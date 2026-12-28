@@ -122,6 +122,8 @@ Every plugin adapter speaks line-delimited JSON-RPC 2.0 over stdin/stdout:
 
 For local validation, use Node.js 24 or newer (the ZCode adapter and validation fixtures use `node:sqlite`).
 
+Use `scripts/adapter-rpc-client.mjs` for stdio fixtures. `rpcRaw` returns the JSON-RPC envelope; `rpc` returns the result or throws. Each request has a 15-second default deadline. Use `writeBatch` for a prompt and immediate cancellation, and call `close()` in `finally` to signal EOF. The helper is for tests only.
+
 ```bash
 node scripts/check-syntax.mjs
 node scripts/check-hygiene.mjs

@@ -6,9 +6,9 @@ import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { callAdapter, callAdapterRaw, startAdapterSession } from "./adapter-rpc-client.mjs";
 import { validateMagpieUsageParity } from "./validate-magpie-usage.mjs";
 
 import { buildRegistry } from "./build-registry.mjs";
@@ -83,162 +83,27 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const registry = validateRegistryOnDisk(rootDir, { minPlugins: 4 });
 console.log("PASS: registry.json SHA-256, contract & deterministic rebuild validation");
 
-function startAdapterSession(pluginDir, envOverrides = {}) {
-  const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-  const child = spawn(process.execPath, manifest.runtime.args, {
-    cwd: pluginDir,
-    env: { ...process.env, ...envOverrides },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-  const pending = new Map();
-  const notifications = [];
-  const notificationHandlers = [];
-  const incomingRequests = [];
-  const requestHandlers = [];
-  let adapterStderr = "";
-  child.stderr.on("data", (chunk) => {
-    if (adapterStderr.length < 4096) adapterStderr += chunk.toString("utf8");
-  });
-  let nextId = 1;
-  rl.on("line", (line) => {
-    const t = line.trim();
-    if (!t.startsWith("{")) return;
-    const msg = JSON.parse(t);
-    if (msg.id !== undefined && msg.method === undefined) {
-      const p = pending.get(msg.id);
-      if (p) {
-        pending.delete(msg.id);
-        p.resolve(msg);
-      }
-      return;
-    }
-    if (msg.id !== undefined && msg.method) {
-      incomingRequests.push(msg);
-      for (const handler of requestHandlers) {
-        handler(msg);
-      }
-      return;
-    }
-    if (msg.method) {
-      notifications.push(msg);
-      for (const handler of notificationHandlers) {
-        handler(msg);
-      }
-    }
-  });
-  child.on("exit", (code, signal) => {
-    for (const [, p] of pending.entries()) {
-      p.reject(
-        new Error(
-          `Adapter exited unexpectedly (code=${code}, signal=${signal}): ${adapterStderr.trim()}`,
-        ),
-      );
-    }
-    pending.clear();
-  });
-  const rpcRaw = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      const id = nextId++;
-      pending.set(id, { resolve, reject });
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
-  const rpc = async (method, params = {}) => {
-    const msg = await rpcRaw(method, params);
-    if (msg.error) throw new Error(msg.error.message);
-    return msg.result;
-  };
-  const notify = (method, params = {}) => {
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-  };
-  const respond = (id, result) => {
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
-  };
-  const onRequest = (fn) => {
-    requestHandlers.push(fn);
-  };
-  const onNotification = (fn) => {
-    notificationHandlers.push(fn);
-  };
-  const close = () => {
-    rl.close();
-    if (!child.killed) child.kill();
-  };
-  return {
-    rpc,
-    rpcRaw,
-    notify,
-    respond,
-    onRequest,
-    onNotification,
-    notifications,
-    incomingRequests,
-    close,
-  };
-}
-
-async function callAdapterRaw(pluginDir, envOverrides, requests) {
-  const session = startAdapterSession(pluginDir, envOverrides);
-  try {
-    const results = [];
-    for (const [method, params] of requests) {
-      results.push(await session.rpcRaw(method, params));
-    }
-    return results;
-  } finally {
-    session.close();
-  }
-}
-
-async function callAdapter(pluginDir, envOverrides, requests) {
-  const responses = await callAdapterRaw(pluginDir, envOverrides, requests);
-  return responses.map((msg) => {
-    if (msg.error) throw new Error(msg.error.message);
-    return msg.result;
-  });
-}
-
-function createAdapterClient(pluginDir, envOverrides) {
-  const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-  const child = spawn(process.execPath, manifest.runtime.args, {
-    cwd: pluginDir,
-    env: { ...process.env, ...envOverrides },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-  const pending = new Map();
-  const notifications = [];
-  let nextId = 1;
-  rl.on("line", (line) => {
-    const t = line.trim();
-    if (!t.startsWith("{")) return;
-    const msg = JSON.parse(t);
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      const p = pending.get(msg.id);
-      pending.delete(msg.id);
-      p.resolve(msg);
-    } else if (msg.method) {
-      notifications.push(msg);
-    }
-  });
-  const rpc = (method, params = {}) =>
-    new Promise((resolve) => {
-      const id = nextId++;
-      pending.set(id, { resolve });
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
-  const notify = (method, params = {}) => {
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-  };
-  const close = () => {
-    rl.close();
-    child.kill();
-  };
-  return { rpc, notify, notifications, close };
-}
-
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-plugins-test-"));
 try {
+  const finalReply = startAdapterSession(tmpHome, {}, {
+    args: ["-e", `process.stdin.once("data", () => {
+      process.stderr.write("x".repeat(9000));
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "last reply" }));
+    });`],
+  });
+  try {
+    const [reply, unanswered] = finalReply.writeBatch([
+      { request: true, method: "last" },
+      { request: true, method: "unanswered" },
+    ]);
+    finalReply.child.stdin.end();
+    const [received] = await Promise.all([reply, assert.rejects(unanswered, /Adapter exited unexpectedly/)]);
+    assert.equal(received.result, "last reply");
+    assert.equal(finalReply.getStderr().length, 4096);
+  } finally {
+    finalReply.close();
+  }
+
   // 1. ZCode synthetic SQLite + config fixture
   const zcodeDbDir = path.join(tmpHome, ".zcode", "cli", "db");
   const zcodeCfgDir = path.join(tmpHome, ".zcode", "v2");
@@ -2246,132 +2111,24 @@ try {
   }
 
   function startInteractiveAdapter(pluginDir, envOverrides) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: { ...process.env, ...envOverrides },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    const notifications = [];
-    const incomingRequests = [];
-    const notificationWaiters = [];
-    const requestWaiters = [];
-    let nextId = 1;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      const hasId = msg.id !== undefined && msg.id !== null;
-      if (hasId && msg.method === undefined) {
-        const p = pending.get(msg.id);
-        if (p) {
-          pending.delete(msg.id);
-          p.resolve(msg);
-        }
-        return;
-      }
-      if (hasId && typeof msg.method === "string") {
-        incomingRequests.push(msg);
-        while (requestWaiters.length > 0) {
-          requestWaiters.shift()(msg);
-        }
-        return;
-      }
-      if (!hasId && typeof msg.method === "string") {
-        notifications.push(msg);
-        while (notificationWaiters.length > 0) {
-          notificationWaiters.shift()(msg);
-        }
-      }
-    });
-
-    const rpcRaw = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
-
+    const session = startAdapterSession(pluginDir, envOverrides);
     const rpcRawAndNotifyInBatch = (method, params, notifyMethod, notifyParams) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        const payload =
-          JSON.stringify({ jsonrpc: "2.0", id, method, params }) +
-          "\n" +
-          JSON.stringify({ jsonrpc: "2.0", method: notifyMethod, params: notifyParams }) +
-          "\n";
-        child.stdin.write(payload);
-      });
-
-    const respond = (id, result) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
-    };
-
-    const waitForNotification = (predicate, timeoutMs = 4000) =>
-      new Promise((resolve, reject) => {
-        const existing = notifications.find(predicate);
-        if (existing) {
-          resolve(existing);
-          return;
-        }
-        const timer = setTimeout(() => {
-          reject(new Error("Timed out waiting for adapter notification"));
-        }, timeoutMs);
-        const onMsg = (msg) => {
-          if (predicate(msg)) {
-            clearTimeout(timer);
-            resolve(msg);
-          } else {
-            notificationWaiters.push(onMsg);
-          }
-        };
-        notificationWaiters.push(onMsg);
-      });
-
-    const waitForRequest = (predicate, timeoutMs = 4000) =>
-      new Promise((resolve, reject) => {
-        const existing = incomingRequests.find(predicate);
-        if (existing) {
-          resolve(existing);
-          return;
-        }
-        const timer = setTimeout(() => {
-          reject(new Error("Timed out waiting for adapter request"));
-        }, timeoutMs);
-        const onMsg = (msg) => {
-          if (predicate(msg)) {
-            clearTimeout(timer);
-            resolve(msg);
-          } else {
-            requestWaiters.push(onMsg);
-          }
-        };
-        requestWaiters.push(onMsg);
-      });
-
-    const close = () => {
-      rl.close();
-      child.kill();
-    };
-
+      session.writeBatch([
+        { request: true, method, params },
+        { method: notifyMethod, params: notifyParams },
+      ])[0];
     return {
-      rpcRaw,
-      notify,
+      rpcRaw: session.rpcRaw,
+      notify: session.notify,
       rpcRawAndNotifyInBatch,
-      respond,
-      notifications,
-      incomingRequests,
-      waitForNotification,
-      waitForRequest,
-      close,
+      respond: session.respond,
+      notifications: session.notifications,
+      incomingRequests: session.incomingRequests,
+      waitForNotification: (predicate, timeoutMs = 4000) =>
+        session.waitForNotification(predicate, timeoutMs),
+      waitForRequest: (predicate, timeoutMs = 4000) =>
+        session.waitForRequest(predicate, timeoutMs),
+      close: session.close,
     };
   }
 
@@ -3707,48 +3464,34 @@ rl.on("line", (line) => {
   );
 
   // Interactive client for fake Qoder CLI lifecycle verification
-  const qAdapter = spawn(process.execPath, ["adapter.mjs"], {
-    cwd: path.join(rootDir, "plugins/qoder-cli"),
-    env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome, QODER_BINARY: fakeQoderBin },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  try {
-    const qRl = readline.createInterface({ input: qAdapter.stdout, crlfDelay: Infinity });
-    const qPending = new Map();
-    const qUpdates = [];
-    const qPermRequests = [];
-    let qNextId = 1;
-    let onTurn3Started = null;
-
-    qRl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && qPending.has(msg.id)) {
-        const p = qPending.get(msg.id);
-        qPending.delete(msg.id);
-        p.resolve(msg);
-      } else if (msg.method === "session/update") {
-        qUpdates.push(msg.params);
-        if (msg.params?.update?.content?.text === "turn3_waiting_cancel" && onTurn3Started) {
-          const cb = onTurn3Started;
-          onTurn3Started = null;
-          cb();
+  const qUpdates = [];
+  const qPermRequests = [];
+  let onTurn3Started = null;
+  const qSession = startAdapterSession(
+    path.join(rootDir, "plugins/qoder-cli"),
+    { HOME: emptyHome, USERPROFILE: emptyHome, QODER_BINARY: fakeQoderBin },
+    {
+      args: ["adapter.mjs"],
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
+          qUpdates.push(msg.params);
+          if (msg.params?.update?.content?.text === "turn3_waiting_cancel" && onTurn3Started) {
+            const cb = onTurn3Started;
+            onTurn3Started = null;
+            cb();
+          }
         }
-      } else if (msg.method === "session/request_permission") {
-        qPermRequests.push(msg);
-        qAdapter.stdin.write(
-          JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } }) + "\n",
-        );
-      }
-    });
-
-    const qRpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = qNextId++;
-        qPending.set(id, { resolve });
-        qAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+      },
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
+          qPermRequests.push(msg);
+          qSession.respond(msg.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
+        }
+      },
+    },
+  );
+  try {
+    const qRpc = (method, params = {}) => qSession.rpcRaw(method, params);
 
     const qProbeResp = await qRpc("agenthub/probe", {});
     assert.equal(qProbeResp.result?.available, true);
@@ -3785,13 +3528,11 @@ rl.on("line", (line) => {
       prompt: [{ type: "text", text: "long running turn 3" }],
     });
     await turn3StartedPromise;
-    qAdapter.stdin.write(
-      JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "qoder_native_sess_1" } }) + "\n",
-    );
+    qSession.notify("session/cancel", { sessionId: "qoder_native_sess_1" });
     const qTurn3 = await turn3Promise;
     assert.equal(qTurn3.result?.stopReason, "cancelled");
   } finally {
-    qAdapter.kill();
+    qSession.close();
   }
 
   // 5e. Windows .cmd npm shim resolution & execution in a space-and-CJK path (without shell: true)
@@ -3868,44 +3609,18 @@ rl.on("line", (line) => {
     { mode: 0o755 },
   );
 
-  const crashReqs = [
-    { jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: cjkWorkspace } },
-    { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: cjkWorkspace } },
-    ...(process.platform !== "win32"
-      ? [{ jsonrpc: "2.0", id: 3, method: "session/new", params: { cwd: cjkWorkspace } }]
-      : []),
-  ];
-  const crashAdapter = spawn(process.execPath, ["adapter.mjs"], {
-    cwd: path.join(rootDir, "plugins/qoder-cli"),
-    env: {
-      ...process.env,
+  const crashSession = startAdapterSession(
+    path.join(rootDir, "plugins/qoder-cli"),
+    {
       HOME: emptyHome,
       USERPROFILE: emptyHome,
       QODER_BINARY: crashingQoderBin,
       QODER_CRASH_COUNTER: crashCounterFile,
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+    { args: ["adapter.mjs"] },
+  );
   try {
-    const cRl = readline.createInterface({ input: crashAdapter.stdout, crlfDelay: Infinity });
-    const cPending = new Map();
-    cRl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && cPending.has(msg.id)) {
-        const p = cPending.get(msg.id);
-        cPending.delete(msg.id);
-        p.resolve(msg);
-      }
-    });
-    const sendCrashReq = (req) =>
-      new Promise((resolve) => {
-        cPending.set(req.id, { resolve });
-        crashAdapter.stdin.write(JSON.stringify(req) + "\n");
-      });
-
-    const exit1Resp = await sendCrashReq(crashReqs[0]);
+    const exit1Resp = await crashSession.rpcRaw("session/new", { cwd: cjkWorkspace });
     assert.equal(exit1Resp.error?.code, -32000);
     assert.match(exit1Resp.error?.message || "", /exited with code 1 \(process exit error\)/i);
     assert.match(exit1Resp.error?.message || "", /qodercli --acp/i);
@@ -3913,7 +3628,7 @@ rl.on("line", (line) => {
     assert.ok(!JSON.stringify(exit1Resp).includes(syntheticEmail), "stderr synthetic email must not leak into JSON-RPC error");
     assert.ok(!JSON.stringify(exit1Resp).includes(syntheticNote), "stderr synthetic private note must not leak into JSON-RPC error");
 
-    const exit0Resp = await sendCrashReq(crashReqs[1]);
+    const exit0Resp = await crashSession.rpcRaw("session/new", { cwd: cjkWorkspace });
     assert.equal(exit0Resp.error?.code, -32000);
     assert.match(exit0Resp.error?.message || "", /closed unexpectedly \(code=0/i);
     assert.ok(!String(exit0Resp.error?.message || "").includes("qoder_acp_"));
@@ -3922,7 +3637,7 @@ rl.on("line", (line) => {
     assert.ok(!JSON.stringify(exit0Resp).includes(syntheticNote));
 
     if (process.platform !== "win32") {
-      const sigTermResp = await sendCrashReq(crashReqs[2]);
+      const sigTermResp = await crashSession.rpcRaw("session/new", { cwd: cjkWorkspace });
       assert.equal(sigTermResp.error?.code, -32000);
       assert.match(sigTermResp.error?.message || "", /terminated by signal SIGTERM \(signal termination\)/i);
       assert.ok(!String(sigTermResp.error?.message || "").includes("qoder_acp_"));
@@ -3932,7 +3647,7 @@ rl.on("line", (line) => {
       assert.ok(!JSON.stringify(sigTermResp).includes(syntheticNote));
     }
   } finally {
-    crashAdapter.kill();
+    crashSession.close();
   }
 
   // 5g. Immediate same-batch cancel, in-flight cancel, and next-turn recovery regression test
@@ -4001,48 +3716,32 @@ rl.on("line", (line) => {
     { mode: 0o755 },
   );
 
-  const cancelAdapter = spawn(process.execPath, ["adapter.mjs"], {
-    cwd: path.join(rootDir, "plugins/qoder-cli"),
-    env: {
-      ...process.env,
+  const kUpdates = [];
+  let onInflightStarted = null;
+  const qoderCancelSession = startAdapterSession(
+    path.join(rootDir, "plugins/qoder-cli"),
+    {
       HOME: emptyHome,
       USERPROFILE: emptyHome,
       QODER_BINARY: cancelFakeBin,
       QODER_CANCEL_LOG: cancelEventLog,
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  try {
-    const kRl = readline.createInterface({ input: cancelAdapter.stdout, crlfDelay: Infinity });
-    const kPending = new Map();
-    const kUpdates = [];
-    let kNextId = 1;
-    let onInflightStarted = null;
-
-    kRl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && kPending.has(msg.id)) {
-        const p = kPending.get(msg.id);
-        kPending.delete(msg.id);
-        p.resolve(msg);
-      } else if (msg.method === "session/update") {
-        kUpdates.push(msg.params);
-        if (msg.params?.update?.content?.text === "inflight_started" && onInflightStarted) {
-          const cb = onInflightStarted;
-          onInflightStarted = null;
-          cb();
+    {
+      args: ["adapter.mjs"],
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
+          kUpdates.push(msg.params);
+          if (msg.params?.update?.content?.text === "inflight_started" && onInflightStarted) {
+            const cb = onInflightStarted;
+            onInflightStarted = null;
+            cb();
+          }
         }
-      }
-    });
-
-    const kRpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = kNextId++;
-        kPending.set(id, { resolve });
-        cancelAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+      },
+    },
+  );
+  try {
+    const kRpc = (method, params = {}) => qoderCancelSession.rpcRaw(method, params);
 
     const readCancelLog = () => {
       if (!fs.existsSync(cancelEventLog)) return [];
@@ -4058,28 +3757,20 @@ rl.on("line", (line) => {
     assert.equal(kNew.result?.sessionId, "qoder_cancel_sess_1");
 
     // 1) Same-batch two-line write: session/prompt request + session/cancel notification (no id)
-    const batchPromptId = kNextId++;
-    const batchPromptPromise = new Promise((resolve) => {
-      kPending.set(batchPromptId, { resolve });
-    });
-    cancelAdapter.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: batchPromptId,
+    const [batchPromptPromise] = qoderCancelSession.writeBatch([
+      {
+        request: true,
         method: "session/prompt",
         params: {
           sessionId: "qoder_cancel_sess_1",
           prompt: [{ type: "text", text: "batch_cancelled_prompt" }],
         },
-      }) +
-        "\n" +
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId: "qoder_cancel_sess_1" },
-        }) +
-        "\n",
-    );
+      },
+      {
+        method: "session/cancel",
+        params: { sessionId: "qoder_cancel_sess_1" },
+      },
+    ]);
     const batchResp = await batchPromptPromise;
     assert.equal(batchResp.result?.stopReason, "cancelled");
     assert.deepEqual(
@@ -4097,13 +3788,7 @@ rl.on("line", (line) => {
       prompt: [{ type: "text", text: "inflight_cancelled_prompt" }],
     });
     await inflightStarted;
-    cancelAdapter.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { sessionId: "qoder_cancel_sess_1" },
-      }) + "\n",
-    );
+    qoderCancelSession.notify("session/cancel", { sessionId: "qoder_cancel_sess_1" });
     const inflightResp = await inflightPromise;
     assert.equal(inflightResp.result?.stopReason, "cancelled");
 
@@ -4126,7 +3811,7 @@ rl.on("line", (line) => {
       { method: "session/prompt", sessionId: "cancel_sess_1", text: "followup_normal_prompt" },
     ]);
   } finally {
-    cancelAdapter.kill();
+    qoderCancelSession.close();
   }
 
   // 5h. Async transcript cache reuse, invalidation, indexed move fallback, containment, EIO, and concurrent RPC responsiveness
@@ -4415,77 +4100,21 @@ rl.on("line", (line) => {
   });
 
   function createInteractiveAdapter(pluginDir, envOverrides, onServerRequest) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: { ...process.env, ...envOverrides },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    const notifications = [];
-    const notificationWaiters = [];
-    let nextId = 1;
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.id !== undefined && msg.method) {
+    const session = startAdapterSession(pluginDir, envOverrides, {
+      onRequest: (msg) => {
         if (onServerRequest) {
           onServerRequest(msg, (responsePayload) => {
-            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...responsePayload }) + "\n");
+            session.respondRaw(msg.id, responsePayload);
           });
         }
-        return;
-      }
-      if (msg.method) {
-        notifications.push(msg);
-        for (let i = notificationWaiters.length - 1; i >= 0; i -= 1) {
-          const waiter = notificationWaiters[i];
-          if (waiter.predicate(msg)) {
-            notificationWaiters.splice(i, 1);
-            waiter.resolve(msg);
-          }
-        }
-      }
+      },
     });
     return {
-      notifications,
-      rpc(method, params = {}) {
-        return new Promise((resolve) => {
-          const id = nextId++;
-          pending.set(id, { resolve });
-          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-        });
-      },
-      notify(method, params = {}) {
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-      },
-      waitForNotification(predicate, timeoutMs = 5000) {
-        const existing = notifications.find(predicate);
-        if (existing) return Promise.resolve(existing);
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            const idx = notificationWaiters.findIndex((w) => w.resolve === onMatch);
-            if (idx >= 0) notificationWaiters.splice(idx, 1);
-            reject(new Error("Timed out waiting for notification"));
-          }, timeoutMs);
-          const onMatch = (msg) => {
-            clearTimeout(timer);
-            resolve(msg);
-          };
-          notificationWaiters.push({ predicate, resolve: onMatch });
-        });
-      },
-      close() {
-        child.kill();
-      },
+      notifications: session.notifications,
+      rpc: session.rpcRaw,
+      notify: session.notify,
+      waitForNotification: session.waitForNotification,
+      close: session.close,
     };
   }
 
@@ -5923,92 +5552,36 @@ rl.on("line", (line) => {
 
   // 5c. Interactive session: discovery, normalization, two-turn streaming, approval, cancel, disconnect & respawn
   async function withOpenClawSession(envOverrides, fn) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(openclawDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: openclawDir,
-      env: { ...process.env, ...envOverrides },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
     const updates = [];
     const permissionRequests = [];
     let onPermission = null;
     let onUpdate = null;
-    let nextId = 1;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined) {
-        const p = pending.get(msg.id);
-        if (p) {
-          pending.delete(msg.id);
-          p.resolve(msg);
+    const session = startAdapterSession(openclawDir, envOverrides, {
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
+          updates.push(msg.params);
+          if (onUpdate) onUpdate(msg.params);
         }
-        return;
-      }
-      if (msg.method === "session/update") {
-        updates.push(msg.params);
-        if (onUpdate) onUpdate(msg.params);
-        return;
-      }
-      if (msg.method === "session/request_permission") {
-        permissionRequests.push(msg);
-        if (onPermission) {
-          const reply = onPermission(msg);
-          if (reply !== undefined) {
-            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: reply }) + "\n");
+      },
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
+          permissionRequests.push(msg);
+          if (onPermission) {
+            const reply = onPermission(msg);
+            if (reply !== undefined) {
+              session.respond(msg.id, reply);
+            }
           }
         }
-      }
+      },
     });
-
-    const rpcRaw = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-    const rpc = async (method, params = {}) => {
-      const msg = await rpcRaw(method, params);
-      if (msg.error) throw new Error(msg.error.message);
-      return msg.result;
-    };
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
-    const writeBatch = (items) => {
-      const promises = [];
-      const lines = [];
-      for (const item of items) {
-        if (item.request) {
-          const id = nextId++;
-          promises.push(
-            new Promise((resolve) => {
-              pending.set(id, { resolve });
-            }),
-          );
-          lines.push(
-            JSON.stringify({ jsonrpc: "2.0", id, method: item.method, params: item.params ?? {} }),
-          );
-        } else {
-          lines.push(
-            JSON.stringify({ jsonrpc: "2.0", method: item.method, params: item.params ?? {} }),
-          );
-        }
-      }
-      child.stdin.write(lines.join("\n") + "\n");
-      return promises;
-    };
 
     try {
       return await fn({
-        rpc,
-        rpcRaw,
-        notify,
-        writeBatch,
+        rpc: session.rpc,
+        rpcRaw: session.rpcRaw,
+        notify: session.notify,
+        writeBatch: session.writeBatch,
         updates,
         permissionRequests,
         setOnPermission(handler) {
@@ -6019,7 +5592,7 @@ rl.on("line", (line) => {
         },
       });
     } finally {
-      child.kill();
+      session.close();
     }
   }
 
@@ -8933,14 +8506,14 @@ rl.on("line", async (line) => {
   fs.writeFileSync(profilesJsonPath, profilesJsonContent, "utf8");
   fs.writeFileSync(ccsInvocationLog, "", "utf8");
 
-  const ccsClient = createAdapterClient(ccsPluginDir, {
+  const ccsClient = startAdapterSession(ccsPluginDir, {
     HOME: ccsHome,
     USERPROFILE: ccsHome,
     PATH: ccsPathEnv,
     CCS_TEST_LOG: ccsInvocationLog,
   });
   try {
-    const discResp = await ccsClient.rpc("agenthub/discover", {});
+    const discResp = await ccsClient.rpcRaw("agenthub/discover", {});
     assert.ok(!discResp.error);
     const discoveredNames = discResp.result.profiles.map((p) => p.name);
     assert.deepEqual(discoveredNames, ["personal", "staging", "work"]);
@@ -8955,37 +8528,37 @@ rl.on("line", async (line) => {
     assert.equal(fs.readFileSync(profilesJsonPath, "utf8"), profilesJsonContent);
 
     // Reject settings and cliproxy profiles on session/new and session/load
-    const settingsNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "glm" } });
+    const settingsNew = await ccsClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "glm" } });
     assert.equal(settingsNew.error?.code, -32602);
     assert.match(settingsNew.error?.message || "", /settings/i);
     assert.match(settingsNew.error?.message || "", /account/i);
 
-    const cliproxyVariantNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "myproxy" } });
+    const cliproxyVariantNew = await ccsClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "myproxy" } });
     assert.equal(cliproxyVariantNew.error?.code, -32602);
     assert.match(cliproxyVariantNew.error?.message || "", /cliproxy/i);
 
-    const cliproxyBuiltinNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "gemini" } });
+    const cliproxyBuiltinNew = await ccsClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "gemini" } });
     assert.equal(cliproxyBuiltinNew.error?.code, -32602);
     assert.match(cliproxyBuiltinNew.error?.message || "", /cliproxy/i);
 
-    const settingsLoad = await ccsClient.rpc("session/load", { sessionId: "ccs_glm__sess1", cwd: ccsHome });
+    const settingsLoad = await ccsClient.rpcRaw("session/load", { sessionId: "ccs_glm__sess1", cwd: ccsHome });
     assert.equal(settingsLoad.error?.code, -32602);
-    const cliproxyLoad = await ccsClient.rpc("session/load", { sessionId: "ccs_myproxy__sess1", cwd: ccsHome });
+    const cliproxyLoad = await ccsClient.rpcRaw("session/load", { sessionId: "ccs_myproxy__sess1", cwd: ccsHome });
     assert.equal(cliproxyLoad.error?.code, -32602);
 
     // Dual-profile isolation: work vs personal
-    const workNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
-    const personalNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "personal" } });
+    const workNew = await ccsClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    const personalNew = await ccsClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "personal" } });
     assert.ok(workNew.result?.sessionId?.startsWith("ccs_work__"));
     assert.ok(personalNew.result?.sessionId?.startsWith("ccs_personal__"));
 
-    const workPrompt = await ccsClient.rpc("session/prompt", {
+    const workPrompt = await ccsClient.rpcRaw("session/prompt", {
       sessionId: workNew.result.sessionId,
       prompt: [{ text: "hello work" }],
     });
     assert.equal(workPrompt.result?.stopReason, "end_turn");
 
-    const personalPrompt = await ccsClient.rpc("session/prompt", {
+    const personalPrompt = await ccsClient.rpcRaw("session/prompt", {
       sessionId: personalNew.result.sessionId,
       prompt: [{ text: "hello personal" }],
     });
@@ -9004,7 +8577,7 @@ rl.on("line", async (line) => {
 
     // Resume on owning profile works, cross-profile mismatch is rejected
     const resumeId = "ccs_work__existing_sess_42";
-    const mismatchLoad = await ccsClient.rpc("session/load", {
+    const mismatchLoad = await ccsClient.rpcRaw("session/load", {
       sessionId: resumeId,
       cwd: ccsHome,
       _meta: { profile: "personal" },
@@ -9012,7 +8585,7 @@ rl.on("line", async (line) => {
     assert.equal(mismatchLoad.error?.code, -32602);
     assert.match(mismatchLoad.error?.message || "", /mismatch/i);
 
-    const mismatchPrompt = await ccsClient.rpc("session/prompt", {
+    const mismatchPrompt = await ccsClient.rpcRaw("session/prompt", {
       sessionId: resumeId,
       prompt: [{ text: "leak check" }],
       _meta: { profile: "personal" },
@@ -9029,15 +8602,15 @@ rl.on("line", async (line) => {
       "ccs_work__",
       "ccs___abc",
     ]) {
-      const badLoad = await ccsClient.rpc("session/load", { sessionId: badId, cwd: ccsHome });
+      const badLoad = await ccsClient.rpcRaw("session/load", { sessionId: badId, cwd: ccsHome });
       assert.equal(badLoad.error?.code, -32602, `Expected -32602 for bad sessionId ${badId}`);
     }
 
-    const validLoad = await ccsClient.rpc("session/load", { sessionId: resumeId, cwd: ccsHome });
+    const validLoad = await ccsClient.rpcRaw("session/load", { sessionId: resumeId, cwd: ccsHome });
     assert.equal(validLoad.result?.sessionId, resumeId);
     assert.equal(validLoad.result?.profile, "work");
 
-    const resumedPrompt = await ccsClient.rpc("session/prompt", {
+    const resumedPrompt = await ccsClient.rpcRaw("session/prompt", {
       sessionId: resumeId,
       prompt: [{ text: "continue work" }],
     });
@@ -9059,33 +8632,33 @@ rl.on("line", async (line) => {
     });
 
     // session/cancel terminates in-flight child cleanly
-    const cancelNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "staging" } });
+    const cancelNew = await ccsClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "staging" } });
     const cancelSid = cancelNew.result.sessionId;
-    const cancelPromptPromise = ccsClient.rpc("session/prompt", {
+    const cancelPromptPromise = ccsClient.rpcRaw("session/prompt", {
       sessionId: cancelSid,
       prompt: [{ text: "SLEEP_FOR_CANCEL" }],
     });
     await new Promise((r) => setTimeout(r, 150));
-    const cancelAck = await ccsClient.rpc("session/cancel", { sessionId: cancelSid });
+    const cancelAck = await ccsClient.rpcRaw("session/cancel", { sessionId: cancelSid });
     assert.equal(cancelAck.result?.stopReason, "cancelled");
     const cancelledPrompt = await cancelPromptPromise;
     assert.equal(cancelledPrompt.result?.stopReason, "cancelled");
 
     // session/load during an in-flight prompt preserves the same state object so next turn succeeds
-    const reloadNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    const reloadNew = await ccsClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
     const reloadSid = reloadNew.result.sessionId;
-    const reloadFirstPromptPromise = ccsClient.rpc("session/prompt", {
+    const reloadFirstPromptPromise = ccsClient.rpcRaw("session/prompt", {
       sessionId: reloadSid,
       prompt: [{ text: "DELAY_NORMAL_EXIT" }],
     });
     await new Promise((r) => setTimeout(r, 80));
-    const midFlightLoad = await ccsClient.rpc("session/load", { sessionId: reloadSid, cwd: ccsHome });
+    const midFlightLoad = await ccsClient.rpcRaw("session/load", { sessionId: reloadSid, cwd: ccsHome });
     assert.ok(!midFlightLoad.error, `Unexpected error on mid-flight session/load: ${midFlightLoad.error?.message}`);
     assert.equal(midFlightLoad.result?.sessionId, reloadSid);
     const reloadFirstPrompt = await reloadFirstPromptPromise;
     assert.equal(reloadFirstPrompt.result?.stopReason, "end_turn");
 
-    const reloadSecondPrompt = await ccsClient.rpc("session/prompt", {
+    const reloadSecondPrompt = await ccsClient.rpcRaw("session/prompt", {
       sessionId: reloadSid,
       prompt: [{ text: "after mid-flight load" }],
     });
@@ -9104,21 +8677,21 @@ rl.on("line", async (line) => {
     );
 
     // session/load during an in-flight prompt preserves cancel semantics and allows subsequent turns
-    const reloadCancelNew = await ccsClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "staging" } });
+    const reloadCancelNew = await ccsClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "staging" } });
     const reloadCancelSid = reloadCancelNew.result.sessionId;
-    const reloadCancelPromptPromise = ccsClient.rpc("session/prompt", {
+    const reloadCancelPromptPromise = ccsClient.rpcRaw("session/prompt", {
       sessionId: reloadCancelSid,
       prompt: [{ text: "SLEEP_FOR_CANCEL" }],
     });
     await new Promise((r) => setTimeout(r, 80));
-    const midFlightCancelLoad = await ccsClient.rpc("session/load", { sessionId: reloadCancelSid, cwd: ccsHome });
+    const midFlightCancelLoad = await ccsClient.rpcRaw("session/load", { sessionId: reloadCancelSid, cwd: ccsHome });
     assert.ok(!midFlightCancelLoad.error);
-    const midFlightCancelAck = await ccsClient.rpc("session/cancel", { sessionId: reloadCancelSid });
+    const midFlightCancelAck = await ccsClient.rpcRaw("session/cancel", { sessionId: reloadCancelSid });
     assert.equal(midFlightCancelAck.result?.cancelled, true);
     assert.equal(midFlightCancelAck.result?.stopReason, "cancelled");
     const midFlightCancelledPrompt = await reloadCancelPromptPromise;
     assert.equal(midFlightCancelledPrompt.result?.stopReason, "cancelled");
-    const postCancelPrompt = await ccsClient.rpc("session/prompt", {
+    const postCancelPrompt = await ccsClient.rpcRaw("session/prompt", {
       sessionId: reloadCancelSid,
       prompt: [{ text: "after reload and cancel" }],
     });
@@ -9188,41 +8761,41 @@ rl.on("line", async (line) => {
     }
   };
 
-  const ccsDiagClient = createAdapterClient(ccsPluginDir, {
+  const ccsDiagClient = startAdapterSession(ccsPluginDir, {
     HOME: ccsHome,
     USERPROFILE: ccsHome,
     PATH: "",
     CCS_BINARY: ccsDiagBinary,
   });
   try {
-    const diagProbe = await ccsDiagClient.rpc("agenthub/probe", {});
+    const diagProbe = await ccsDiagClient.rpcRaw("agenthub/probe", {});
     assert.equal(diagProbe.result?.available, true);
     assert.equal(diagProbe.result?.version, "ccs 8.11.1-diag");
 
-    const diagNew = await ccsDiagClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    const diagNew = await ccsDiagClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
     assert.ok(diagNew.result?.sessionId?.startsWith("ccs_work__"));
 
-    const genericFail = await ccsDiagClient.rpc("session/prompt", {
+    const genericFail = await ccsDiagClient.rpcRaw("session/prompt", {
       sessionId: diagNew.result.sessionId,
       prompt: [{ text: "FAIL_GENERIC_STDERR" }],
     });
     assertCcsSanitizedError(genericFail, "code 2", "process exit error");
 
-    const authFail = await ccsDiagClient.rpc("session/prompt", {
+    const authFail = await ccsDiagClient.rpcRaw("session/prompt", {
       sessionId: diagNew.result.sessionId,
       prompt: [{ text: "FAIL_AUTH_STDERR" }],
     });
     assertCcsSanitizedError(authFail, "code 1", "authentication error");
     assert.notEqual(genericFail.error?.message, authFail.error?.message);
 
-    const resultFail = await ccsDiagClient.rpc("session/prompt", {
+    const resultFail = await ccsDiagClient.rpcRaw("session/prompt", {
       sessionId: diagNew.result.sessionId,
       prompt: [{ text: "FAIL_RESULT_ERROR" }],
     });
     assertCcsSanitizedError(resultFail, "code 2", "permission error");
 
     if (process.platform !== "win32") {
-      const signalFail = await ccsDiagClient.rpc("session/prompt", {
+      const signalFail = await ccsDiagClient.rpcRaw("session/prompt", {
         sessionId: diagNew.result.sessionId,
         prompt: [{ text: "FAIL_SIGNAL_STDERR" }],
       });
@@ -9443,7 +9016,7 @@ rl.on("line", async (line) => {
 
   // 5g. Bounded CCS_PROMPT_TIMEOUT_MS on hung prompt turns + invalid timeout fallback
   const ccsPidFile = path.join(tmpHome, "ccs-timeout.pid");
-  const ccsTimeoutClient = createAdapterClient(ccsPluginDir, {
+  const ccsTimeoutClient = startAdapterSession(ccsPluginDir, {
     HOME: ccsHome,
     USERPROFILE: ccsHome,
     PATH: ccsPathEnv,
@@ -9451,9 +9024,9 @@ rl.on("line", async (line) => {
     CCS_PID_FILE: ccsPidFile,
   });
   try {
-    const toNew = await ccsTimeoutClient.rpc("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+    const toNew = await ccsTimeoutClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
     assert.ok(toNew.result?.sessionId?.startsWith("ccs_work__"));
-    const toPrompt = await ccsTimeoutClient.rpc("session/prompt", {
+    const toPrompt = await ccsTimeoutClient.rpcRaw("session/prompt", {
       sessionId: toNew.result.sessionId,
       prompt: [{ text: process.platform === "win32" ? "SLEEP_FOR_CANCEL" : "IGNORE_TERM" }],
     });
@@ -9463,9 +9036,9 @@ rl.on("line", async (line) => {
     assertNoCcsCanaries(toPrompt);
 
     // Adapter remains responsive and session is unlocked after timeout
-    const afterTimeoutInit = await ccsTimeoutClient.rpc("initialize", { protocolVersion: "1.0" });
+    const afterTimeoutInit = await ccsTimeoutClient.rpcRaw("initialize", { protocolVersion: "1.0" });
     assert.equal(afterTimeoutInit.result?.protocolVersion, "1.0");
-    const afterTimeoutPrompt = await ccsTimeoutClient.rpc("session/prompt", {
+    const afterTimeoutPrompt = await ccsTimeoutClient.rpcRaw("session/prompt", {
       sessionId: toNew.result.sessionId,
       prompt: [{ text: "recovered after timeout" }],
     });

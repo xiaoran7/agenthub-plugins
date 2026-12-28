@@ -1,87 +1,19 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 function startInteractiveQoderAdapter(pluginDir, env) {
-  const proc = spawn(process.execPath, ["adapter.mjs"], {
-    cwd: pluginDir,
-    env: { ...process.env, ...env },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
-  const pending = new Map();
-  const permRequests = [];
-  const permWaiters = [];
-  let nextId = 1;
-
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return;
-    let msg;
-    try {
-      msg = JSON.parse(trimmed);
-    } catch {
-      return;
-    }
-    if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-      const p = pending.get(msg.id);
-      pending.delete(msg.id);
-      p.resolve(msg);
-      return;
-    }
-    if (msg.method === "session/request_permission") {
-      permRequests.push(msg);
-      for (let i = permWaiters.length - 1; i >= 0; i -= 1) {
-        const waiter = permWaiters[i];
-        if (waiter.predicate(msg)) {
-          permWaiters.splice(i, 1);
-          waiter.resolve(msg);
-        }
-      }
-    }
-  });
-
-  const rpc = (method, params = {}) =>
-    new Promise((resolve) => {
-      const id = nextId++;
-      pending.set(id, { resolve });
-      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
-
-  const notify = (method, params = {}) => {
-    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  const session = startAdapterSession(pluginDir, env);
+  return {
+    rpc: session.rpcRaw,
+    notify: session.notify,
+    replyPermission: (id, outcome) => session.respond(id, { outcome }),
+    waitForPermission: (predicate) =>
+      session.waitForRequest((msg) => msg.method === "session/request_permission" && predicate(msg), 4000),
+    close: session.close,
   };
-
-  const replyPermission = (hostReqId, outcome) => {
-    proc.stdin.write(
-      JSON.stringify({ jsonrpc: "2.0", id: hostReqId, result: { outcome } }) + "\n",
-    );
-  };
-
-  const waitForPermission = (predicate, timeoutMs = 4000) => {
-    const existing = permRequests.find(predicate);
-    if (existing) return Promise.resolve(existing);
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = permWaiters.indexOf(entry);
-        if (idx >= 0) permWaiters.splice(idx, 1);
-        reject(new Error("Timed out waiting for session/request_permission"));
-      }, timeoutMs);
-      const entry = {
-        predicate,
-        resolve: (msg) => {
-          clearTimeout(timer);
-          resolve(msg);
-        },
-      };
-      permWaiters.push(entry);
-    });
-  };
-
-  return { rpc, notify, replyPermission, waitForPermission, close: () => proc.stdin.end() };
 }
 
 export default async function validate({ rootDir, tmpHome, callAdapterRaw }) {

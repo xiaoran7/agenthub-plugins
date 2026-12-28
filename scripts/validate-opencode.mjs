@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 3b. OpenCode native ACP fake-CLI fixture tests
@@ -373,59 +373,33 @@ rl.on("line", (line) => {
   assert.deepEqual(ocMissHist.items, []);
 
   // 3b-ii. Interactive fake-CLI ACP lifecycle (probe, launch/stream, permissions, cancel, load/resume, discover/history/models)
-  const ocManifest = JSON.parse(fs.readFileSync(path.join(rootDir, "plugins/opencode/plugin.json"), "utf8"));
-  const ocChild = spawn(process.execPath, ocManifest.runtime.args, {
-    cwd: path.join(rootDir, "plugins/opencode"),
-    env: {
-      ...process.env,
+  const ocUpdates = [];
+  const ocPermRequests = [];
+  let nextPermDecision = "once";
+  const ocSession = startAdapterSession(
+    path.join(rootDir, "plugins/opencode"),
+    {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       OPENCODE_BINARY: fakeOcBin,
       FAKE_OPENCODE_CANCEL_LOG: fakeCancelLog,
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+    {
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
+          ocUpdates.push(msg.params);
+        }
+      },
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
+          ocPermRequests.push(msg.params);
+          ocSession.respond(msg.id, { outcome: { outcome: "selected", optionId: nextPermDecision } });
+        }
+      },
+    },
+  );
   try {
-    const ocRl = readline.createInterface({ input: ocChild.stdout, crlfDelay: Infinity });
-    const ocPending = new Map();
-    const ocUpdates = [];
-    const ocPermRequests = [];
-    let ocNextId = 1;
-    let nextPermDecision = "once";
-
-    ocRl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.method === "session/update") {
-        ocUpdates.push(msg.params);
-        return;
-      }
-      if (msg.method === "session/request_permission") {
-        ocPermRequests.push(msg.params);
-        ocChild.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: msg.id,
-            result: { outcome: { outcome: "selected", optionId: nextPermDecision } },
-          }) + "\n",
-        );
-        return;
-      }
-      if (msg.id !== undefined && ocPending.has(msg.id)) {
-        const p = ocPending.get(msg.id);
-        ocPending.delete(msg.id);
-        if (msg.error) p.reject(new Error(msg.error.message));
-        else p.resolve(msg.result);
-      }
-    });
-
-    const ocRpc = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = ocNextId++;
-        ocPending.set(id, { resolve, reject });
-        ocChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+    const ocRpc = (method, params = {}) => ocSession.rpc(method, params);
 
     const ocInit = await ocRpc("initialize", { protocolVersion: "1.0" });
     assert.equal(ocInit.protocolVersion, "1.0");
@@ -489,13 +463,7 @@ rl.on("line", (line) => {
     assert.ok(ocPermRequests.every((p) => p.sessionId === "opencode_ses_new_1"));
 
     // Cancel notification forwards native session ID
-    ocChild.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { sessionId: "opencode_ses_new_1" },
-      }) + "\n",
-    );
+    ocSession.notify("session/cancel", { sessionId: "opencode_ses_new_1" });
 
     // Resume & load
     const ocResumed = await ocRpc("session/resume", { sessionId: "opencode_ses_existing_1", cwd: "." });
@@ -610,13 +578,7 @@ rl.on("line", (line) => {
       prompt: [{ type: "text", text: "approve:once" }],
     });
     const crossPerm = await crossPermPromise;
-    ocChild.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { sessionId: "opencode_ses_new_2" },
-      }) + "\n",
-    );
+    ocSession.notify("session/cancel", { sessionId: "opencode_ses_new_2" });
     const [crossHist, crossOtherPrompt] = await Promise.all([
       crossHistPromise,
       crossOtherPromptPromise,
@@ -651,79 +613,53 @@ rl.on("line", (line) => {
       ["anthropic/claude-sonnet-4-5", "openai/gpt-5"],
     );
   } finally {
-    ocChild.kill();
+    ocSession.close();
   }
 
   // 3b-iii. Immediate cancel written in the same chunk as session/prompt must not dispatch prompt to child
   const fakeMethodLog = path.join(tmpHome, "opencode-methods.log");
-  const ocCancelChild = spawn(process.execPath, ocManifest.runtime.args, {
-    cwd: path.join(rootDir, "plugins/opencode"),
-    env: {
-      ...process.env,
+  const cancelUpdates = [];
+  const ocCancelSession = startAdapterSession(
+    path.join(rootDir, "plugins/opencode"),
+    {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       OPENCODE_BINARY: fakeOcBin,
       FAKE_OPENCODE_METHOD_LOG: fakeMethodLog,
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+    {
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
+          cancelUpdates.push(msg.params);
+        }
+      },
+    },
+  );
   try {
-    const cancelRl = readline.createInterface({ input: ocCancelChild.stdout, crlfDelay: Infinity });
-    const cancelPending = new Map();
-    const cancelUpdates = [];
-    let cancelNextId = 1;
-
-    cancelRl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.method === "session/update") {
-        cancelUpdates.push(msg.params);
-        return;
-      }
-      if (msg.id !== undefined && cancelPending.has(msg.id)) {
-        const p = cancelPending.get(msg.id);
-        cancelPending.delete(msg.id);
-        if (msg.error) p.reject(new Error(msg.error.message));
-        else p.resolve(msg.result);
-      }
-    });
-
-    const cancelRpc = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = cancelNextId++;
-        cancelPending.set(id, { resolve, reject });
-        ocCancelChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+    const cancelRpc = (method, params = {}) => ocCancelSession.rpc(method, params);
 
     await cancelRpc("initialize", { protocolVersion: "1.0" });
     const cancelNew = await cancelRpc("session/new", { cwd: "." });
     assert.equal(cancelNew.sessionId, "opencode_ses_new_1");
 
-    const promptId = cancelNextId++;
-    const cancelledPromptPromise = new Promise((resolve, reject) => {
-      cancelPending.set(promptId, { resolve, reject });
-    });
-    ocCancelChild.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: promptId,
+    const [cancelledPromptPromise] = ocCancelSession.writeBatch([
+      {
+        request: true,
         method: "session/prompt",
         params: {
           sessionId: cancelNew.sessionId,
           prompt: [{ type: "text", text: "should not execute" }],
         },
-      }) +
-        "\n" +
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId: cancelNew.sessionId },
-        }) +
-        "\n",
-    );
+      },
+      {
+        method: "session/cancel",
+        params: { sessionId: cancelNew.sessionId },
+      },
+    ]);
 
-    const cancelledPromptRes = await cancelledPromptPromise;
+    const cancelledPromptRaw = await cancelledPromptPromise;
+    if (cancelledPromptRaw.error) throw new Error(cancelledPromptRaw.error.message);
+    const cancelledPromptRes = cancelledPromptRaw.result;
     assert.equal(
       cancelledPromptRes?.stopReason,
       "cancelled",
@@ -764,7 +700,7 @@ rl.on("line", (line) => {
       `child must receive exactly 1 session/prompt call after next turn, got: ${JSON.stringify(methodsAfterNext)}`,
     );
   } finally {
-    ocCancelChild.kill();
+    ocCancelSession.close();
   }
 
   // 3b-iv. Graceful empty models fallback when configOptions omits model

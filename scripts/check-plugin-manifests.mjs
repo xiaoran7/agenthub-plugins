@@ -1,10 +1,9 @@
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 import {
   ALLOWED_CATEGORIES,
   CAPABILITY_KEYS,
@@ -445,65 +444,17 @@ function buildIsolatedAuditEnv(tmpHome, manifestEnv) {
 
 async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-audit-home-"));
-  let child = null;
-  let rl = null;
-  const pending = new Map();
-
-  const rejectAllPending = (err) => {
-    for (const [, entry] of pending) {
-      clearTimeout(entry.timer);
-      entry.reject(err);
-    }
-    pending.clear();
-  };
+  let session = null;
 
   try {
     const isolatedEnv = buildIsolatedAuditEnv(tmpHome, manifest.runtime?.env);
-    child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
+    session = startAdapterSession(pluginDir, {}, {
+      args: manifest.runtime.args,
       env: isolatedEnv,
-      stdio: ["pipe", "pipe", "pipe"],
+      defaultTimeoutMs: RPC_TIMEOUT_MS,
+      suppressStderrInError: true,
     });
-
-    let stderrBytes = 0;
-    child.stderr.on("data", (chunk) => {
-      stderrBytes += chunk.length;
-    });
-    child.on("error", (err) => rejectAllPending(new Error(`Adapter spawn failed: ${err.message}`)));
-    child.on("exit", (code, signal) => {
-      const stderrNote = stderrBytes > 0 ? `, stderr=${stderrBytes} bytes suppressed` : "";
-      rejectAllPending(new Error(`Adapter exited unexpectedly (code=${code}, signal=${signal}${stderrNote})`));
-    });
-
-    rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("{")) return;
-      let msg;
-      try {
-        msg = JSON.parse(trimmed);
-      } catch {
-        return;
-      }
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const entry = pending.get(msg.id);
-        pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        entry.resolve(msg);
-      }
-    });
-
-    let nextId = 1;
-    const callRpc = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = nextId++;
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`RPC "${method}" timed out after ${RPC_TIMEOUT_MS}ms`));
-        }, RPC_TIMEOUT_MS);
-        pending.set(id, { resolve, reject, timer });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+    const callRpc = (method, params = {}) => session.rpcRaw(method, params, RPC_TIMEOUT_MS);
 
     let initResp;
     try {
@@ -567,14 +518,7 @@ async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
       }
     }
   } finally {
-    if (rl) rl.close();
-    if (child && !child.killed) {
-      try {
-        child.kill();
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+    if (session) session.close();
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 }

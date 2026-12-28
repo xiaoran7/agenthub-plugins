@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { assertSafeClineArgs } from "../plugins/cline-cli/adapter.mjs";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 6. Cline CLI plugin manifest, storage, security, and isolated fake-CLI ACP tests
@@ -291,62 +291,39 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   // 5d. Interactive fake-CLI ACP lifecycle: streaming, Plan/Act mode, turn-1 guard,
   // bidirectional session/request_permission, no-auto-approve config guard, session/cancel, resume
   const clineManifest = JSON.parse(fs.readFileSync(path.join(clinePluginDir, "plugin.json"), "utf8"));
-  const clineAdapter = spawn(process.execPath, clineManifest.runtime.args, {
-    cwd: clinePluginDir,
-    env: {
-      ...process.env,
+  const clineUpdates = [];
+  const seenPermRequests = [];
+  let nextPermDecision = "allow_once";
+  let onWaitCancelReady = null;
+  const clineSession = startAdapterSession(
+    clinePluginDir,
+    {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       CLINE_DATA_DIR: clineDataDir,
       CLINE_BINARY: fakeClineBin,
       FAKE_CLINE_LOG: fakeClineLogPath,
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  const clineRl = readline.createInterface({ input: clineAdapter.stdout, crlfDelay: Infinity });
-  const clinePending = new Map();
-  const clineUpdates = [];
-  const seenPermRequests = [];
-  let clineNextId = 1;
-  let nextPermDecision = "allow_once";
-  let onWaitCancelReady = null;
-
-  clineRl.on("line", (line) => {
-    const t = line.trim();
-    if (!t.startsWith("{")) return;
-    const msg = JSON.parse(t);
-    if (msg.id !== undefined && msg.method === undefined && clinePending.has(msg.id)) {
-      const p = clinePending.get(msg.id);
-      clinePending.delete(msg.id);
-      p.resolve(msg);
-      return;
-    }
-    if (msg.method === "session/update") {
-      clineUpdates.push(msg.params);
-      if (msg.params?.update?.content?.text === "echo:WAIT_CANCEL" && onWaitCancelReady) {
-        const cb = onWaitCancelReady;
-        onWaitCancelReady = null;
-        cb();
-      }
-      return;
-    }
-    if (msg.method === "session/request_permission") {
-      seenPermRequests.push(msg);
-      clineAdapter.stdin.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: msg.id,
-          result: { outcome: { outcome: "selected", optionId: nextPermDecision } },
-        }) + "\n",
-      );
-    }
-  });
-  const clineRpc = (method, params = {}) =>
-    new Promise((resolve) => {
-      const id = clineNextId++;
-      clinePending.set(id, { resolve });
-      clineAdapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
+    {
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
+          clineUpdates.push(msg.params);
+          if (msg.params?.update?.content?.text === "echo:WAIT_CANCEL" && onWaitCancelReady) {
+            const cb = onWaitCancelReady;
+            onWaitCancelReady = null;
+            cb();
+          }
+        }
+      },
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
+          seenPermRequests.push(msg);
+          clineSession.respond(msg.id, { outcome: { outcome: "selected", optionId: nextPermDecision } });
+        }
+      },
+    },
+  );
+  const clineRpc = (method, params = {}) => clineSession.rpcRaw(method, params);
 
   try {
     // Launch session in Plan mode
@@ -422,17 +399,11 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       prompt: [{ type: "text", text: "WAIT_CANCEL" }],
     });
     await waitCancelReady;
-    clineAdapter.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { sessionId: "cline_csess_001" },
-      }) + "\n",
-    );
+    clineSession.notify("session/cancel", { sessionId: "cline_csess_001" });
     const cancelledResp = await cancelPromise;
     assert.equal(cancelledResp.result?.stopReason, "cancelled");
   } finally {
-    clineAdapter.kill();
+    clineSession.close();
   }
 
   // Verify fake-CLI event log: exact args, mode ordering, zero auto_approve, cancel forwarded
@@ -547,38 +518,14 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   }
 
   const spawnInitAdapter = (extraEnv) => {
-    const proc = spawn(process.execPath, clineManifest.runtime.args, {
-      cwd: clinePluginDir,
-      env: {
-        ...process.env,
-        HOME: tmpHome,
-        USERPROFILE: tmpHome,
-        CLINE_DATA_DIR: clineDataDir,
-        CLINE_BINARY: fakeInitBin,
-        ...extraEnv,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
+    const session = startAdapterSession(clinePluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CLINE_DATA_DIR: clineDataDir,
+      CLINE_BINARY: fakeInitBin,
+      ...extraEnv,
     });
-    const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    let nextId = 1;
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      }
-    });
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-    return { proc, rpc };
+    return { proc: session.child, rpc: session.rpcRaw, close: session.close };
   };
 
   // Case 1: Two concurrent cold-start session/new requests share one initialize handshake
@@ -760,48 +707,31 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   }
 
   const prepCancelLogPath = path.join(tmpHome, "fake-cline-prep-cancel.log");
-  const prepCancelProc = spawn(process.execPath, clineManifest.runtime.args, {
-    cwd: clinePluginDir,
-    env: {
-      ...process.env,
+  let onSetModeHeld = null;
+  const prepCancelSession = startAdapterSession(
+    clinePluginDir,
+    {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       CLINE_DATA_DIR: clineDataDir,
       CLINE_BINARY: fakePrepCancelBin,
       FAKE_CLINE_LOG: prepCancelLogPath,
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  const prepCancelRl = readline.createInterface({ input: prepCancelProc.stdout, crlfDelay: Infinity });
-  const prepCancelPending = new Map();
-  let prepCancelNextId = 1;
-  let onSetModeHeld = null;
-  prepCancelRl.on("line", (line) => {
-    const t = line.trim();
-    if (!t.startsWith("{")) return;
-    const msg = JSON.parse(t);
-    if (msg.id !== undefined && msg.method === undefined && prepCancelPending.has(msg.id)) {
-      const p = prepCancelPending.get(msg.id);
-      prepCancelPending.delete(msg.id);
-      p.resolve(msg);
-      return;
-    }
-    if (
-      msg.method === "session/update" &&
-      msg.params?.update?.content?.text === "SET_MODE_HELD" &&
-      onSetModeHeld
-    ) {
-      const cb = onSetModeHeld;
-      onSetModeHeld = null;
-      cb();
-    }
-  });
-  const prepCancelRpc = (method, params = {}) =>
-    new Promise((resolve) => {
-      const id = prepCancelNextId++;
-      prepCancelPending.set(id, { resolve });
-      prepCancelProc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
+    {
+      onNotification: (msg) => {
+        if (
+          msg.method === "session/update" &&
+          msg.params?.update?.content?.text === "SET_MODE_HELD" &&
+          onSetModeHeld
+        ) {
+          const cb = onSetModeHeld;
+          onSetModeHeld = null;
+          cb();
+        }
+      },
+    },
+  );
+  const prepCancelRpc = (method, params = {}) => prepCancelSession.rpcRaw(method, params);
 
   const readPrepCancelLog = () =>
     fs
@@ -825,13 +755,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
     });
     await setModeHeld;
 
-    prepCancelProc.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { sessionId: "cline_prep_1" },
-      }) + "\n",
-    );
+    prepCancelSession.notify("session/cancel", { sessionId: "cline_prep_1" });
 
     const cancelledPromptResp = await cancelledPromptPromise;
     assert.equal(cancelledPromptResp.error, undefined);
@@ -864,7 +788,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
     assert.equal(promptEvents.length, 1, "subsequent turn after prep cancel should dispatch exactly 1 prompt");
     assert.equal(promptEvents[0].text, "next turn after prep cancel");
   } finally {
-    prepCancelProc.kill();
+    prepCancelSession.close();
   }
 
   // 5g. Hardened probe, exit diagnostics, and configurable timeout regressions

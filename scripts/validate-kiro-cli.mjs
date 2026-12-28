@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Kiro CLI V3 ACP isolated fake-CLI tests
@@ -203,60 +202,38 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   // 4f. Interactive E2E: 2-turn streaming, model selection, permission allow/deny + recovery, cancel + recovery, crash recovery
   async function runInteractiveKiroTests() {
     const pluginDir = path.join(rootDir, "plugins/kiro-cli");
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: {
-        ...process.env,
+    const updates = [];
+    const permissionRequests = [];
+    let permHandler = null;
+
+    const session = startAdapterSession(
+      pluginDir,
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         KIRO_BINARY: fakeKiroBin,
         KIRO_WORKSPACE_TRUST: "trusted",
         FAKE_KIRO_MODE: "v3",
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    const updates = [];
-    const permissionRequests = [];
-    let nextId = 1;
-    let permHandler = null;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.method === "session/update") {
-        updates.push(msg.params);
-        return;
-      }
-      if (msg.method === "session/request_permission") {
-        permissionRequests.push(msg);
-        if (permHandler) {
-          const reply = permHandler(msg);
-          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: reply }) + "\n");
-        }
-      }
-    });
-
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
+      {
+        onNotification: (msg) => {
+          if (msg.method === "session/update") {
+            updates.push(msg.params);
+          }
+        },
+        onRequest: (msg) => {
+          if (msg.method === "session/request_permission") {
+            permissionRequests.push(msg);
+            if (permHandler) {
+              const reply = permHandler(msg);
+              session.respond(msg.id, reply);
+            }
+          }
+        },
+      },
+    );
+    const rpc = (method, params = {}) => session.rpcRaw(method, params);
+    const notify = (method, params = {}) => session.notify(method, params);
 
     try {
       const initResp = await rpc("initialize", { protocolVersion: 1 });
@@ -383,7 +360,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       });
       assert.equal(respawnPrompt.result?.stopReason, "end_turn");
     } finally {
-      child.kill();
+      session.close();
     }
   }
   await runInteractiveKiroTests();
@@ -392,11 +369,11 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   // 4g. Concurrent agenthub/history for same session (coalescing & per-session serialization, zero leaked session/update)
   async function runConcurrentKiroHistoryTests() {
     const pluginDir = path.join(rootDir, "plugins/kiro-cli");
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: {
-        ...process.env,
+    const leakedUpdates = [];
+
+    const session = startAdapterSession(
+      pluginDir,
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         KIRO_BINARY: fakeKiroBin,
@@ -405,35 +382,15 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         FAKE_KIRO_LOAD_DELAY_MS: "60",
         FAKE_KIRO_SINGLE_HISTORY_ITEM: "1",
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    const leakedUpdates = [];
-    let nextId = 1;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.method === "session/update") {
-        leakedUpdates.push(msg.params);
-      }
-    });
-
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+      {
+        onNotification: (msg) => {
+          if (msg.method === "session/update") {
+            leakedUpdates.push(msg.params);
+          }
+        },
+      },
+    );
+    const rpc = (method, params = {}) => session.rpcRaw(method, params);
 
     try {
       await rpc("initialize", { protocolVersion: 1 });
@@ -460,7 +417,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       assert.equal(diffB.result.items[0].text, "delayed history item");
       assert.equal(leakedUpdates.length, 0, "No replay notifications should leak when loads serialize");
     } finally {
-      child.kill();
+      session.close();
     }
   }
   await runConcurrentKiroHistoryTests();
@@ -469,11 +426,12 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   // 4h. Concurrent session/prompt & agenthub/history mutual exclusion (both orders, cross-session concurrency, non-blocking cancel & approval)
   async function runConcurrentPromptAndHistoryTests() {
     const pluginDir = path.join(rootDir, "plugins/kiro-cli");
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: {
-        ...process.env,
+    const liveUpdates = [];
+    let permHandler = null;
+
+    const session = startAdapterSession(
+      pluginDir,
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         KIRO_BINARY: fakeKiroBin,
@@ -483,45 +441,22 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         FAKE_KIRO_LOAD_DELAY_MS: "180",
         FAKE_KIRO_HISTORY_TEXT: "PAST",
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    const liveUpdates = [];
-    let nextId = 1;
-    let permHandler = null;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.method === "session/update") {
-        liveUpdates.push(msg.params);
-        return;
-      }
-      if (msg.method === "session/request_permission" && permHandler) {
-        const reply = permHandler(msg);
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: reply }) + "\n");
-      }
-    });
-
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
+      {
+        onNotification: (msg) => {
+          if (msg.method === "session/update") {
+            liveUpdates.push(msg.params);
+          }
+        },
+        onRequest: (msg) => {
+          if (msg.method === "session/request_permission" && permHandler) {
+            const reply = permHandler(msg);
+            session.respond(msg.id, reply);
+          }
+        },
+      },
+    );
+    const rpc = (method, params = {}) => session.rpcRaw(method, params);
+    const notify = (method, params = {}) => session.notify(method, params);
 
     try {
       await rpc("initialize", { protocolVersion: 1 });
@@ -604,7 +539,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       assert.ok(liveUpdates.some((u) => u.update?._meta?.kiro?.failureReason === "cancelled"));
       assert.ok(liveUpdates.every((u) => u.update?.content?.text !== "PAST"));
     } finally {
-      child.kill();
+      session.close();
     }
   }
   await runConcurrentPromptAndHistoryTests();
@@ -613,14 +548,13 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   // 4i. Cancelling a session/prompt queued behind agenthub/history must settle as cancelled with 0 child prompt calls, and subsequent prompts must succeed
   async function runQueuedPromptCancelBehindHistoryTests() {
     const pluginDir = path.join(rootDir, "plugins/kiro-cli");
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
     const eventsLogPath = path.join(tmpHome, "fake-kiro-queued-cancel-events.ndjson");
     if (fs.existsSync(eventsLogPath)) fs.unlinkSync(eventsLogPath);
 
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: {
-        ...process.env,
+    const liveUpdates = [];
+    const session = startAdapterSession(
+      pluginDir,
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         KIRO_BINARY: fakeKiroBin,
@@ -631,35 +565,15 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         FAKE_KIRO_HISTORY_TEXT: "PAST",
         FAKE_KIRO_EVENTS_LOG: eventsLogPath,
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    const liveUpdates = [];
-    let nextId = 1;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-        return;
-      }
-      if (msg.method === "session/update") {
-        liveUpdates.push(msg.params);
-      }
-    });
-
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+      {
+        onNotification: (msg) => {
+          if (msg.method === "session/update") {
+            liveUpdates.push(msg.params);
+          }
+        },
+      },
+    );
+    const rpc = (method, params = {}) => session.rpcRaw(method, params);
 
     const readEvents = () => {
       if (!fs.existsSync(eventsLogPath)) return [];
@@ -717,7 +631,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         "Child process should receive exactly 1 session/prompt call after follow-up prompt",
       );
     } finally {
-      child.kill();
+      session.close();
     }
   }
   await runQueuedPromptCancelBehindHistoryTests();
@@ -931,39 +845,15 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
     if (fs.existsSync(stallMarker)) fs.unlinkSync(stallMarker);
 
     const pluginDir = path.join(rootDir, "plugins/kiro-cli");
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: {
-        ...process.env,
-        HOME: tmpHome,
-        USERPROFILE: tmpHome,
-        KIRO_BINARY: fakeKiroBin,
-        KIRO_REQUEST_TIMEOUT_MS: "180",
-        FAKE_KIRO_MODE: "stall_new_once",
-        FAKE_KIRO_STALL_MARKER: stallMarker,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
+    const session = startAdapterSession(pluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      KIRO_REQUEST_TIMEOUT_MS: "180",
+      FAKE_KIRO_MODE: "stall_new_once",
+      FAKE_KIRO_STALL_MARKER: stallMarker,
     });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    let nextId = 1;
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      }
-    });
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+    const rpc = (method, params = {}) => session.rpcRaw(method, params);
 
     try {
       const initResp = await rpc("initialize", { protocolVersion: 1 });
@@ -982,7 +872,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
       });
       assert.equal(followPrompt.result?.stopReason, "end_turn");
     } finally {
-      child.kill();
+      session.close();
     }
   }
   await runControlTimeoutRecoveryTest();
@@ -994,39 +884,15 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
     if (fs.existsSync(eventsLogPath)) fs.unlinkSync(eventsLogPath);
 
     const pluginDir = path.join(rootDir, "plugins/kiro-cli");
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: {
-        ...process.env,
-        HOME: tmpHome,
-        USERPROFILE: tmpHome,
-        KIRO_BINARY: fakeKiroBin,
-        KIRO_PROMPT_TIMEOUT_MS: "150",
-        FAKE_KIRO_MODE: "v3",
-        FAKE_KIRO_EVENTS_LOG: eventsLogPath,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
+    const session = startAdapterSession(pluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      KIRO_BINARY: fakeKiroBin,
+      KIRO_PROMPT_TIMEOUT_MS: "150",
+      FAKE_KIRO_MODE: "v3",
+      FAKE_KIRO_EVENTS_LOG: eventsLogPath,
     });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    let nextId = 1;
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      }
-    });
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
+    const rpc = (method, params = {}) => session.rpcRaw(method, params);
 
     try {
       await rpc("initialize", { protocolVersion: 1 });
@@ -1061,7 +927,7 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
         "Forwarded session/cancel must use the native sessionId",
       );
     } finally {
-      child.kill();
+      session.close();
     }
   }
   await runPromptTimeoutCancelForwardTest();

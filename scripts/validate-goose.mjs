@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapter, callAdapterRaw }) {
   // 8. Goose native ACP plugin isolated fake-CLI tests
@@ -398,90 +398,32 @@ rl.on("line", (line) => {
   }
 
   function startInteractiveAdapter(pluginDir, envOverrides) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: { ...process.env, ...envOverrides },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    const notifications = [];
     const incomingRequests = [];
-    const notifWaiters = [];
     const reqWaiters = [];
-    let nextId = 1;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined) {
-        const p = pending.get(msg.id);
-        if (p) {
-          pending.delete(msg.id);
-          p.resolve(msg);
-        }
-        return;
-      }
-      if (msg.id !== undefined && msg.method) {
+    const session = startAdapterSession(pluginDir, envOverrides, {
+      defaultTimeoutMs: 5000,
+      onRequest: (msg) => {
         incomingRequests.push(msg);
         while (reqWaiters.length > 0) {
           const w = reqWaiters.shift();
           w(msg);
         }
-        return;
-      }
-      if (msg.method) {
-        notifications.push(msg);
-        for (let i = notifWaiters.length - 1; i >= 0; i -= 1) {
-          if (notifWaiters[i].pred(msg)) {
-            const w = notifWaiters.splice(i, 1)[0];
-            w.resolve(msg);
-          }
-        }
-      }
+      },
     });
-
-    const rpcRaw = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = nextId++;
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`RPC timed out: ${method}`));
-        }, 5000);
-        pending.set(id, {
-          resolve: (msg) => {
-            clearTimeout(timer);
-            resolve(msg);
-          },
-        });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-
-    const rpc = async (method, params = {}) => {
-      const msg = await rpcRaw(method, params);
-      if (msg.error) throw new Error(msg.error.message);
-      return msg.result;
-    };
-
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
-
-    const respond = (id, result) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
-    };
 
     const waitNotification = (pred) =>
       new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("Timed out waiting for notification")), 4000);
-        notifWaiters.push({
-          pred,
-          resolve: (m) => {
+        let unsubscribe = () => {};
+        const timer = setTimeout(() => {
+          unsubscribe();
+          reject(new Error("Timed out waiting for notification"));
+        }, 4000);
+        unsubscribe = session.onNotification((m) => {
+          if (pred(m)) {
             clearTimeout(timer);
+            unsubscribe();
             resolve(m);
-          },
+          }
         });
       });
 
@@ -499,15 +441,16 @@ rl.on("line", (line) => {
         });
       });
 
-    const close = () => {
-      try {
-        child.kill();
-      } catch {
-        // ignore
-      }
+    return {
+      rpc: session.rpc,
+      rpcRaw: session.rpcRaw,
+      notify: session.notify,
+      respond: session.respond,
+      notifications: session.notifications,
+      waitNotification,
+      waitIncomingRequest,
+      close: session.close,
     };
-
-    return { rpc, rpcRaw, notify, respond, notifications, waitNotification, waitIncomingRequest, close };
   }
 
   const gooseDir = path.join(rootDir, "plugins/goose");

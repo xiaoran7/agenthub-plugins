@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  callAdapter as sharedCallAdapter,
+  callAdapterRaw as sharedCallAdapterRaw,
+  startAdapterSession,
+} from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. OpenHands CLI ACP plugin synthetic & fake-CLI tests (container-free)
@@ -489,11 +493,14 @@ setInterval(() => {}, 1000);
   fs.writeFileSync(fakeOhBin, fakeOhScript, { mode: 0o755 });
 
   async function runOpenHandsLiveSession(extraEnv = {}, { autoApprovePermissions = true } = {}) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(ohPluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: ohPluginDir,
-      env: {
-        ...process.env,
+    const updates = [];
+    const permRequests = [];
+    let onUpdate = null;
+    let onPerm = null;
+
+    const session = startAdapterSession(
+      ohPluginDir,
+      {
         HOME: tmpHome,
         USERPROFILE: tmpHome,
         OPENHANDS_BINARY: fakeOhBin,
@@ -501,60 +508,27 @@ setInterval(() => {}, 1000);
         FAKE_OH_PID_FILE: fakeOhPidFile,
         ...extraEnv,
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const pending = new Map();
-    const updates = [];
-    const permRequests = [];
-    let nextId = 1;
+      {
+        onNotification: (msg) => {
+          if (msg.method === "session/update") {
+            updates.push(msg.params);
+            if (onUpdate) onUpdate(msg.params);
+          }
+        },
+        onRequest: (msg) => {
+          if (msg.method === "session/request_permission") {
+            permRequests.push(msg);
+            if (onPerm) onPerm(msg);
+            if (autoApprovePermissions) {
+              session.respond(msg.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
+            }
+          }
+        },
+      },
+    );
 
-    let onUpdate = null;
-    let onPerm = null;
-
-    rl.on("line", (line) => {
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      } else if (msg.method === "session/update") {
-        updates.push(msg.params);
-        if (onUpdate) onUpdate(msg.params);
-      } else if (msg.method === "session/request_permission") {
-        permRequests.push(msg);
-        if (onPerm) onPerm(msg);
-        if (autoApprovePermissions) {
-          child.stdin.write(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { outcome: { outcome: "selected", optionId: "allow_once" } },
-            }) + "\n",
-          );
-        }
-      }
-    });
-
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
     const replyPerm = (permId, optionId = "allow_once") => {
-      child.stdin.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: permId,
-          result: { outcome: { outcome: "selected", optionId } },
-        }) + "\n",
-      );
+      session.respond(permId, { outcome: { outcome: "selected", optionId } });
     };
     const waitForPerm = (predicate) =>
       new Promise((resolve) => {
@@ -571,22 +545,17 @@ setInterval(() => {}, 1000);
         };
       });
     const rpcPromptWithImmediateCancel = (promptParams, cancelParams = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        const promptLine = JSON.stringify({
-          jsonrpc: "2.0",
-          id,
+      session.writeBatch([
+        {
+          request: true,
           method: "session/prompt",
           params: promptParams,
-        });
-        const cancelLine = JSON.stringify({
-          jsonrpc: "2.0",
+        },
+        {
           method: "session/cancel",
           params: { sessionId: promptParams.sessionId, ...cancelParams },
-        });
-        child.stdin.write(`${promptLine}\n${cancelLine}\n`);
-      });
+        },
+      ])[0];
     const waitForUpdate = (predicate) =>
       new Promise((resolve) => {
         const existing = updates.find(predicate);
@@ -602,7 +571,17 @@ setInterval(() => {}, 1000);
         };
       });
 
-    return { child, rpc, notify, replyPerm, waitForPerm, rpcPromptWithImmediateCancel, updates, permRequests, waitForUpdate };
+    return {
+      child: session.child,
+      rpc: session.rpcRaw,
+      notify: session.notify,
+      replyPerm,
+      waitForPerm,
+      rpcPromptWithImmediateCancel,
+      updates,
+      permRequests,
+      waitForUpdate,
+    };
   }
 
   // Test full two-turn session + permission + path mapping + cancel + EOF reclamation
@@ -1202,60 +1181,14 @@ if (isMain) {
   const registry = JSON.parse(fs.readFileSync(path.join(rootDir, "registry.json"), "utf8"));
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-openhands-validate-"));
 
-  function callAdapterRaw(pluginDir, envOverrides, requests) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    return new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, manifest.runtime.args, {
-        cwd: pluginDir,
-        env: { ...process.env, ...envOverrides },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      const responses = new Map();
-      let stderr = "";
-      child.stderr.on("data", (d) => {
-        stderr += d.toString("utf8");
-      });
-      const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-      rl.on("line", (line) => {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("{")) return;
-        const msg = JSON.parse(trimmed);
-        if (msg.id !== undefined) {
-          responses.set(msg.id, msg);
-          if (responses.size === requests.length) {
-            child.kill();
-          }
-        }
-      });
-      child.on("close", () => {
-        if (responses.size !== requests.length) {
-          reject(
-            new Error(
-              `Expected ${requests.length} responses from ${pluginDir}, got ${responses.size}. stderr: ${stderr}`,
-            ),
-          );
-          return;
-        }
-        resolve(requests.map((_, idx) => responses.get(idx + 1)));
-      });
-      requests.forEach(([method, params], idx) => {
-        child.stdin.write(
-          JSON.stringify({ jsonrpc: "2.0", id: idx + 1, method, params: params ?? {} }) + "\n",
-        );
-      });
-    });
-  }
-
-  async function callAdapter(pluginDir, envOverrides, requests) {
-    const raw = await callAdapterRaw(pluginDir, envOverrides, requests);
-    return raw.map((msg) => {
-      assert.equal(msg.error, undefined, `Unexpected RPC error from ${pluginDir}: ${JSON.stringify(msg.error)}`);
-      return msg.result;
-    });
-  }
-
   try {
-    await validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+    await validate({
+      rootDir,
+      registry,
+      tmpHome,
+      callAdapterRaw: sharedCallAdapterRaw,
+      callAdapter: sharedCallAdapter,
+    });
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
