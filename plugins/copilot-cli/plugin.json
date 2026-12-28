@@ -3,7 +3,7 @@
   "id": "copilot_cli",
   "name": "Copilot CLI",
   "display_name": "GitHub Copilot CLI",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "GitHub Copilot CLI ACP stdio adapter supporting launch, streaming, turn cancellation, bidirectional tool permission approvals, and authentication diagnostics",
   "author": "Tanner",
