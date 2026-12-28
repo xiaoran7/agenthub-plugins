@@ -58,6 +58,7 @@
 
 ### Fixed & Improved
 
+- **`cursor_cli` (`1.0.1`)**: Added `inspectCursorBinary` for explicit `CURSOR_AGENT_BINARY`/`CURSOR_CLI_BINARY` override diagnostics, made `agenthub/probe` fail closed on `--version` spawn errors, signals, and non-zero exits with `stdout`-only version parsing and `CURSOR_PROBE_TIMEOUT_MS` (`2500` ms, `SIGKILL`), bounded ACP control (`CURSOR_REQUEST_TIMEOUT_MS`, `30000` ms) and prompt (`CURSOR_PROMPT_TIMEOUT_MS`, `600000` ms) RPCs with 4 KiB stderr capture, `stdin` error/write guards, stalled-handshake `SIGKILL` reaping, and per-session `session/cancel` + approval cleanup, and expanded isolated fake-CLI tests in `scripts/validate-cursor-cli.mjs`.
 - **`kiro_cli` (`1.0.1`)**：校验二进制路径与版本，探测异常不回显命令输出。控制超时回收阻塞进程，退出时限时清理；提示词超时同时取消对应审批，保留后续排队轮次。覆盖超时后续用和异常诊断回归。
 - **`dsh_acp` (`1.0.1`)**：检查显式二进制路径、限时探测与控制请求，进程退出仅返回诊断分类。提示词超时取消对应会话并拒绝过期授权，隔离不同会话重用相同工具编号时的输入信息。
 - **`repomix` (`1.0.1`)**：临时输出和配置位于目标目录外，固定安全检查并隔离 Windows 与 Unix 配置目录，预检旧版迁移文件；强制清理超时进程，过滤临时路径与敏感输出，核验令牌预算及失败路径。

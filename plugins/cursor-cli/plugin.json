@@ -3,7 +3,7 @@
   "id": "cursor_cli",
   "name": "Cursor CLI",
   "display_name": "Cursor CLI",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "Cursor CLI 原生 ACP 适配插件，通过官方 cursor-agent acp stdio 服务支持工作区会话创建、恢复、流式工具状态与双向审批",
   "author": "Tanner",
