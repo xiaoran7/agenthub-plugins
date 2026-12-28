@@ -607,29 +607,6 @@ async function readMetadataFileCached(realPath, stat) {
   return { fields, hadTransientError: false };
 }
 
-async function readConversationMetadata(convDir, prefetchedFiles = null) {
-  const metaFiles = prefetchedFiles || (await listContainedMetadataFiles(convDir));
-  let cwd = null;
-  let title = null;
-  let model = null;
-  let hadTransientError = false;
-  for (const { realPath, stat } of metaFiles) {
-    const { fields, hadTransientError: fileTransient } = await readMetadataFileCached(
-      realPath,
-      stat,
-    );
-    if (fileTransient) {
-      hadTransientError = true;
-      continue;
-    }
-    if (!fields) continue;
-    if (!cwd && fields.cwd) cwd = fields.cwd;
-    if (!title && fields.title) title = fields.title;
-    if (!model && fields.model) model = fields.model;
-  }
-  return { cwd, title, model, hadTransientError };
-}
-
 async function readParsedEventCached(realPath, stat) {
   const cached = eventRecordCache.get(realPath);
   if (isSameStat(cached, stat)) {

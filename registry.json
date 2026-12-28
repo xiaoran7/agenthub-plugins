@@ -1465,8 +1465,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/openhands/support.mjs",
-          "sha256": "403e37519cfc643808844bec0db1e45f7949e37425392ab75773ae07c8bb8af4",
-          "size": 34311
+          "sha256": "4da774e7cb1f2a5f3674c9c42e8609473830d3a37c1b5ce5c522a3c74033e337",
+          "size": 33573
         }
       ]
     },
