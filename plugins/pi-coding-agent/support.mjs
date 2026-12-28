@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -8,6 +9,52 @@ const CHILD_SHUTDOWN_SIGTERM_MS = 400;
 const CHILD_SHUTDOWN_SIGKILL_MS = 400;
 const DEFAULT_PROBE_TIMEOUT_MS = 2500;
 const STDERR_CAPTURE_LIMIT = 4096;
+const TRANSCRIPT_IO_CONCURRENCY = 16;
+
+// Parsed transcript cache keyed by canonical filePath -> { mtimeMs, size, parsed }.
+const parsedSessionCache = new Map();
+// Index from nativeId -> Array<{ filePath, groupName }> for O(1) indexed lookups.
+const sessionPathIndex = new Map();
+let cachedSessionsRoot = null;
+
+async function runWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function syncSessionsRootCache(sessionsRoot) {
+  const resolvedRoot = path.resolve(sessionsRoot);
+  if (cachedSessionsRoot !== null && cachedSessionsRoot !== resolvedRoot) {
+    parsedSessionCache.clear();
+    sessionPathIndex.clear();
+  }
+  cachedSessionsRoot = resolvedRoot;
+}
+
+function indexSessionPath(nativeId, filePath, groupName) {
+  if (!isValidNativeSessionId(nativeId) || !filePath) return;
+  let candidates = sessionPathIndex.get(nativeId);
+  if (!candidates) {
+    candidates = [];
+    sessionPathIndex.set(nativeId, candidates);
+  }
+  const existing = candidates.find((c) => c.filePath === filePath);
+  if (existing) {
+    existing.groupName = groupName;
+  } else {
+    candidates.push({ filePath, groupName });
+  }
+}
 
 function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
@@ -110,16 +157,17 @@ function isContainedPath(parentDir, targetPath) {
   return targetPath.startsWith(prefix);
 }
 
-function resolveContainedFile(baseDir, candidatePath) {
+async function resolveContainedFile(baseDir, candidatePath, realBaseOverride = null) {
   const resolvedBase = path.resolve(baseDir);
   const resolvedCandidate = path.resolve(candidatePath);
   if (!isContainedPath(resolvedBase, resolvedCandidate)) return null;
   try {
-    const realBase = fs.realpathSync(resolvedBase);
-    const realCandidate = fs.realpathSync(resolvedCandidate);
+    const realBase = realBaseOverride || (await fsp.realpath(resolvedBase));
+    const realCandidate = await fsp.realpath(resolvedCandidate);
     if (!isContainedPath(realBase, realCandidate)) return null;
-    if (!fs.statSync(realCandidate).isFile()) return null;
-    return realCandidate;
+    const stat = await fsp.stat(realCandidate);
+    if (!stat.isFile()) return null;
+    return { filePath: realCandidate, stat };
   } catch {
     return null;
   }
@@ -425,57 +473,98 @@ function extractSessionIdFromFileName(fileName) {
   return isValidNativeSessionId(candidate) ? candidate : null;
 }
 
-function collectSessionFiles() {
-  const sessionsRoot = discoverPiSessionsRoot();
-  if (!fs.existsSync(sessionsRoot)) return [];
+function matchesSessionFileName(fileName, nativeId) {
+  if (extractSessionIdFromFileName(fileName) === nativeId) return true;
+  const base = path.basename(fileName, ".jsonl");
+  return base === nativeId || base.endsWith(`_${nativeId}`);
+}
+
+async function collectSessionFiles(sessionsRoot = discoverPiSessionsRoot()) {
   let rootStat;
   try {
-    rootStat = fs.statSync(sessionsRoot);
+    rootStat = await fsp.stat(sessionsRoot);
   } catch {
     return [];
   }
   if (!rootStat.isDirectory()) return [];
 
-  const results = [];
-  let entries;
+  let realBase;
   try {
-    entries = fs.readdirSync(sessionsRoot, { withFileTypes: true });
+    realBase = await fsp.realpath(path.resolve(sessionsRoot));
   } catch {
     return [];
   }
 
+  let entries;
+  try {
+    entries = await fsp.readdir(sessionsRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const rootCandidates = [];
+  const subDirs = [];
   for (const entry of entries) {
     const full = path.join(sessionsRoot, entry.name);
     if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-      const contained = resolveContainedFile(sessionsRoot, full);
-      if (contained) results.push({ filePath: contained, groupName: null });
-      continue;
-    }
-    if (entry.isDirectory()) {
-      let subEntries;
-      try {
-        subEntries = fs.readdirSync(full, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const sub of subEntries) {
-        if (!sub.name.endsWith(".jsonl")) continue;
-        const candidate = path.join(full, sub.name);
-        const contained = resolveContainedFile(sessionsRoot, candidate);
-        if (contained) {
-          results.push({ filePath: contained, groupName: entry.name });
-        }
-      }
+      rootCandidates.push({ candidatePath: full, groupName: null });
+    } else if (entry.isDirectory()) {
+      subDirs.push({ dirPath: full, groupName: entry.name });
     }
   }
-  return results;
+
+  const subDirCandidates = (
+    await runWithConcurrency(subDirs, TRANSCRIPT_IO_CONCURRENCY, async ({ dirPath, groupName }) => {
+      let subEntries;
+      try {
+        subEntries = await fsp.readdir(dirPath, { withFileTypes: true });
+      } catch {
+        return [];
+      }
+      const list = [];
+      for (const sub of subEntries) {
+        if (!sub.name.endsWith(".jsonl")) continue;
+        list.push({ candidatePath: path.join(dirPath, sub.name), groupName });
+      }
+      return list;
+    })
+  ).flat();
+
+  const allCandidates = [...rootCandidates, ...subDirCandidates];
+  const resolved = await runWithConcurrency(
+    allCandidates,
+    TRANSCRIPT_IO_CONCURRENCY,
+    async ({ candidatePath, groupName }) => {
+      const contained = await resolveContainedFile(sessionsRoot, candidatePath, realBase);
+      if (!contained) return null;
+      return { filePath: contained.filePath, stat: contained.stat, groupName };
+    },
+  );
+
+  return resolved.filter(Boolean);
 }
 
-function parseSessionFile(filePath) {
+async function parseSessionFile(filePath, stat = null) {
+  let fileStat = stat;
+  if (!fileStat) {
+    try {
+      fileStat = await fsp.stat(filePath);
+    } catch {
+      parsedSessionCache.delete(filePath);
+      return null;
+    }
+  }
+
+  const cached = parsedSessionCache.get(filePath);
+  if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+    return cached.parsed;
+  }
+
   let raw;
   try {
-    raw = fs.readFileSync(filePath, "utf8");
+    raw = await fsp.readFile(filePath, "utf8");
   } catch {
+    parsedSessionCache.delete(filePath);
     return null;
   }
 
@@ -528,7 +617,13 @@ function parseSessionFile(filePath) {
     (typeof header?.id === "string" && isValidNativeSessionId(header.id) ? header.id : null) ||
     extractSessionIdFromFileName(path.basename(filePath));
 
-  return { header, entries, branch, nativeId };
+  const parsed = { header, entries, branch, nativeId };
+  parsedSessionCache.set(filePath, {
+    mtimeMs: fileStat.mtimeMs,
+    size: fileStat.size,
+    parsed,
+  });
+  return parsed;
 }
 
 function extractTextFromContent(content) {
@@ -565,39 +660,180 @@ function formatModelKey(provider, modelId) {
   return p ? `${p}/${m}` : m;
 }
 
-function findSessionRecord(nativeId) {
+async function findSessionRecord(nativeId) {
   if (!isValidNativeSessionId(nativeId)) return null;
-  const files = collectSessionFiles();
-  let best = null;
-  for (const item of files) {
-    const parsed = parseSessionFile(item.filePath);
-    if (!parsed || parsed.nativeId !== nativeId) continue;
-    let mtimeMs = 0;
+  const sessionsRoot = discoverPiSessionsRoot();
+  syncSessionsRootCache(sessionsRoot);
+
+  const attemptedPaths = new Set();
+  const indexed = sessionPathIndex.get(nativeId);
+  if (indexed && indexed.length > 0) {
+    let realBase = null;
     try {
-      mtimeMs = Math.floor(fs.statSync(item.filePath).mtimeMs || 0);
+      realBase = await fsp.realpath(path.resolve(sessionsRoot));
     } catch {
-      // ignore
+      realBase = null;
     }
-    if (!best || mtimeMs >= best.mtimeMs) {
-      best = { ...item, parsed, mtimeMs };
+
+    if (realBase) {
+      const evaluations = await runWithConcurrency(indexed, TRANSCRIPT_IO_CONCURRENCY, async (entry) => {
+        const contained = await resolveContainedFile(sessionsRoot, entry.filePath, realBase);
+        if (!contained) {
+          parsedSessionCache.delete(entry.filePath);
+          return { entry, valid: false, transientError: false, record: null };
+        }
+        attemptedPaths.add(contained.filePath);
+        const parsed = await parseSessionFile(contained.filePath, contained.stat);
+        if (!parsed) {
+          return {
+            entry: { filePath: contained.filePath, groupName: entry.groupName },
+            valid: false,
+            transientError: true,
+            record: null,
+          };
+        }
+        if (parsed.nativeId !== nativeId) {
+          if (parsed.nativeId) {
+            indexSessionPath(parsed.nativeId, contained.filePath, entry.groupName);
+          }
+          return { entry, valid: false, transientError: false, record: null };
+        }
+        const mtimeMs = Math.floor(contained.stat.mtimeMs || 0);
+        return {
+          entry: { filePath: contained.filePath, groupName: entry.groupName },
+          valid: true,
+          transientError: false,
+          record: { filePath: contained.filePath, groupName: entry.groupName, parsed, mtimeMs },
+        };
+      });
+
+      const retained = [];
+      let best = null;
+      for (const ev of evaluations) {
+        if (!ev) continue;
+        if (ev.valid && ev.record) {
+          retained.push(ev.entry);
+          if (!best || ev.record.mtimeMs >= best.mtimeMs) {
+            best = ev.record;
+          }
+        } else if (ev.transientError) {
+          retained.push(ev.entry);
+        }
+      }
+
+      if (retained.length > 0) {
+        sessionPathIndex.set(nativeId, retained);
+      } else {
+        sessionPathIndex.delete(nativeId);
+      }
+
+      if (best) {
+        return best;
+      }
+    } else {
+      sessionPathIndex.delete(nativeId);
     }
   }
-  return best;
+
+  const files = await collectSessionFiles(sessionsRoot);
+  if (files.length === 0) return null;
+
+  const filenameMatches = [];
+  const otherFiles = [];
+  for (const item of files) {
+    if (attemptedPaths.has(item.filePath)) continue;
+    if (matchesSessionFileName(path.basename(item.filePath), nativeId)) {
+      filenameMatches.push(item);
+    } else {
+      otherFiles.push(item);
+    }
+  }
+
+  const evaluateBatch = async (batch) => {
+    const parsedItems = await runWithConcurrency(batch, TRANSCRIPT_IO_CONCURRENCY, async (item) => {
+      const parsed = await parseSessionFile(item.filePath, item.stat);
+      if (!parsed) return null;
+      const mtimeMs = Math.floor(item.stat.mtimeMs || 0);
+      return { item, parsed, mtimeMs };
+    });
+
+    let best = null;
+    const matchedEntries = [];
+    for (const entry of parsedItems) {
+      if (!entry) continue;
+      if (entry.parsed.nativeId) {
+        indexSessionPath(entry.parsed.nativeId, entry.item.filePath, entry.item.groupName);
+      }
+      if (entry.parsed.nativeId !== nativeId) continue;
+      matchedEntries.push({ filePath: entry.item.filePath, groupName: entry.item.groupName });
+      if (!best || entry.mtimeMs >= best.mtimeMs) {
+        best = {
+          filePath: entry.item.filePath,
+          groupName: entry.item.groupName,
+          parsed: entry.parsed,
+          mtimeMs: entry.mtimeMs,
+        };
+      }
+    }
+    return { best, matchedEntries };
+  };
+
+  if (filenameMatches.length > 0) {
+    const { best, matchedEntries } = await evaluateBatch(filenameMatches);
+    if (best) {
+      sessionPathIndex.set(nativeId, matchedEntries);
+      return best;
+    }
+  }
+
+  if (otherFiles.length > 0) {
+    const { best, matchedEntries } = await evaluateBatch(otherFiles);
+    if (best) {
+      sessionPathIndex.set(nativeId, matchedEntries);
+      return best;
+    }
+  }
+
+  return null;
 }
 
-function discoverSessions() {
-  const files = collectSessionFiles();
-  const seen = new Map();
+async function discoverSessions() {
+  const sessionsRoot = discoverPiSessionsRoot();
+  syncSessionsRootCache(sessionsRoot);
 
+  const files = await collectSessionFiles(sessionsRoot);
+  if (files.length === 0) {
+    parsedSessionCache.clear();
+    sessionPathIndex.clear();
+    return [];
+  }
+
+  const seenPaths = new Set();
   for (const item of files) {
-    const parsed = parseSessionFile(item.filePath);
-    if (!parsed || !parsed.nativeId) continue;
+    seenPaths.add(item.filePath);
+  }
 
-    let fileMtimeMs = 0;
-    try {
-      fileMtimeMs = Math.floor(fs.statSync(item.filePath).mtimeMs || 0);
-    } catch {
-      // ignore
+  const scanned = await runWithConcurrency(files, TRANSCRIPT_IO_CONCURRENCY, async (item) => {
+    const parsed = await parseSessionFile(item.filePath, item.stat);
+    if (!parsed || !parsed.nativeId) return null;
+    const fileMtimeMs = Math.floor(item.stat.mtimeMs || 0);
+    return { item, parsed, fileMtimeMs };
+  });
+
+  const seen = new Map();
+  const discoveredIndex = new Map();
+
+  for (const scannedEntry of scanned) {
+    if (!scannedEntry) continue;
+    const { item, parsed, fileMtimeMs } = scannedEntry;
+
+    let candidates = discoveredIndex.get(parsed.nativeId);
+    if (!candidates) {
+      candidates = [];
+      discoveredIndex.set(parsed.nativeId, candidates);
+    }
+    if (!candidates.some((c) => c.filePath === item.filePath)) {
+      candidates.push({ filePath: item.filePath, groupName: item.groupName });
     }
 
     const cwd =
@@ -675,15 +911,26 @@ function discoverSessions() {
     }
   }
 
+  for (const cachedPath of parsedSessionCache.keys()) {
+    if (!seenPaths.has(cachedPath)) {
+      parsedSessionCache.delete(cachedPath);
+    }
+  }
+
+  sessionPathIndex.clear();
+  for (const [nativeId, candidates] of discoveredIndex.entries()) {
+    sessionPathIndex.set(nativeId, candidates);
+  }
+
   return Array.from(seen.values())
     .sort((a, b) => (b.last_activity_at_ms || 0) - (a.last_activity_at_ms || 0))
     .slice(0, 200);
 }
 
-function loadHistory(sessionId) {
+async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
   if (!isValidNativeSessionId(nativeId)) return [];
-  const found = findSessionRecord(nativeId);
+  const found = await findSessionRecord(nativeId);
   if (!found) return [];
 
   const items = [];

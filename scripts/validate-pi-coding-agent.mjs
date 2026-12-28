@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { callAdapter as sharedCallAdapter, callAdapterRaw as sharedCallAdapterRaw } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Pi Coding Agent isolated fake-CLI & offline JSONL v3 fixture suite
@@ -1177,5 +1181,278 @@ process.stdin.on("data", (chunk) => {
   } finally {
     await stalled.closeGracefully();
   }
+
+  // 4h. Async session scanning, (mtimeMs, size) transcript cache, nativeId index,
+  //     header-ID mismatch fallback, duplicate mtime selection, moved/deleted eviction,
+  //     transient read-error recovery, and symlink escape rejection
+  const {
+    discoverSessions: piDiscoverSessions,
+    findSessionRecord: piFindSessionRecord,
+    loadHistory: piLoadHistory,
+  } = await import(pathToFileURL(path.join(rootDir, "plugins/pi-coding-agent/support.mjs")).href);
+
+  const cacheTestRoot = path.join(tmpHome, "pi-async-cache-suite");
+  const sessionsRootA = path.join(cacheTestRoot, "sessions-a");
+  const sessionsRootB = path.join(cacheTestRoot, "sessions-b");
+  const sessionsEmpty = path.join(cacheTestRoot, "sessions-empty");
+  const outsideCacheDir = path.join(cacheTestRoot, "outside");
+  const groupA = path.join(sessionsRootA, "--tmp-proj-a--");
+  const groupB = path.join(sessionsRootA, "--tmp-proj-b--");
+  fs.mkdirSync(groupA, { recursive: true });
+  fs.mkdirSync(groupB, { recursive: true });
+  fs.mkdirSync(sessionsRootB, { recursive: true });
+  fs.mkdirSync(sessionsEmpty, { recursive: true });
+  fs.mkdirSync(outsideCacheDir, { recursive: true });
+
+  const makePiTranscript = ({ id, cwd = "/tmp/proj-a", title, userText, ts = "2026-12-26T12:00:00.000Z" }) => {
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id, timestamp: ts, cwd }),
+      JSON.stringify({
+        type: "message",
+        id: "m1",
+        parentId: null,
+        timestamp: ts,
+        message: { role: "user", content: [{ type: "text", text: userText }] },
+      }),
+    ];
+    if (title) {
+      lines.push(
+        JSON.stringify({
+          type: "session_info",
+          id: "m2",
+          parentId: "m1",
+          timestamp: ts,
+          name: title,
+        }),
+      );
+    }
+    return lines.join("\n") + "\n";
+  };
+
+  const fastFile = path.join(groupA, "2026-12-26T12-00-00-000Z_s_fast_1.jsonl");
+  const otherFile = path.join(groupA, "2026-12-26T12-00-01-000Z_s_other_1.jsonl");
+  const mismatchFile = path.join(groupA, "2026-12-26T12-00-02-000Z_unrelated_name.jsonl");
+  const dupOlderFile = path.join(groupA, "2026-12-26T12-00-03-000Z_s_dup_1.jsonl");
+  const dupNewerFile = path.join(groupB, "2026-12-26T12-00-04-000Z_s_dup_1.jsonl");
+  const rootBFile = path.join(sessionsRootB, "2026-12-26T12-00-05-000Z_s_root_b.jsonl");
+
+  fs.writeFileSync(fastFile, makePiTranscript({ id: "s_fast_1", title: "Fast v1", userText: "fast msg v1" }));
+  fs.writeFileSync(otherFile, makePiTranscript({ id: "s_other_1", title: "Other", userText: "other msg" }));
+  fs.writeFileSync(
+    mismatchFile,
+    makePiTranscript({ id: "s_header_mismatch", title: "Header Mismatch", userText: "mismatch msg" }),
+  );
+  fs.writeFileSync(dupOlderFile, makePiTranscript({ id: "s_dup_1", title: "Dup Older", userText: "dup older" }));
+  fs.writeFileSync(dupNewerFile, makePiTranscript({ id: "s_dup_1", title: "Dup Newer", userText: "dup newer" }));
+  const tOld = new Date("2026-12-26T12:00:10.000Z");
+  const tNew = new Date("2026-12-26T12:00:20.000Z");
+  fs.utimesSync(dupOlderFile, tOld, tOld);
+  fs.utimesSync(dupNewerFile, tNew, tNew);
+  fs.writeFileSync(rootBFile, makePiTranscript({ id: "s_root_b", cwd: "/tmp/proj-root-b", title: "Root B", userText: "root b msg" }));
+
+  const realFastFile = fs.realpathSync(fastFile);
+  const realOtherFile = fs.realpathSync(otherFile);
+  const realMismatchFile = fs.realpathSync(mismatchFile);
+  const realDupOlderFile = fs.realpathSync(dupOlderFile);
+  const realDupNewerFile = fs.realpathSync(dupNewerFile);
+
+  const prevSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
+  const origReadFile = fsp.readFile;
+  const readCounts = new Map();
+  const failReadOnce = new Set();
+
+  try {
+    fsp.readFile = async function instrumentedReadFile(filePath, ...rest) {
+      const key = String(filePath);
+      readCounts.set(key, (readCounts.get(key) || 0) + 1);
+      if (failReadOnce.has(key)) {
+        failReadOnce.delete(key);
+        const err = new Error("Simulated transient EIO");
+        err.code = "EIO";
+        throw err;
+      }
+      return origReadFile.call(this, filePath, ...rest);
+    };
+
+    // 1) Warm discoverSessions hits (mtimeMs, size) cache; transcript update invalidates cache
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionsRootA;
+    readCounts.clear();
+    const discCold = await piDiscoverSessions();
+    assert.ok(discCold.some((s) => s.id === "pi_agent_s_fast_1" && s.title === "Fast v1"));
+    assert.equal(readCounts.get(realFastFile), 1);
+
+    const discWarm = await piDiscoverSessions();
+    assert.ok(discWarm.some((s) => s.id === "pi_agent_s_fast_1" && s.title === "Fast v1"));
+    assert.equal(readCounts.get(realFastFile), 1, "Warm discoverSessions should hit parsed transcript cache");
+
+    // Update transcript file content + mtime -> must invalidate cache
+    fs.writeFileSync(
+      fastFile,
+      makePiTranscript({
+        id: "s_fast_1",
+        title: "Fast v2 updated",
+        userText: "fast msg v2 updated",
+        ts: "2026-12-26T12:05:00.000Z",
+      }),
+    );
+    const tUpdated = new Date("2026-12-26T12:05:00.000Z");
+    fs.utimesSync(fastFile, tUpdated, tUpdated);
+    const discAfterUpdate = await piDiscoverSessions();
+    assert.ok(
+      discAfterUpdate.some((s) => s.id === "pi_agent_s_fast_1" && s.title === "Fast v2 updated"),
+      "Updated transcript should invalidate cache",
+    );
+    assert.equal(readCounts.get(realFastFile), 2);
+    const fastHistUpdated = await piLoadHistory("pi_agent_s_fast_1");
+    assert.deepEqual(fastHistUpdated, [{ id: "pi_hist_1", type: "userMessage", text: "fast msg v2 updated" }]);
+    assert.equal(readCounts.get(realFastFile), 2, "Indexed loadHistory should reuse cached parsed transcript");
+
+    // 2) Duplicate nativeId selects newest mtimeMs, and reflects mtime updates
+    const dupFound1 = await piFindSessionRecord("s_dup_1");
+    assert.equal(dupFound1?.filePath, realDupNewerFile);
+    const dupHist1 = await piLoadHistory("pi_agent_s_dup_1");
+    assert.equal(dupHist1[0]?.text, "dup newer");
+
+    const tNewest = new Date("2026-12-26T12:10:00.000Z");
+    fs.utimesSync(dupOlderFile, tNewest, tNewest);
+    const dupFound2 = await piFindSessionRecord("s_dup_1");
+    assert.equal(dupFound2?.filePath, realDupOlderFile, "Duplicate nativeId should pick newest mtimeMs");
+
+    // 3) Cold filename fast path reads only matching filename, not unrelated transcripts
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionsEmpty;
+    assert.deepEqual(await piDiscoverSessions(), []);
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionsRootA;
+    readCounts.clear();
+    const fastColdFound = await piFindSessionRecord("s_fast_1");
+    assert.equal(fastColdFound?.filePath, realFastFile);
+    assert.equal(readCounts.get(realFastFile), 1);
+    assert.equal(readCounts.get(realOtherFile) || 0, 0, "Filename fast path must avoid reading unrelated files");
+
+    // 4) Header-ID mismatch fallback scan finds file and indexes it for subsequent lookups
+    const mismatchFound = await piFindSessionRecord("s_header_mismatch");
+    assert.equal(mismatchFound?.filePath, realMismatchFile);
+    const mismatchHist = await piLoadHistory("pi_agent_s_header_mismatch");
+    assert.equal(mismatchHist[0]?.text, "mismatch msg");
+    readCounts.clear();
+    const mismatchIndexed = await piFindSessionRecord("s_header_mismatch");
+    assert.equal(mismatchIndexed?.filePath, realMismatchFile);
+    assert.equal(readCounts.get(realOtherFile) || 0, 0, "Indexed mismatch lookup must not re-read unrelated files");
+
+    // 5) Moved file eviction + deleted file pruning + PI_CODING_AGENT_SESSION_DIR switch eviction
+    const movedFile = path.join(groupB, "2026-12-26T12-00-00-000Z_s_fast_1.jsonl");
+    fs.renameSync(fastFile, movedFile);
+    const realMovedFile = fs.realpathSync(movedFile);
+    const movedFound = await piFindSessionRecord("s_fast_1");
+    assert.equal(movedFound?.filePath, realMovedFile, "Moved file should evict stale index path and resolve new path");
+
+    fs.unlinkSync(movedFile);
+    const discAfterDelete = await piDiscoverSessions();
+    assert.ok(!discAfterDelete.some((s) => s.id === "pi_agent_s_fast_1"), "Deleted file must be pruned from discover");
+    assert.equal(await piFindSessionRecord("s_fast_1"), null, "Deleted file must not be returned by findSessionRecord");
+
+    // Switching PI_CODING_AGENT_SESSION_DIR must evict entries from previous root
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionsRootB;
+    assert.equal(
+      await piFindSessionRecord("s_header_mismatch"),
+      null,
+      "Switching PI_CODING_AGENT_SESSION_DIR must evict stale index entries from old root",
+    );
+    const rootBFound = await piFindSessionRecord("s_root_b");
+    assert.equal(rootBFound?.parsed?.nativeId, "s_root_b");
+
+    // 6) Transient read-error recovery (must never cache null on EIO)
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionsEmpty;
+    assert.deepEqual(await piDiscoverSessions(), []);
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionsRootA;
+    readCounts.clear();
+    failReadOnce.add(realOtherFile);
+
+    const discEio = await piDiscoverSessions();
+    assert.ok(!discEio.some((s) => s.id === "pi_agent_s_other_1"));
+    assert.equal(readCounts.get(realOtherFile), 1);
+
+    const discRecovered = await piDiscoverSessions();
+    assert.ok(discRecovered.some((s) => s.id === "pi_agent_s_other_1" && s.title === "Other"));
+    assert.equal(readCounts.get(realOtherFile), 2, "Transient read error during discoverSessions must retry");
+
+    // Indexed lookup transient EIO recovery after file change
+    fs.writeFileSync(
+      otherFile,
+      makePiTranscript({ id: "s_other_1", title: "Other v2", userText: "other recovered msg" }),
+    );
+    const tOtherNew = new Date("2026-12-26T12:15:00.000Z");
+    fs.utimesSync(otherFile, tOtherNew, tOtherNew);
+    readCounts.clear();
+    failReadOnce.add(realOtherFile);
+
+    const histEio = await piLoadHistory("pi_agent_s_other_1");
+    assert.deepEqual(histEio, []);
+    assert.equal(readCounts.get(realOtherFile), 1);
+
+    const histRecovered = await piLoadHistory("pi_agent_s_other_1");
+    assert.deepEqual(histRecovered, [{ id: "pi_hist_1", type: "userMessage", text: "other recovered msg" }]);
+    assert.equal(readCounts.get(realOtherFile), 2, "Transient read error during indexed loadHistory must retry");
+
+    // 7) Symlink escape rejection (both cold and replacing a previously indexed file)
+    const outsideSecretFile = path.join(outsideCacheDir, "2026-12-26T12-00-00-000Z_s_sym_cache.jsonl");
+    fs.writeFileSync(
+      outsideSecretFile,
+      makePiTranscript({ id: "s_sym_cache", cwd: "/canary/outside", title: "Secret", userText: "SYMLINK_SECRET" }),
+    );
+    const symEscapePath = path.join(groupA, "2026-12-26T12-00-00-000Z_s_sym_cache.jsonl");
+    let createdSym = false;
+    try {
+      fs.symlinkSync(outsideSecretFile, symEscapePath, "file");
+      createdSym = true;
+    } catch {
+      // Symlinks may require elevated privileges on Windows
+    }
+    if (createdSym) {
+      const discSym = await piDiscoverSessions();
+      assert.ok(!discSym.some((s) => s.id === "pi_agent_s_sym_cache"), "Escaping symlink must not be discovered");
+      assert.equal(await piFindSessionRecord("s_sym_cache"), null, "Escaping symlink must not be found");
+      assert.deepEqual(await piLoadHistory("pi_agent_s_sym_cache"), []);
+
+      // Replace an already-indexed real file with an escaping symlink -> must be rejected & evicted
+      fs.unlinkSync(otherFile);
+      fs.symlinkSync(outsideSecretFile, otherFile, "file");
+      assert.equal(
+        await piFindSessionRecord("s_other_1"),
+        null,
+        "Previously indexed file replaced by escaping symlink must be rejected",
+      );
+      assert.deepEqual(await piLoadHistory("pi_agent_s_other_1"), []);
+    }
+  } finally {
+    fsp.readFile = origReadFile;
+    if (prevSessionDir === undefined) {
+      delete process.env.PI_CODING_AGENT_SESSION_DIR;
+    } else {
+      process.env.PI_CODING_AGENT_SESSION_DIR = prevSessionDir;
+    }
+  }
+
   console.log("PASS: pi_coding_agent ACP plugin fixture test");
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+
+if (isMain) {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const registry = JSON.parse(fs.readFileSync(path.join(rootDir, "registry.json"), "utf8"));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-pi-coding-agent-validate-"));
+
+  try {
+    await validate({
+      rootDir,
+      registry,
+      tmpHome,
+      callAdapterRaw: sharedCallAdapterRaw,
+      callAdapter: sharedCallAdapter,
+    });
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 }
