@@ -231,10 +231,37 @@ function extractRequestedMode(params) {
   return null;
 }
 
-function discoverClineBinary() {
+function isRegularFile(filePath) {
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function inspectClineBinary() {
   const override = (process.env.CLINE_BINARY || "").trim();
   if (override) {
-    return fs.existsSync(override) && fs.statSync(override).isFile() ? override : null;
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `CLINE_BINARY points to a path that does not exist: ${override}. Update or unset CLINE_BINARY to use default Cline CLI discovery.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `CLINE_BINARY must point to a file, not a directory: ${override}. Update or unset CLINE_BINARY to use default Cline CLI discovery.`,
+        };
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `CLINE_BINARY cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset CLINE_BINARY and try again.`,
+      };
+    }
   }
   const home = homeDir();
   const candidates = [
@@ -253,17 +280,25 @@ function discoverClineBinary() {
     );
   }
   for (const c of candidates) {
-    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    if (isRegularFile(c)) return { binary: c, error: null };
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `cline${ext}`);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      if (isRegularFile(full)) return { binary: full, error: null };
     }
   }
-  return null;
+  return {
+    binary: null,
+    error:
+      "cline CLI not found in CLINE_BINARY, ~/.local/bin, npm global dir, or PATH. Install standalone Cline CLI (npm install -g cline) or set CLINE_BINARY to its executable path.",
+  };
+}
+
+function discoverClineBinary() {
+  return inspectClineBinary().binary;
 }
 
 function readJsonSafe(filePath) {
@@ -741,4 +776,4 @@ function unregisterPromptTurn(nativeId, turn) {
   }
 }
 
-export { toPrefixedId, toNativeId, isAutoApproveConfigId, sanitizeConfigOptions, sanitizeOutgoingParams, extractRequestedMode, discoverClineBinary, discoverSessions, loadHistory, listModels, pendingPromptTurns, registerPromptTurn, unregisterPromptTurn };
+export { toPrefixedId, toNativeId, isAutoApproveConfigId, sanitizeConfigOptions, sanitizeOutgoingParams, extractRequestedMode, inspectClineBinary, discoverClineBinary, discoverSessions, loadHistory, listModels, pendingPromptTurns, registerPromptTurn, unregisterPromptTurn };

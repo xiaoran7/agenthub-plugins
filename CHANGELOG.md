@@ -4,6 +4,7 @@
 
 ### Added & Changed
 
+- `cline_cli`: cap probe and RPC timeouts, force-stop probes and stalled control processes even when they ignore SIGTERM, and retry with a fresh process. Bound stderr diagnostics to 4 KiB and report categories, not raw stderr. A prompt timeout sends a native-session cancellation request.
 - Share Runner manifest checks across the registry, adapter contract and auditor. Reject unsafe environment overrides, malformed arguments and unknown v1 capabilities. Tools and gateways must explicitly disable launch and resume.
 - `magpie`: compile override prices once per JSONL or row batch. Exact model keys precede wildcards, and edits to a plain price table take effect on the next batch.
 - Validate all published manifest capabilities against the six Runner v1 keys. Keep adapter-specific features in RPC negotiation. Run each new adapter's isolated fixtures from the existing validation entry point.

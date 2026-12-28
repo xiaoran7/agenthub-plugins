@@ -276,8 +276,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/cline-cli/adapter.mjs",
-          "sha256": "4d963d38c898113ef3a301f2938a826b9afca64fd3e98fb8965fc5458600d279",
-          "size": 15578
+          "sha256": "9495967ab2221e0ef520d82db73df34947b8e1dca4333373060a2b5914c52a92",
+          "size": 24863
         },
         {
           "path": "icon.svg",
@@ -294,8 +294,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/cline-cli/support.mjs",
-          "sha256": "35d97b4fb16f24d7c92db235ee24abb46c7a2933dddf2291c5202513540789be",
-          "size": 23567
+          "sha256": "32bb7296e31118c7dbef6e6b633a9a7cb3ca1546218e6a0b2c2c29eefe2f83ba",
+          "size": 24720
         }
       ]
     },
