@@ -361,7 +361,7 @@
       "id": "cursor_cli",
       "name": "Cursor CLI",
       "display_name": "Cursor CLI",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Cursor CLI 原生 ACP 适配插件，通过官方 cursor-agent acp stdio 服务支持工作区会话创建、恢复、流式工具状态与双向审批",
       "author": "Tanner",
@@ -398,8 +398,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/cursor-cli/adapter.mjs",
-          "sha256": "a5542f33978b179611c757cd5030769af833cc345151e8664834748e2f130c6d",
-          "size": 20100
+          "sha256": "09f75becd3ddb9497cc01aa59e2eaf8fe22d051a87b549be046037a9a96c9b35",
+          "size": 30145
         },
         {
           "path": "icon.svg",
@@ -410,7 +410,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/cursor-cli/plugin.json",
-          "sha256": "1dc298f5bad84610e9e395d55e7406562e830069004e9f8608e97a95c2f86a3e",
+          "sha256": "e986e4252b4ead2ee8f9509f719deadadf4f4471821e14816fbdbd3711cef22a",
           "size": 937
         }
       ]
