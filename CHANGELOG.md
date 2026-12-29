@@ -66,6 +66,7 @@
 
 ### Fixed & Improved
 
+- **插件文档与探测错误标准化**：为 `ccusage`、`gemini-cli`、`grok-build`、`opencode`、`zcode` 补齐 `README.md`（不计入 `registry.json` 打包文件清单）；统一 `magpie`、`cc-switch`、`ccusage`、`kiro-cli`、`openclaw`、`dsh-acp`、`mistral-vibe`、`pi-coding-agent` 的英文可操作 `agenthub/probe` 报错提示；在 `scripts/check-plugin-manifests.mjs`（含 `--self-test`）与 `scripts/test-adapter-contract.mjs` 中强制校验非空 `README.md` 与英文可操作探测诊断。
 - **`qoder_cli` (`1.0.1`)**：离线版本只认 Qoder 包，探测与退出诊断不回显私有输出。校验 ACP v1，控制超时后重建进程，提示词超时取消对应会话，结束后丢弃过期审批。
 - **`openclaw` (`1.0.1`)**：探测失败不返回命令路径，版本字段不回显诊断。校验 ACP v1；控制请求超时、握手不兼容或关闭时回收子进程。提示词超时仅取消对应会话，丢弃过期审批。补并发恢复、超时与脱敏回归。
 - **`copilot_cli` (`1.0.1`)**：检查命令路径及 ACP 版本，拒绝不兼容的初始化；探测回收子进程后再返回，避免泄露版本、登录与探测错误中的私有数据。补齐超时、重试、审批清理与协议回归。

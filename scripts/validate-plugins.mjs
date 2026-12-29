@@ -1740,8 +1740,12 @@ try {
     ]);
     assert.equal(uncProbe.available, false);
     assert.equal(uncProbe.code, "not_configured");
+    assert.match(uncProbe.error || "", /MAGPIE_BASE_URL/);
+    assert.match(uncProbe.error || "", /MAGPIE_ENDPOINT/);
     assert.deepEqual(uncModels.models, []);
     assert.equal(uncModels.code, "not_configured");
+    assert.match(uncModels.error || "", /MAGPIE_BASE_URL/);
+    assert.match(uncModels.error || "", /MAGPIE_ENDPOINT/);
     assert.equal(primaryHits, 0, "Unconfigured plugin must issue zero outbound HTTP requests");
 
     // 5b. Happy-path initialize, probe, models (capability tiering + route metadata), and session rejection

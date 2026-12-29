@@ -396,7 +396,8 @@ export function createRpcHandlers(config, client) {
         available: false,
         binary_path: null,
         version: PLUGIN_VERSION,
-        error: "Magpie gateway endpoint is not configured",
+        error:
+          "Magpie gateway endpoint is not configured. Set MAGPIE_BASE_URL or MAGPIE_ENDPOINT to a valid gateway URL.",
         code: "not_configured",
         route,
       };
@@ -450,7 +451,8 @@ export function createRpcHandlers(config, client) {
     if (!config.configured || !config.modelsUrl) {
       return {
         models: [],
-        error: "Magpie gateway endpoint is not configured",
+        error:
+          "Magpie gateway endpoint is not configured. Set MAGPIE_BASE_URL or MAGPIE_ENDPOINT to a valid gateway URL.",
         code: "not_configured",
         route,
       };

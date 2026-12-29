@@ -41,6 +41,9 @@ export default async function validate({ rootDir, tmpHome, callAdapter }) {
   assert.equal(vMissingProbe.binary_path, null);
   assert.equal(vMissingProbe.version, null);
   assert.ok(typeof vMissingProbe.error === "string" && vMissingProbe.error.length > 0);
+  assert.doesNotMatch(vMissingProbe.error, /\p{Script=Han}/u);
+  assert.match(vMissingProbe.error, /uv tool install mistral-vibe/);
+  assert.match(vMissingProbe.error, /VIBE_ACP_BIN/);
   assert.equal(vFallbackModels.models[0].id, "mistral-large-4-0");
 
   // 4b. Local session discovery, history, config.toml, path traversal & symlink escape tests

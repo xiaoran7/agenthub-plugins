@@ -101,8 +101,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/cc-switch/adapter.mjs",
-          "sha256": "d99b07ba3c160bc17dd69828f557010a7b39e5daef093347d903c18e5d1d03b1",
-          "size": 30946
+          "sha256": "28b86259af235181b28c9ad251f91a890f602a16dc0ded25695590d9ab54d5a1",
+          "size": 31174
         },
         {
           "path": "icon.svg",
@@ -220,8 +220,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/ccusage/adapter.mjs",
-          "sha256": "418e14c5475f73efcfe563b88b3f8f9118dde70ef6640bc6e6f240ffe40c9fee",
-          "size": 29566
+          "sha256": "20a29923b4cf42f86b0633a3ced8687a909ba7d45de88024274f8625337ac4f1",
+          "size": 29659
         },
         {
           "path": "icon.svg",
@@ -455,8 +455,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/dsh-acp/adapter.mjs",
-          "sha256": "2c825302e52251e423beae7e4a8bcb67ce9df3d0272ee38eb0cb5dfcb0c5604b",
-          "size": 42060
+          "sha256": "2aa06e727575b2fc87866c4c08d720ce01cfe20f7c566e6d7a442b51d70c2c52",
+          "size": 42153
         },
         {
           "path": "icon.svg",
@@ -1082,8 +1082,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/kiro-cli/support.mjs",
-          "sha256": "3169c169dbb6ac6711646936e41c7d3386d19b4c1685a949da1a8e0bd447e993",
-          "size": 16325
+          "sha256": "2a6e8d7f6f03859e206de7ae5d379e92c71664ef7b94d12c9ce14f1e8531d230",
+          "size": 16419
         }
       ]
     },
@@ -1127,8 +1127,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/magpie/adapter.mjs",
-          "sha256": "a286ac1d334bc0501ef4d1793af67ac308b8c72468a4f96e9625ccf9f99cc3f1",
-          "size": 16081
+          "sha256": "dfb7c78bb4f31d48aae18202a02db376aa450d1960e425913ff8f89c1846766e",
+          "size": 16229
         },
         {
           "path": "http-client.mjs",
@@ -1290,8 +1290,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/mistral-vibe/support.mjs",
-          "sha256": "88126a7d5b929008e0331a4bba262bfaa95b71fa300ed9067d88a5098cbcb9cd",
-          "size": 20202
+          "sha256": "4958bd26742566d8ac2077e4988c7699ef11b6bc3ffb45b5667ba13acad1df71",
+          "size": 20330
         }
       ]
     },
@@ -1334,8 +1334,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/openclaw/adapter.mjs",
-          "sha256": "80980ae825b183196d60a7a0447d7add2be878af637e263a95835d50a9bec27c",
-          "size": 25819
+          "sha256": "f5ed7926dc825ede87d3272f31dba886f3b14724ec90dc7b1b25d6115755c4d3",
+          "size": 25929
         },
         {
           "path": "icon.svg",
@@ -1511,8 +1511,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/pi-coding-agent/adapter.mjs",
-          "sha256": "b076b8d82f993fc396c2c048a0e01062c95a6c671ed8cdb645f24f0812e2c260",
-          "size": 30350
+          "sha256": "bad00b09474f1c89243fc035f27b7baef8d4b36fe0fb17d1953c1b4e71788eda",
+          "size": 30560
         },
         {
           "path": "icon.svg",
@@ -1529,8 +1529,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/pi-coding-agent/support.mjs",
-          "sha256": "326484d0d70f9e9cd07172b491c16d5fa94df3c0e1fa2d8e94d9cba1d7da92a4",
-          "size": 38423
+          "sha256": "04e33868d037745a47b58a1e4a1f1ebfc8e568820ae0e94ec417762531e02520",
+          "size": 38535
         }
       ]
     },

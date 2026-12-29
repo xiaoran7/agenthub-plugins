@@ -39,6 +39,8 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.equal(ccMissInit.capabilities.resume, false);
   assert.equal(ccMissProbe.available, false);
   assert.equal(ccMissProbe.binary_path, null);
+  assert.match(ccMissProbe.error || "", /~\/\.cc-switch/);
+  assert.match(ccMissProbe.error || "", /CC_SWITCH_CONFIG_DIR/);
   assert.deepEqual(ccMissDisc.sessions, []);
   assert.deepEqual(ccMissHist.items, []);
 

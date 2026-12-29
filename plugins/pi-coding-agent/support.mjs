@@ -319,7 +319,8 @@ function inspectPiBinary() {
   }
   return {
     binary: null,
-    error: "pi CLI 未在 PATH 或 ~/.local/bin 中找到，请先安装 earendil-works/pi 或设置 PI_BINARY",
+    error:
+      "pi CLI not found in PATH or ~/.local/bin. Install earendil-works/pi (https://github.com/earendil-works/pi) or set PI_BINARY to its executable path.",
   };
 }
 
@@ -366,7 +367,8 @@ function probePiBinary(binary) {
       available: false,
       binary_path: null,
       version: null,
-      error: "pi CLI 未在 PATH 或 ~/.local/bin 中找到，请先安装 earendil-works/pi 或设置 PI_BINARY",
+      error:
+        "pi CLI not found in PATH or ~/.local/bin. Install earendil-works/pi (https://github.com/earendil-works/pi) or set PI_BINARY to its executable path.",
     };
   }
   const probeTimeoutMs = resolveTimeoutMs("PI_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);

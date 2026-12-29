@@ -167,7 +167,8 @@ function inspectVibeBinary(env = process.env, platform = process.platform) {
   }
   return {
     binary: null,
-    error: "vibe-acp 未在 VIBE_ACP_BIN、PATH、~/.local/bin 或 ~/.vibe/bin 中找到",
+    error:
+      "vibe-acp binary not found in VIBE_ACP_BIN, PATH, ~/.local/bin, or ~/.vibe/bin. Install with 'uv tool install mistral-vibe' (or 'pip install mistral-vibe') or set VIBE_ACP_BIN to its executable path.",
   };
 }
 

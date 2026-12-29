@@ -17,6 +17,7 @@ import {
   isForbiddenNodeArg,
   isForbiddenRuntimeEnvKey,
   isReservedNativeAgent,
+  validateProbeUnavailableError,
 } from "./registry-contract.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -133,6 +134,91 @@ function scanPluginDirFiles(pluginDir, displayDir, errors) {
 
   walk(pluginDir, "");
   return { realPluginDir, regularFiles: regularFiles.sort() };
+}
+
+function checkPluginReadme(pluginDir, displayDir, realPluginDir, errors) {
+  const readmeDisplay = `${displayDir}/README.md`;
+  const readmePath = path.join(pluginDir, "README.md");
+  let lstat;
+  try {
+    lstat = fs.lstatSync(readmePath);
+  } catch {
+    addError(
+      errors,
+      readmeDisplay,
+      "<file>",
+      "Missing plugin README.md documentation",
+      "Add a non-empty README.md covering setup, environment variables, and verification status",
+    );
+    return;
+  }
+  if (realPluginDir) {
+    let realTarget;
+    try {
+      realTarget = fs.realpathSync(readmePath);
+    } catch {
+      addError(
+        errors,
+        readmeDisplay,
+        "<file>",
+        "README.md is a broken symlink",
+        "Replace README.md with a regular UTF-8 Markdown file inside the plugin directory",
+      );
+      return;
+    }
+    if (!isInsideDir(realPluginDir, realTarget)) {
+      addError(
+        errors,
+        readmeDisplay,
+        "<file>",
+        "README.md resolves outside the plugin directory",
+        "Keep README.md as a regular file inside the plugin directory",
+      );
+      return;
+    }
+    if (!fs.statSync(realTarget).isFile()) {
+      addError(
+        errors,
+        readmeDisplay,
+        "<file>",
+        "README.md is not a regular file",
+        "Replace README.md with a non-empty regular Markdown file",
+      );
+      return;
+    }
+  } else if (!lstat.isFile()) {
+    addError(
+      errors,
+      readmeDisplay,
+      "<file>",
+      "README.md is not a regular file",
+      "Replace README.md with a non-empty regular Markdown file",
+    );
+    return;
+  }
+
+  let content;
+  try {
+    content = fs.readFileSync(readmePath, "utf8");
+  } catch (err) {
+    addError(
+      errors,
+      readmeDisplay,
+      "<file>",
+      `Cannot read README.md (${err.message})`,
+      "Ensure README.md is readable UTF-8 text",
+    );
+    return;
+  }
+  if (content.trim().length === 0) {
+    addError(
+      errors,
+      readmeDisplay,
+      "<file>",
+      "README.md is empty",
+      "Document plugin capabilities, prerequisites, environment variables, and verification status in README.md",
+    );
+  }
 }
 
 function checkContainedFile(pluginDir, realPluginDir, relPosix, manifestDisplay, field, label, errors) {
@@ -480,6 +566,17 @@ async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
       const probeResp = await callRpc("agenthub/probe", {});
       if (probeResp.error?.code === -32601) {
         addError(errors, manifestDisplay, "runtime.rpc.agenthub/probe", 'Live RPC "agenthub/probe" returned JSON-RPC -32601 (Method not found)', `Implement the "agenthub/probe" handler in ${manifest.runtime.args[0]}`);
+      } else if (!probeResp.error && probeResp.result?.available === false) {
+        const probeErrReason = validateProbeUnavailableError(probeResp.result.error);
+        if (probeErrReason) {
+          addError(
+            errors,
+            manifestDisplay,
+            "runtime.rpc.agenthub/probe.error",
+            `Unavailable agenthub/probe response error is not actionable English (${probeErrReason})`,
+            `Return a plain English error in agenthub/probe naming an install command, upstream URL, or uppercase environment variable in ${manifest.runtime.args[0]}`,
+          );
+        }
       }
     } catch (err) {
       addError(errors, manifestDisplay, "runtime.rpc.agenthub/probe", err.message, `Ensure "agenthub/probe" responds cleanly without hanging or crashing in ${manifest.runtime.args[0]}`);
@@ -681,6 +778,7 @@ async function auditSinglePluginDir(pluginDir, rootDir = path.dirname(pluginDir)
   const manifestDisplay = `${displayDir}/plugin.json`;
 
   const { realPluginDir, regularFiles } = scanPluginDirFiles(absDir, displayDir, errors);
+  checkPluginReadme(absDir, displayDir, realPluginDir, errors);
   const { manifest, canProbeRpc } = validateManifestStatic(absDir, manifestDisplay, realPluginDir, errors);
   if (manifest && canProbeRpc) await probePluginRpc(absDir, manifest, manifestDisplay, errors);
 
@@ -702,6 +800,7 @@ async function auditRepo(rootDir) {
     const displayDir = `plugins/${dirEntry.name}`;
     const manifestDisplay = `${displayDir}/plugin.json`;
     const { realPluginDir, regularFiles } = scanPluginDirFiles(pluginDir, displayDir, errors);
+    checkPluginReadme(pluginDir, displayDir, realPluginDir, errors);
     const { manifest, canProbeRpc } = validateManifestStatic(pluginDir, manifestDisplay, realPluginDir, errors);
     auditedPlugins.push({ dir: pluginDir, displayDir, manifestDisplay, realPluginDir, regularFiles, manifest, canProbeRpc });
   }
@@ -722,6 +821,10 @@ function makeMinimalAdapter(overrides = {}) {
   const caps = overrides.capabilities || {
     discover: true, launch: true, resume: true, models: true, history: true, approvals: false,
   };
+  const probeError =
+    overrides.probeError !== undefined
+      ? overrides.probeError
+      : "alpha CLI not found in ALPHA_BINARY or PATH. Install with 'npm install -g alpha-cli' or set ALPHA_BINARY.";
   return [
     'import readline from "node:readline";',
     "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
@@ -730,7 +833,7 @@ function makeMinimalAdapter(overrides = {}) {
     "  const t = line.trim(); if (!t) return;",
     "  const { id, method } = JSON.parse(t);",
     `  if (method === "initialize") send({ jsonrpc: "2.0", id, result: { protocolVersion: "1.0", capabilities: ${JSON.stringify(caps)} } });`,
-    '  else if (method === "agenthub/probe") send({ jsonrpc: "2.0", id, result: { available: false, binary_path: null, version: null, error: null } });',
+    `  else if (method === "agenthub/probe") send({ jsonrpc: "2.0", id, result: { available: false, binary_path: null, version: null, error: ${JSON.stringify(probeError)} } });`,
     '  else if (method === "agenthub/discover") send({ jsonrpc: "2.0", id, result: { sessions: [] } });',
     '  else if (method === "agenthub/models") send({ jsonrpc: "2.0", id, result: { models: [] } });',
     `  else if (method === "agenthub/history" && ${!overrides.omitHistory}) send({ jsonrpc: "2.0", id, result: { items: [] } });`,
@@ -740,26 +843,37 @@ function makeMinimalAdapter(overrides = {}) {
   ].join("\n");
 }
 
-function writeFixturePlugin(pluginDir, manifest, adapterCode = makeMinimalAdapter(), includeIcon = true) {
+function writeFixturePlugin(
+  pluginDir,
+  manifest,
+  adapterCode = makeMinimalAdapter(),
+  includeIcon = true,
+  readmeContent = "# Fixture Plugin\n\nSetup, environment variables, and verification notes.\n",
+) {
   fs.mkdirSync(pluginDir, { recursive: true });
   fs.writeFileSync(path.join(pluginDir, "plugin.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
   if (adapterCode !== null) fs.writeFileSync(path.join(pluginDir, "adapter.mjs"), adapterCode, "utf8");
   if (includeIcon) fs.writeFileSync(path.join(pluginDir, "icon.svg"), "<svg></svg>\n", "utf8");
+  if (readmeContent !== null) fs.writeFileSync(path.join(pluginDir, "README.md"), readmeContent, "utf8");
 }
 
 function buildFixtureRegistry(repoDir, pluginEntries) {
   const plugins = pluginEntries.map(({ dirName, manifest, fileOverrides = {} }) => {
     const pluginDir = path.join(repoDir, "plugins", dirName);
-    const files = fs.readdirSync(pluginDir).sort().map((name) => {
-      const bytes = fs.readFileSync(path.join(pluginDir, name));
-      return {
-        path: name,
-        url: `plugins/${dirName}/${name}`,
-        sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
-        size: bytes.length,
-        ...(fileOverrides[name] || {}),
-      };
-    });
+    const files = fs
+      .readdirSync(pluginDir)
+      .filter((name) => !/^readme/i.test(name))
+      .sort()
+      .map((name) => {
+        const bytes = fs.readFileSync(path.join(pluginDir, name));
+        return {
+          path: name,
+          url: `plugins/${dirName}/${name}`,
+          sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+          size: bytes.length,
+          ...(fileOverrides[name] || {}),
+        };
+      });
     return { id: manifest.id, files };
   });
   fs.writeFileSync(path.join(repoDir, "registry.json"), JSON.stringify({ schema_version: 1, name: "Fixture", plugins }, null, 2) + "\n", "utf8");
@@ -1011,7 +1125,7 @@ async function runSelfTest() {
         "    } else {",
         `      send({ jsonrpc: "2.0", id, result: { protocolVersion: "1.0", capabilities: ${JSON.stringify(mIso.capabilities)} } });`,
         "    }",
-        '  } else if (method === "agenthub/probe") send({ jsonrpc: "2.0", id, result: { available: false, binary_path: null, version: null, error: null } });',
+        '  } else if (method === "agenthub/probe") send({ jsonrpc: "2.0", id, result: { available: false, binary_path: null, version: null, error: "env_iso CLI not found. Set ENV_ISO_BINARY." } });',
         '  else if (method === "agenthub/discover") send({ jsonrpc: "2.0", id, result: { sessions: [] } });',
         '  else if (method === "agenthub/models") send({ jsonrpc: "2.0", id, result: { models: [] } });',
         '  else if (method === "agenthub/history") send({ jsonrpc: "2.0", id, result: { items: [] } });',
@@ -1039,6 +1153,37 @@ async function runSelfTest() {
 
     // 6. Defect Class 6: Single-pass collection confirmed across multiple simultaneous faults
     expect("defect-6-single-pass-count", secRes.errors.length >= 9, `expected >=9 errors, got ${secRes.errors.length}`);
+
+    // 7. Defect Class 7: Missing/empty README.md & non-English or non-actionable probe errors
+    const noReadmeDir = path.join(tmpRoot, "no-readme-plugin");
+    writeFixturePlugin(noReadmeDir, baseManifest({ id: "no_readme", session_prefix: "noread_" }), makeMinimalAdapter(), true, null);
+    const noReadmeRes = await auditSinglePluginDir(noReadmeDir, tmpRoot);
+    expect("defect-7-missing-readme", hasDiag(noReadmeRes.errors, "no-readme-plugin/README.md:<file>"), noReadmeRes.errors.join("; "));
+
+    const emptyReadmeDir = path.join(tmpRoot, "empty-readme-plugin");
+    writeFixturePlugin(emptyReadmeDir, baseManifest({ id: "empty_readme", session_prefix: "emread_" }), makeMinimalAdapter(), true, "   \n");
+    const emptyReadmeRes = await auditSinglePluginDir(emptyReadmeDir, tmpRoot);
+    expect("defect-7-empty-readme", hasDiag(emptyReadmeRes.errors, "empty-readme-plugin/README.md:<file>"), emptyReadmeRes.errors.join("; "));
+
+    const zhProbeDir = path.join(tmpRoot, "zh-probe-plugin");
+    writeFixturePlugin(
+      zhProbeDir,
+      baseManifest({ id: "zh_probe", session_prefix: "zhprob_" }),
+      makeMinimalAdapter({ probeError: "alpha CLI 未找到，请安装 alpha 或设置 ALPHA_BINARY" }),
+      true,
+    );
+    const zhProbeRes = await auditSinglePluginDir(zhProbeDir, tmpRoot);
+    expect("defect-7-chinese-probe-error", hasDiag(zhProbeRes.errors, "plugin.json:runtime.rpc.agenthub/probe.error"), zhProbeRes.errors.join("; "));
+
+    const vagueProbeDir = path.join(tmpRoot, "vague-probe-plugin");
+    writeFixturePlugin(
+      vagueProbeDir,
+      baseManifest({ id: "vague_probe", session_prefix: "vaguep_" }),
+      makeMinimalAdapter({ probeError: "CLI not found in PATH" }),
+      true,
+    );
+    const vagueProbeRes = await auditSinglePluginDir(vagueProbeDir, tmpRoot);
+    expect("defect-7-vague-probe-error", hasDiag(vagueProbeRes.errors, "plugin.json:runtime.rpc.agenthub/probe.error"), vagueProbeRes.errors.join("; "));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -1048,7 +1193,7 @@ async function runSelfTest() {
     for (const f of failures) console.error(`  - ${f}`);
     process.exit(1);
   }
-  console.log("PASS: check-plugin-manifests --self-test (all 6 defect classes + valid baseline verified)");
+  console.log("PASS: check-plugin-manifests --self-test (all 7 defect classes + valid baseline verified)");
 }
 
 function parseArgs(argv) {

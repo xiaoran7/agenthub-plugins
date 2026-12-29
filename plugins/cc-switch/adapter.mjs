@@ -617,7 +617,8 @@ export async function collectDiagnostics(env = process.env) {
       settings: { present: false, settings: null, error: null },
       proxyProbes: [],
       proxyReachable: false,
-      error: "CC Switch config directory not found",
+      error:
+        "CC Switch config directory not found at ~/.cc-switch. Install and initialize CC Switch or set CC_SWITCH_CONFIG_DIR to your CC Switch data directory.",
     };
   }
 
@@ -634,7 +635,8 @@ export async function collectDiagnostics(env = process.env) {
     } else if (settings.error) {
       error = settings.error;
     } else {
-      error = "CC Switch database and settings not found";
+      error =
+        "CC Switch database and settings not found in ~/.cc-switch. Initialize CC Switch or set CC_SWITCH_CONFIG_DIR to your CC Switch data directory.";
     }
   }
 
