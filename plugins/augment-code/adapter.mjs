@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -13,6 +14,49 @@ const STDERR_CAPTURE_LIMIT = 4096;
 const DEFAULT_PROBE_TIMEOUT_MS = 2500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const SESSION_IO_CONCURRENCY = 16;
+
+// Parsed session cache keyed by canonical filePath -> { fallbackId, ino, size, mtimeMs, ctimeMs, parsed }.
+const parsedSessionCache = new Map();
+let cachedSessionsRoot = null;
+
+async function runWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function syncSessionsRootCache(sessionsDir) {
+  const resolvedRoot = path.resolve(sessionsDir);
+  if (cachedSessionsRoot !== null && cachedSessionsRoot !== resolvedRoot) {
+    parsedSessionCache.clear();
+  }
+  cachedSessionsRoot = resolvedRoot;
+}
+
+function isMissingPathError(err) {
+  return Boolean(err && (err.code === "ENOENT" || err.code === "ENOTDIR"));
+}
+
+function isSameStat(cached, stat) {
+  return Boolean(
+    cached &&
+      stat &&
+      cached.ino === stat.ino &&
+      cached.size === stat.size &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.ctimeMs === stat.ctimeMs,
+  );
+}
 
 function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
@@ -95,19 +139,24 @@ function isContainedPath(parentDir, targetPath) {
   return targetPath.startsWith(prefix);
 }
 
-function resolveContainedFile(baseDir, ...segments) {
+async function resolveContainedFileWithBase(baseDir, realBaseOverride, ...segments) {
   const resolvedBase = path.resolve(baseDir);
   const candidate = path.resolve(resolvedBase, ...segments);
   if (!isContainedPath(resolvedBase, candidate)) return null;
   try {
-    const realBase = fs.realpathSync(resolvedBase);
-    const realCandidate = fs.realpathSync(candidate);
+    const realBase = realBaseOverride || (await fsp.realpath(resolvedBase));
+    const realCandidate = await fsp.realpath(candidate);
     if (!isContainedPath(realBase, realCandidate)) return null;
-    if (!fs.statSync(realCandidate).isFile()) return null;
-    return realCandidate;
+    const stat = await fsp.stat(realCandidate);
+    if (!stat.isFile()) return null;
+    return { filePath: realCandidate, stat };
   } catch {
     return null;
   }
+}
+
+async function resolveContainedFile(baseDir, ...segments) {
+  return resolveContainedFileWithBase(baseDir, null, ...segments);
 }
 
 function parseNpmCmdTarget(cmdPath) {
@@ -409,11 +458,57 @@ function extractText(content) {
   return "";
 }
 
-function parseSessionPayload(filePath, fallbackId) {
-  const raw = fs.readFileSync(filePath, "utf8");
+function findFirstUserMessageText(messages) {
+  if (!Array.isArray(messages)) return "";
+  for (const m of messages) {
+    if (!m || typeof m !== "object") continue;
+    if (m.request_message !== undefined || m.response_text !== undefined) {
+      const reqText = extractText(m.request_message).trim();
+      if (reqText) return reqText;
+      continue;
+    }
+    const role = String(m.role || m.type || "").toLowerCase();
+    if (role === "user" || role === "human") {
+      const text = extractText(m.content ?? m.text ?? m.message).trim();
+      if (text) return text;
+    }
+  }
+  return "";
+}
+
+async function parseSessionPayload(filePath, fallbackId, stat = null) {
+  let fileStat = stat;
+  if (!fileStat) {
+    try {
+      fileStat = await fsp.stat(filePath);
+    } catch {
+      parsedSessionCache.delete(filePath);
+      return null;
+    }
+  }
+
+  const normalizedFallbackId = String(fallbackId || "");
+  const cached = parsedSessionCache.get(filePath);
+  if (cached && cached.fallbackId === normalizedFallbackId && isSameStat(cached, fileStat)) {
+    return cached.parsed;
+  }
+
+  let raw;
+  try {
+    raw = await fsp.readFile(filePath, "utf8");
+  } catch (err) {
+    if (isMissingPathError(err)) {
+      parsedSessionCache.delete(filePath);
+      return null;
+    }
+    parsedSessionCache.delete(filePath);
+    return null;
+  }
+
+  let parsed;
   if (filePath.endsWith(".jsonl")) {
     const messages = [];
-    let meta = {};
+    const meta = {};
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -425,14 +520,18 @@ function parseSessionPayload(filePath, fallbackId) {
       }
       if (val && typeof val === "object") {
         if (val.sessionId || val.cwd || val.workspaceRoot || val.workspace_root || val.title) {
-          meta = { ...meta, ...val };
+          Object.assign(meta, val);
         }
         if (val.role || val.type || val.request_message || val.response_text) {
           messages.push(val);
         }
       }
     }
-    return {
+    const title =
+      typeof (meta.title || meta.generated_title || meta.name) === "string"
+        ? String(meta.title || meta.generated_title || meta.name).trim()
+        : "";
+    parsed = {
       nativeId: String(meta.sessionId || meta.id || fallbackId || "").trim(),
       cwd: String(
         meta.cwd ||
@@ -442,60 +541,83 @@ function parseSessionPayload(filePath, fallbackId) {
           meta.info?.cwd ||
           "",
       ).trim(),
-      title: typeof (meta.title || meta.generated_title || meta.name) === "string"
-        ? String(meta.title || meta.generated_title || meta.name).trim()
-        : "",
+      title,
+      firstUserText: title ? "" : findFirstUserMessageText(messages).slice(0, 160),
       model: meta.model || meta.modelId || meta.current_model_id || null,
       timeMs:
-        parseTimeMs(meta.last_active_at || meta.lastActiveAt || meta.updated_at || meta.updatedAt || meta.created_at || meta.createdAt) ||
-        Math.floor(fs.statSync(filePath).mtimeMs || 0),
+        parseTimeMs(
+          meta.last_active_at ||
+            meta.lastActiveAt ||
+            meta.updated_at ||
+            meta.updatedAt ||
+            meta.created_at ||
+            meta.createdAt,
+        ) || Math.floor(fileStat.mtimeMs || 0),
+      messages,
+    };
+  } else {
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      parsedSessionCache.delete(filePath);
+      return null;
+    }
+    if (!data || typeof data !== "object") {
+      parsedSessionCache.delete(filePath);
+      return null;
+    }
+
+    const messages = Array.isArray(data.messages)
+      ? data.messages
+      : Array.isArray(data.chatHistory)
+        ? data.chatHistory
+        : Array.isArray(data.history)
+          ? data.history
+          : Array.isArray(data.exchanges)
+            ? data.exchanges
+            : [];
+
+    const title =
+      typeof (data.title || data.generated_title || data.name) === "string"
+        ? String(data.title || data.generated_title || data.name).trim()
+        : "";
+
+    parsed = {
+      nativeId: String(data.sessionId || data.id || data.info?.id || fallbackId || "").trim(),
+      cwd: String(
+        data.cwd ||
+          data.workspaceRoot ||
+          data.workspace_root ||
+          data.workingDirectory ||
+          data.info?.cwd ||
+          "",
+      ).trim(),
+      title,
+      firstUserText: title ? "" : findFirstUserMessageText(messages).slice(0, 160),
+      model: data.model || data.modelId || data.current_model_id || null,
+      timeMs:
+        parseTimeMs(
+          data.last_active_at ||
+            data.lastActiveAt ||
+            data.updated_at ||
+            data.updatedAt ||
+            data.created_at ||
+            data.createdAt,
+        ) || Math.floor(fileStat.mtimeMs || 0),
       messages,
     };
   }
 
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!data || typeof data !== "object") return null;
-
-  const messages = Array.isArray(data.messages)
-    ? data.messages
-    : Array.isArray(data.chatHistory)
-      ? data.chatHistory
-      : Array.isArray(data.history)
-        ? data.history
-        : Array.isArray(data.exchanges)
-          ? data.exchanges
-          : [];
-
-  return {
-    nativeId: String(data.sessionId || data.id || data.info?.id || fallbackId || "").trim(),
-    cwd: String(
-      data.cwd ||
-        data.workspaceRoot ||
-        data.workspace_root ||
-        data.workingDirectory ||
-        data.info?.cwd ||
-        "",
-    ).trim(),
-    title: typeof (data.title || data.generated_title || data.name) === "string"
-      ? String(data.title || data.generated_title || data.name).trim()
-      : "",
-    model: data.model || data.modelId || data.current_model_id || null,
-    timeMs:
-      parseTimeMs(
-        data.last_active_at ||
-          data.lastActiveAt ||
-          data.updated_at ||
-          data.updatedAt ||
-          data.created_at ||
-          data.createdAt,
-      ) || Math.floor(fs.statSync(filePath).mtimeMs || 0),
-    messages,
-  };
+  parsedSessionCache.set(filePath, {
+    fallbackId: normalizedFallbackId,
+    ino: fileStat.ino,
+    size: fileStat.size,
+    mtimeMs: fileStat.mtimeMs,
+    ctimeMs: fileStat.ctimeMs,
+    parsed,
+  });
+  return parsed;
 }
 
 function messagesToHistoryItems(messages) {
@@ -586,51 +708,102 @@ function messagesToHistoryItems(messages) {
   return items;
 }
 
-function findSessionFile(nativeId) {
+async function findSessionFile(nativeId) {
   if (!isValidNativeSessionId(nativeId)) return null;
   const sessionsDir = path.join(discoverAugmentDir(), "sessions-v2");
-  if (!fs.existsSync(sessionsDir)) return null;
+  syncSessionsRootCache(sessionsDir);
+  let realBase;
+  try {
+    const dirStat = await fsp.stat(sessionsDir);
+    if (!dirStat.isDirectory()) return null;
+    realBase = await fsp.realpath(path.resolve(sessionsDir));
+  } catch {
+    return null;
+  }
 
   const candidates = [
-    [ `${nativeId}.json` ],
-    [ `${nativeId}.jsonl` ],
-    [ nativeId, "session.json" ],
-    [ nativeId, "summary.json" ],
-    [ nativeId, "messages.jsonl" ],
-    [ nativeId, "updates.jsonl" ],
+    [`${nativeId}.json`],
+    [`${nativeId}.jsonl`],
+    [nativeId, "session.json"],
+    [nativeId, "summary.json"],
+    [nativeId, "messages.jsonl"],
+    [nativeId, "updates.jsonl"],
   ];
   for (const parts of candidates) {
-    const resolved = resolveContainedFile(sessionsDir, ...parts);
+    const resolved = await resolveContainedFileWithBase(sessionsDir, realBase, ...parts);
     if (resolved) return resolved;
   }
   return null;
 }
 
-function findSessionCwd(nativeId) {
-  const filePath = findSessionFile(nativeId);
-  if (!filePath) return null;
-  const parsed = parseSessionPayload(filePath, nativeId);
+async function findSessionCwd(nativeId) {
+  const resolved = await findSessionFile(nativeId);
+  if (!resolved) return null;
+  const parsed = await parseSessionPayload(resolved.filePath, nativeId, resolved.stat);
   return parsed?.cwd || null;
 }
 
-function discoverSessions() {
+async function discoverSessions() {
   const sessionsDir = path.join(discoverAugmentDir(), "sessions-v2");
-  if (!fs.existsSync(sessionsDir) || !fs.statSync(sessionsDir).isDirectory()) return [];
+  syncSessionsRootCache(sessionsDir);
+
+  let realBase;
+  let entries;
+  try {
+    const dirStat = await fsp.stat(sessionsDir);
+    if (!dirStat.isDirectory()) {
+      parsedSessionCache.clear();
+      return [];
+    }
+    realBase = await fsp.realpath(path.resolve(sessionsDir));
+    entries = await fsp.readdir(sessionsDir, { withFileTypes: true });
+  } catch {
+    parsedSessionCache.clear();
+    return [];
+  }
 
   const hasBin = Boolean(discoverAuggieBinary());
-  const seen = new Map();
+  const fileTasks = [];
 
-  const processFile = (resolvedFile, fallbackId) => {
-    const parsed = parseSessionPayload(resolvedFile, fallbackId);
-    if (!parsed || !isValidNativeSessionId(parsed.nativeId)) return;
-
-    let title = parsed.title;
-    if (!title) {
-      const items = messagesToHistoryItems(parsed.messages);
-      const firstUser = items.find((item) => item.type === "userMessage");
-      if (firstUser?.text) title = firstUser.text.slice(0, 160);
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isFile() && (entry.name.endsWith(".json") || entry.name.endsWith(".jsonl"))) {
+      const fallbackId = path.basename(entry.name, path.extname(entry.name));
+      if (!isValidNativeSessionId(fallbackId)) continue;
+      fileTasks.push({ type: "file", name: entry.name, fallbackId });
+    } else if (entry.isDirectory() && isValidNativeSessionId(entry.name)) {
+      fileTasks.push({ type: "dir", name: entry.name, fallbackId: entry.name });
     }
+  }
 
+  const seenPaths = new Set();
+  const scanned = await runWithConcurrency(fileTasks, SESSION_IO_CONCURRENCY, async (task) => {
+    let resolved = null;
+    if (task.type === "file") {
+      resolved = await resolveContainedFileWithBase(sessionsDir, realBase, task.name);
+    } else {
+      for (const name of ["session.json", "summary.json", "messages.jsonl", "updates.jsonl"]) {
+        resolved = await resolveContainedFileWithBase(sessionsDir, realBase, task.name, name);
+        if (resolved) break;
+      }
+    }
+    if (!resolved) return null;
+    seenPaths.add(resolved.filePath);
+    const parsed = await parseSessionPayload(resolved.filePath, task.fallbackId, resolved.stat);
+    if (!parsed || !isValidNativeSessionId(parsed.nativeId)) return null;
+    return parsed;
+  });
+
+  for (const cachedPath of parsedSessionCache.keys()) {
+    if (!seenPaths.has(cachedPath)) {
+      parsedSessionCache.delete(cachedPath);
+    }
+  }
+
+  const seen = new Map();
+  for (const parsed of scanned) {
+    if (!parsed) continue;
+    const title = parsed.title || parsed.firstUserText || "";
     const prefixed = toPrefixedId(parsed.nativeId);
     const existing = seen.get(prefixed);
     if (!existing || parsed.timeMs >= (existing.last_activity_at_ms || 0)) {
@@ -644,24 +817,6 @@ function discoverSessions() {
         status: { type: "idle" },
       });
     }
-  };
-
-  for (const entry of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isFile() && (entry.name.endsWith(".json") || entry.name.endsWith(".jsonl"))) {
-      const fallbackId = path.basename(entry.name, path.extname(entry.name));
-      if (!isValidNativeSessionId(fallbackId)) continue;
-      const resolved = resolveContainedFile(sessionsDir, entry.name);
-      if (resolved) processFile(resolved, fallbackId);
-    } else if (entry.isDirectory() && isValidNativeSessionId(entry.name)) {
-      for (const name of ["session.json", "summary.json", "messages.jsonl", "updates.jsonl"]) {
-        const resolved = resolveContainedFile(sessionsDir, entry.name, name);
-        if (resolved) {
-          processFile(resolved, entry.name);
-          break;
-        }
-      }
-    }
   }
 
   return Array.from(seen.values())
@@ -669,12 +824,12 @@ function discoverSessions() {
     .slice(0, 200);
 }
 
-function loadHistory(sessionId) {
+async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
   if (!isValidNativeSessionId(nativeId)) return [];
-  const filePath = findSessionFile(nativeId);
-  if (!filePath) return [];
-  const parsed = parseSessionPayload(filePath, nativeId);
+  const resolved = await findSessionFile(nativeId);
+  if (!resolved) return [];
+  const parsed = await parseSessionPayload(resolved.filePath, nativeId, resolved.stat);
   if (!parsed) return [];
   return messagesToHistoryItems(parsed.messages);
 }
@@ -1130,7 +1285,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/discover": {
-        sendResult(id, { sessions: discoverSessions() });
+        sendResult(id, { sessions: await discoverSessions() });
         break;
       }
       case "agenthub/models": {
@@ -1143,7 +1298,7 @@ async function handleRequest(msg) {
           sendResult(id, { items: [] });
           break;
         }
-        sendResult(id, { items: loadHistory(nativeId) });
+        sendResult(id, { items: await loadHistory(nativeId) });
         break;
       }
       case "session/new": {
@@ -1170,7 +1325,10 @@ async function handleRequest(msg) {
         }
         const resolvedCwd = path.resolve(
           String(
-            params?.cwd || sessionCwds.get(nativeId) || findSessionCwd(nativeId) || process.cwd(),
+            params?.cwd ||
+              sessionCwds.get(nativeId) ||
+              (await findSessionCwd(nativeId)) ||
+              process.cwd(),
           ),
         );
         const existingCtx = sessionProcesses.get(nativeId);
@@ -1202,8 +1360,12 @@ async function handleRequest(msg) {
             const fallbackCwd =
               requestedCwd ||
               sessionCwds.get(nativeId) ||
-              findSessionCwd(nativeId) ||
+              (await findSessionCwd(nativeId)) ||
               process.cwd();
+            if (turn.cancelled) {
+              sendResult(id, { stopReason: "cancelled" });
+              break;
+            }
             let nextCtx;
             try {
               nextCtx = await createInitializedProcess(fallbackCwd);
