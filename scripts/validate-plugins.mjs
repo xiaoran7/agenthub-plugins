@@ -9303,9 +9303,5 @@ rl.on("line", async (line) => {
   await (await import("./validate-fast-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
   await (await import("./validate-gitleaks.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
 } finally {
-  try {
-    fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  } catch (cleanupErr) {
-    console.warn(`Warning: failed to remove ${tmpHome}:`, cleanupErr);
-  }
+  fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
