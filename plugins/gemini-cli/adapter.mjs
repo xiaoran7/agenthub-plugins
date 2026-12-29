@@ -1108,6 +1108,7 @@ function ensureGeminiChild() {
   if (!bin) throw new Error(error);
   const spec = resolveSpawnSpec(bin, ["--experimental-acp"]);
   const proc = spawn(spec.command, spec.args, { stdio: ["pipe", "pipe", "pipe"], ...spec.options });
+  hostPermissions.clear();
   childProc = proc;
   childInitialized = false;
   childInitPromise = null;
@@ -1144,6 +1145,7 @@ function ensureGeminiChild() {
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
+    if (childProc !== proc || proc.killed) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -1217,11 +1219,7 @@ function childRequest(method, params) {
           // ignore
         }
       } else if (!childInitialized && childProc === proc && !proc.killed) {
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        forceKillChild(proc);
       }
       reject(
         new Error(

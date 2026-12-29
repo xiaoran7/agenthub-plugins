@@ -1356,6 +1356,7 @@ rl.on("line", (line) => {
   if (msg.method === "initialize") {
     if (failFirstInitPath && fs.existsSync(failFirstInitPath)) {
       fs.unlinkSync(failFirstInitPath);
+      if (process.env.FAKE_GEMINI_STALL_FIRST_INIT === "1") return;
       process.stderr.write("transient startup failure\\n");
       process.exit(1);
     }
@@ -1572,6 +1573,40 @@ rl.on("line", (line) => {
         recoverSession.close();
       }
 
+      const assertReaped = async (pid) => {
+        assert.ok(Number.isInteger(pid) && pid > 0);
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(pid, 0);
+          } catch (err) {
+            if (err.code === "ESRCH") return;
+            throw err;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        assert.fail("Gemini child still alive after termination deadline");
+      };
+      fs.writeFileSync(fakeGemFailFlag, "1");
+      const retrySession = startAdapterSession(gemPluginDir, {
+        ...gemBaseEnv,
+        GEMINI_BINARY: fakeGemCli,
+        GEMINI_ACP_REQUEST_TIMEOUT_MS: "1500",
+        FAKE_GEMINI_PID_FILE: fakeGemPidFile,
+        FAKE_GEMINI_FAIL_FIRST_INIT: fakeGemFailFlag,
+        FAKE_GEMINI_STALL_FIRST_INIT: "1",
+        FAKE_GEMINI_IGNORE_SIGTERM: "1",
+      });
+      try {
+        await assert.rejects(retrySession.rpc("session/new", { cwd: gemIsoHome }), /timed out/);
+        const stalledPid = Number(fs.readFileSync(fakeGemPidFile, "utf8"));
+        await assertReaped(stalledPid);
+        const retried = await retrySession.rpc("session/new", { cwd: gemIsoHome });
+        assert.ok(retried.sessionId.startsWith("gemini_native_s"));
+      } finally {
+        retrySession.close();
+      }
+
       // 3) SIGTERM-ignoring child must be reaped via SIGKILL on stdin EOF
       const reapSession = startAdapterSession(gemPluginDir, {
         ...gemBaseEnv,
@@ -1589,17 +1624,7 @@ rl.on("line", (line) => {
       } finally {
         reapSession.close();
       }
-      const reapDeadline = Date.now() + 4000;
-      while (Date.now() < reapDeadline) {
-        try {
-          process.kill(childPid, 0);
-        } catch (err) {
-          if (err.code === "ESRCH") break;
-          throw err;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 40));
-      }
-      assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
+      await assertReaped(childPid);
     } finally {
       fs.rmSync(gemIsoDir, { recursive: true, force: true });
     }
