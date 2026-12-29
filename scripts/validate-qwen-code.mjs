@@ -1509,8 +1509,22 @@ process.stdin.on("data", (chunk) => {
     const histRootB = await qwenLoadHistory("qwen_cache_b");
     assert.equal(histRootB[0]?.text, "root B session");
 
-    // 8) Symlink escape rejection (cold symlink + replacing already-indexed session/sidecar)
     process.env.QWEN_RUNTIME_DIR = cacheRootA;
+    const latestMessage = path.join(chatsA1, "shared.jsonl");
+    const latestCopy = path.join(chatsA2, "shared.jsonl");
+    fs.writeFileSync(latestMessage, makeQwenTranscript({ userText: "latest message", ts: "2026-12-27T10:00:00Z" }));
+    fs.writeFileSync(latestCopy, makeQwenTranscript({ userText: "older copy" }));
+    fs.utimesSync(latestMessage, 1700000000, 1700000000);
+    fs.utimesSync(latestCopy, 1700000001, 1700000001);
+    assert.equal((await qwenLoadHistory("qwen_shared"))[0]?.text, "latest message");
+    const shared = (await qwenDiscoverSessions()).filter(session => session.id === "qwen_shared");
+    assert.deepEqual(shared.map(session => session.title), ["latest message"]);
+    assert.equal((await qwenLoadHistory("qwen_shared"))[0]?.text, "latest message");
+    fs.unlinkSync(latestMessage);
+    assert.equal((await qwenLoadHistory("qwen_shared"))[0]?.text, "older copy");
+    fs.unlinkSync(latestCopy);
+
+    // 8) Symlink escape rejection (cold symlink + replacing already-indexed session/sidecar)
     await qwenDiscoverSessions();
     const outsideTranscript = path.join(cacheOutside, "outside_secret.jsonl");
     const outsideTitle = path.join(cacheOutside, "outside_title.json");

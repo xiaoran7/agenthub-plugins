@@ -1651,8 +1651,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/qwen-code/support.mjs",
-          "sha256": "e82fc7a7d4838933cf6e502ffaa7e1d1bbc74b2ac705ed361af9fb6a707b29fc",
-          "size": 31592
+          "sha256": "d26c7099feea5536ceb7d6c3d4e400734c99c41c0bde5fb1c2a883df7bcc97fe",
+          "size": 31153
         }
       ]
     },

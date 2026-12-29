@@ -425,6 +425,16 @@ async function parseJsonlRecords(filePath) {
   return records;
 }
 
+function lastActivityMs(records, mtimeMs) {
+  let latest = Math.floor(mtimeMs || 0);
+  for (const { timestamp } of records) {
+    if (!timestamp) continue;
+    const time = typeof timestamp === "number" ? timestamp : Date.parse(timestamp);
+    if (Number.isFinite(time) && time > latest) latest = time;
+  }
+  return latest;
+}
+
 async function discoverSessions() {
   const qwenRoot = resolveQwenRoot();
   syncQwenRootCache(qwenRoot);
@@ -514,13 +524,8 @@ async function discoverSessions() {
       let outputTokens = 0;
       let cachedTokens = 0;
       let requests = 0;
-      let lastMs = Math.floor(jsonl.stat.mtimeMs || 0);
 
       for (const rec of records) {
-        if (rec.timestamp) {
-          const ts = typeof rec.timestamp === "number" ? rec.timestamp : Date.parse(rec.timestamp);
-          if (Number.isFinite(ts) && ts > lastMs) lastMs = ts;
-        }
         if (!cwd && typeof rec.cwd === "string" && rec.cwd.trim()) {
           cwd = rec.cwd.trim();
         }
@@ -561,7 +566,7 @@ async function discoverSessions() {
         context_used_tokens: inputTokens + cachedTokens,
         context_window_tokens: 1_000_000,
         request_count: Math.max(1, requests),
-        last_activity_at_ms: lastMs,
+        last_activity_at_ms: lastActivityMs(records, jsonl.stat.mtimeMs),
         status: { type: "idle" },
       };
 
@@ -612,8 +617,8 @@ async function discoverSessions() {
   );
 }
 
-async function findContainedSessionJsonl(nativeId) {
-  if (!isValidNativeSessionId(nativeId)) return null;
+async function findContainedSessionFiles(nativeId) {
+  if (!isValidNativeSessionId(nativeId)) return [];
   const qwenRoot = resolveQwenRoot();
   syncQwenRootCache(qwenRoot);
 
@@ -640,33 +645,17 @@ async function findContainedSessionJsonl(nativeId) {
         };
       });
 
-      const retained = [];
-      let best = null;
-      for (const hit of checks) {
-        if (!hit) continue;
-        retained.push({
-          realChatsDir: hit.realChatsDir,
-          fileName: hit.fileName,
-          filePath: hit.filePath,
-        });
-        if (!best || hit.mtimeMs >= best.mtimeMs) {
-          best = hit;
-        }
-      }
-
+      const retained = checks.filter(Boolean);
       if (retained.length > 0) {
         sessionPathIndex.set(nativeId, retained);
-        if (best) return best.filePath;
-      } else {
-        sessionPathIndex.delete(nativeId);
+        return retained;
       }
-    } else {
-      sessionPathIndex.delete(nativeId);
     }
+    sessionPathIndex.delete(nativeId);
   }
 
   const chatDirs = await listProjectChatDirs(qwenRoot);
-  if (chatDirs.length === 0) return null;
+  if (chatDirs.length === 0) return [];
 
   const fileName = `${nativeId}.jsonl`;
   const probes = await runWithConcurrency(
@@ -684,26 +673,9 @@ async function findContainedSessionJsonl(nativeId) {
     },
   );
 
-  const matches = [];
-  let best = null;
-  for (const hit of probes) {
-    if (!hit) continue;
-    matches.push({
-      realChatsDir: hit.realChatsDir,
-      fileName: hit.fileName,
-      filePath: hit.filePath,
-    });
-    if (!best || hit.mtimeMs >= best.mtimeMs) {
-      best = hit;
-    }
-  }
-
-  if (matches.length > 0) {
-    sessionPathIndex.set(nativeId, matches);
-    return best.filePath;
-  }
-
-  return null;
+  const matches = probes.filter(Boolean);
+  if (matches.length) sessionPathIndex.set(nativeId, matches);
+  return matches;
 }
 
 function formatToolOutput(raw) {
@@ -720,18 +692,21 @@ function formatToolOutput(raw) {
 
 async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
-  const jsonlPath = await findContainedSessionJsonl(nativeId);
-  if (!jsonlPath) return [];
-
-  let records;
-  try {
-    records = await parseJsonlRecords(jsonlPath);
-  } catch (err) {
-    sessionSummaryCache.delete(jsonlPath);
-    if (err && typeof err === "object" && err.code === "ENOENT") {
+  const files = await findContainedSessionFiles(nativeId);
+  let records = [];
+  let latest = -Infinity;
+  for (const { filePath, mtimeMs } of files) {
+    try {
+      const candidate = await parseJsonlRecords(filePath);
+      const time = files.length === 1 ? mtimeMs : lastActivityMs(candidate, mtimeMs);
+      if (time >= latest) {
+        latest = time;
+        records = candidate;
+      }
+    } catch {
+      sessionSummaryCache.delete(filePath);
       sessionPathIndex.delete(nativeId);
     }
-    return [];
   }
   const items = [];
   const toolItemsByCallId = new Map();
