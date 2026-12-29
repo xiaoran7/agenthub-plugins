@@ -793,7 +793,7 @@
       "id": "grok_build",
       "name": "Grok",
       "display_name": "xAI Grok Build",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "category": "agent",
       "description": "xAI Grok Build ACP 适配插件，支持本地会话扫描、历史读取与流式远程对话",
       "author": "Tanner",
@@ -829,8 +829,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/grok-build/adapter.mjs",
-          "sha256": "561e1e432904a03306478cc45e4fd46c8963c07ea2fba66329113527876c653d",
-          "size": 28942
+          "sha256": "e5f2f38c82a27c6b655363f3e80672ea4512a28cd3afe2091bf364b43155feb9",
+          "size": 33541
         },
         {
           "path": "icon.svg",
@@ -841,7 +841,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/grok-build/plugin.json",
-          "sha256": "e3eb81d88292851c2241faa0e1eb0808db29a2732e879dcce676d9d08ea8532a",
+          "sha256": "19de28c04c3039cc5b6d8b006c1989e3c049402663e27a06c07fd893ed79a710",
           "size": 841
         }
       ]

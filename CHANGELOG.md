@@ -66,6 +66,7 @@
 
 ### Fixed & Improved
 
+- **`grok_build` (`1.0.2`)**: Hardened `plugins/grok-build/adapter.mjs` lifecycle, binary discovery, Windows shims, and probes: returned JSON-RPC `-32602` for invalid `session/cancel` `sessionId` and `{ cancelled: true }` for valid `session/cancel` requests with `id`; added bounded `SIGTERM` -> `SIGKILL` / Windows `taskkill /T /F` child-termination escalation for `session/cancel`, prompt timeouts, and host `stdin` EOF / `SIGTERM` / `SIGINT` shutdown with tracked `agenthub_grok_prompt_*.txt` cleanup; enforced POSIX `X_OK` executability checks in `inspectGrokBinary()` so `0644` files in `~/.local/bin` and `PATH` do not shadow valid binaries or set `resumable: true` while preserving explicit `GROK_BINARY` `permission error` / `EACCES` diagnostics; fixed `%~dp0` Windows `.cmd` shim parsing and checked both `bin` and `args` for shell metacharacters before shell fallback; and updated `probeGrokBinary()` to pass `killSignal: "SIGKILL"`, return `binary_path: null` on failed probes, and extract only clean version tokens without leaking noisy stdout or secrets. Expanded isolated fake-CLI tests in `scripts/validate-plugins.mjs` and regenerated `registry.json`.
 - **`qoder_cli` (`1.0.1`)**：离线版本只认 Qoder 包，探测与退出诊断不回显私有输出。校验 ACP v1，控制超时后重建进程，提示词超时取消对应会话，结束后丢弃过期审批。
 - **`openclaw` (`1.0.1`)**：探测失败不返回命令路径，版本字段不回显诊断。校验 ACP v1；控制请求超时、握手不兼容或关闭时回收子进程。提示词超时仅取消对应会话，丢弃过期审批。补并发恢复、超时与脱敏回归。
 - **`copilot_cli` (`1.0.1`)**：检查命令路径及 ACP 版本，拒绝不兼容的初始化；探测回收子进程后再返回，避免泄露版本、登录与探测错误中的私有数据。补齐超时、重试、审批清理与协议回归。

@@ -8,10 +8,11 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-grok-build-acp";
-const PLUGIN_VERSION = "1.0.1";
+const PLUGIN_VERSION = "1.0.2";
 const STDERR_CAPTURE_LIMIT = 4096;
 const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_KILL_GRACE_MS = 500;
 
 function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
@@ -96,9 +97,10 @@ function parseNpmCmdTarget(cmdPath) {
   try {
     const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
     const patterns = [
-      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"%dp0%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"%~dp0%?[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
       /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
-      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+      /%(?:dp0%|~dp0%?)[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
     ];
     for (const re of patterns) {
       const match = re.exec(content);
@@ -126,6 +128,9 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
       };
     }
     const unsafe = /[\r\n&|<>^%!"']/;
+    if (unsafe.test(String(bin))) {
+      throw new Error("Unsafe shell metacharacter in Windows command path");
+    }
     for (const arg of args) {
       if (unsafe.test(String(arg))) {
         throw new Error("Unsafe shell metacharacter in Windows command argument");
@@ -140,8 +145,20 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   return {
     command: bin,
     args,
-    options: {},
+    options: platform === "win32" ? { windowsHide: true } : {},
   };
+}
+
+function isExecutableFile(candidate, platform = process.platform) {
+  try {
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(candidate, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function inspectGrokBinary() {
@@ -160,6 +177,17 @@ function inspectGrokBinary() {
           error: `GROK_BINARY must point to a file, not a directory: ${override}. Update or unset GROK_BINARY to use default Grok CLI discovery.`,
         };
       }
+      if (process.platform !== "win32") {
+        try {
+          fs.accessSync(override, fs.constants.X_OK);
+        } catch (err) {
+          const code = err && typeof err === "object" && err.code ? err.code : "EACCES";
+          return {
+            binary: null,
+            error: `GROK_BINARY is not executable (${override}): permission error (${code}). Ensure the binary is executable (for example, chmod +x) or update GROK_BINARY.`,
+          };
+        }
+      }
       return { binary: override, error: null };
     } catch (err) {
       return {
@@ -176,14 +204,14 @@ function inspectGrokBinary() {
     path.join(home, "AppData", "Roaming", "npm", "grok.cmd"),
   ];
   for (const c of candidates) {
-    if (fs.existsSync(c) && fs.statSync(c).isFile()) return { binary: c, error: null };
+    if (isExecutableFile(c)) return { binary: c, error: null };
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `grok${ext}`);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) return { binary: full, error: null };
+      if (isExecutableFile(full)) return { binary: full, error: null };
     }
   }
   return {
@@ -485,6 +513,82 @@ function sendUpdate(sessionId, update) {
 }
 
 const sessionState = new Map();
+const activeChildren = new Set();
+const activeTempFiles = new Set();
+
+function unlinkTempFile(filePath) {
+  if (!filePath) return;
+  activeTempFiles.delete(filePath);
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    // ignore
+  }
+}
+
+function isChildRunning(child) {
+  return Boolean(child && child.exitCode === null && child.signalCode === null);
+}
+
+function forceKillChild(child) {
+  if (!isChildRunning(child)) return;
+  try {
+    if (process.platform === "win32" && child.pid) {
+      const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 2000,
+      });
+      if (result.status === 0) return;
+    }
+    child.kill("SIGKILL");
+  } catch {
+    // ignore
+  }
+}
+
+function terminateChild(
+  child,
+  { graceMs = resolveTimeoutMs("GROK_KILL_GRACE_MS", DEFAULT_KILL_GRACE_MS), keepAlive = false } = {},
+) {
+  if (!isChildRunning(child)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    let killTimer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      resolve();
+    };
+    child.once("exit", finish);
+    child.once("close", finish);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    if (!isChildRunning(child)) {
+      finish();
+      return;
+    }
+    const delay = Math.max(0, Number.isFinite(graceMs) ? Math.floor(graceMs) : DEFAULT_KILL_GRACE_MS);
+    if (delay === 0) {
+      forceKillChild(child);
+      finish();
+      return;
+    }
+    killTimer = setTimeout(() => {
+      forceKillChild(child);
+      const postKill = setTimeout(finish, 100);
+      if (!keepAlive) postKill.unref?.();
+    }, delay);
+    if (!keepAlive) killTimer.unref?.();
+  });
+}
 
 function formatGrokSpawnError(binary, err) {
   const code = err && typeof err === "object" ? err.code : undefined;
@@ -573,6 +677,14 @@ function classifyGrokProbeSpawnError(err, timeoutMs) {
   return `Grok CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Grok CLI is installed and GROK_BINARY points to a valid executable.`;
 }
 
+function parseGrokVersion(stdout) {
+  const firstLine = String(stdout || "").trim().split(/\r?\n/, 1)[0].trim();
+  const match = firstLine.match(
+    /^(?:grok(?:[- ](?:cli|build))?\s+)?(v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?)(?:\s+\([a-f0-9]+\))?$/i,
+  );
+  return match ? match[1].slice(0, 80) : null;
+}
+
 function probeGrokBinary(binary) {
   const probeTimeoutMs = resolveTimeoutMs("GROK_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
   let probeSpec;
@@ -581,7 +693,7 @@ function probeGrokBinary(binary) {
   } catch {
     return {
       available: false,
-      binary_path: binary,
+      binary_path: null,
       version: null,
       error: "Grok CLI version probe failed (invalid executable specification). Verify GROK_BINARY points to a valid executable.",
     };
@@ -589,13 +701,14 @@ function probeGrokBinary(binary) {
   const out = spawnSync(probeSpec.command, probeSpec.args, {
     encoding: "utf8",
     timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
     maxBuffer: 1024 * 1024,
     ...probeSpec.options,
   });
   if (out.error) {
     return {
       available: false,
-      binary_path: binary,
+      binary_path: null,
       version: null,
       error: classifyGrokProbeSpawnError(out.error, probeTimeoutMs),
     };
@@ -605,7 +718,7 @@ function probeGrokBinary(binary) {
     const { category, hint } = classifyGrokExitDiagnostics(out.status, out.signal, stderrText);
     return {
       available: false,
-      binary_path: binary,
+      binary_path: null,
       version: null,
       error: `Grok CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
     };
@@ -615,7 +728,7 @@ function probeGrokBinary(binary) {
     const { category, hint } = classifyGrokExitDiagnostics(out.status, null, stderrText);
     return {
       available: false,
-      binary_path: binary,
+      binary_path: null,
       version: null,
       error: `Grok CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
     };
@@ -623,7 +736,7 @@ function probeGrokBinary(binary) {
   return {
     available: true,
     binary_path: binary,
-    version: (out.stdout || "").trim().slice(0, 80) || null,
+    version: parseGrokVersion(out.stdout),
     error: null,
   };
 }
@@ -639,6 +752,8 @@ function runGrokPrompt(nativeId, text, meta) {
   const st = sessionState.get(nativeId) || { cwd: ".", isNew: false };
   const tmpFile = path.join(os.tmpdir(), `agenthub_grok_prompt_${crypto.randomUUID()}.txt`);
   fs.writeFileSync(tmpFile, text, "utf8");
+  activeTempFiles.add(tmpFile);
+  st.tmpFile = tmpFile;
   const args = st.isNew
     ? ["--prompt-file", tmpFile, "--output-format", "streaming-json"]
     : ["--resume", nativeId, "--prompt-file", tmpFile, "--output-format", "streaming-json"];
@@ -651,11 +766,8 @@ function runGrokPrompt(nativeId, text, meta) {
     try {
       spawnSpec = resolveSpawnSpec(binary, args);
     } catch (err) {
-      try {
-        fs.unlinkSync(tmpFile);
-      } catch {
-        // ignore
-      }
+      unlinkTempFile(tmpFile);
+      if (st.tmpFile === tmpFile) st.tmpFile = null;
       reject(err);
       return;
     }
@@ -664,6 +776,12 @@ function runGrokPrompt(nativeId, text, meta) {
       stdio: ["ignore", "pipe", "pipe"],
       ...spawnSpec.options,
     });
+    activeChildren.add(child);
+    const untrackChild = () => activeChildren.delete(child);
+    child.once("exit", untrackChild);
+    child.once("close", untrackChild);
+    child.once("error", untrackChild);
+
     st.child = child;
     st.cancelled = false;
     sessionState.set(nativeId, st);
@@ -712,23 +830,16 @@ function runGrokPrompt(nativeId, text, meta) {
         clearTimeout(timer);
         timer = null;
       }
-      try {
-        fs.unlinkSync(tmpFile);
-      } catch {
-        // ignore
-      }
+      unlinkTempFile(tmpFile);
+      if (st.tmpFile === tmpFile) st.tmpFile = null;
       if (st.child === child) st.child = null;
     };
 
     timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        if (!child.killed) child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
       cleanup();
+      void terminateChild(child);
       reject(
         new Error(
           `Grok CLI prompt timed out after ${formatDuration(promptTimeoutMs)}. Run 'grok' in a terminal to complete sign-in or verify the CLI is responsive.`,
@@ -863,6 +974,35 @@ const isMain =
 
 if (isMain) {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let shutdownPromise = null;
+
+  const reapAll = (keepAlive = true) => {
+    if (!shutdownPromise) {
+      for (const tmpFile of [...activeTempFiles]) {
+        unlinkTempFile(tmpFile);
+      }
+      for (const st of sessionState.values()) {
+        if (st.tmpFile) {
+          unlinkTempFile(st.tmpFile);
+          st.tmpFile = null;
+        }
+        if (isChildRunning(st.child)) {
+          st.cancelled = true;
+        }
+      }
+      const running = [...activeChildren].filter(isChildRunning);
+      shutdownPromise =
+        running.length === 0
+          ? Promise.resolve()
+          : Promise.all(running.map((child) => terminateChild(child, { keepAlive }))).finally(() => {
+              for (const tmpFile of [...activeTempFiles]) {
+                unlinkTempFile(tmpFile);
+              }
+            });
+    }
+    return shutdownPromise;
+  };
+
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
@@ -874,20 +1014,38 @@ if (isMain) {
     }
     if (msg.method === "session/cancel") {
       const nativeId = toNativeId(typeof msg.params?.sessionId === "string" ? msg.params.sessionId : "");
-      if (!isValidNativeSessionId(nativeId)) return;
-      const st = sessionState.get(nativeId);
-      if (st?.child && !st.child.killed) {
-        st.cancelled = true;
-        try {
-          st.child.kill("SIGTERM");
-        } catch {
-          // ignore
+      if (!isValidNativeSessionId(nativeId)) {
+        if (msg.id !== undefined) {
+          sendError(msg.id, -32602, "Invalid sessionId");
         }
+        return;
+      }
+      const st = sessionState.get(nativeId);
+      if (isChildRunning(st?.child)) {
+        st.cancelled = true;
+        void terminateChild(st.child);
+      }
+      if (msg.id !== undefined) {
+        sendResult(msg.id, { cancelled: true });
       }
       return;
     }
     if (msg.id !== undefined && msg.method) {
       void handleRequest(msg);
     }
+  });
+
+  rl.on("close", () => {
+    void reapAll(true);
+  });
+
+  process.on("SIGTERM", () => {
+    rl.close();
+    void reapAll(true).finally(() => process.exit(0));
+  });
+
+  process.on("SIGINT", () => {
+    rl.close();
+    void reapAll(true).finally(() => process.exit(0));
   });
 }

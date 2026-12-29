@@ -3,7 +3,7 @@
   "id": "grok_build",
   "name": "Grok",
   "display_name": "xAI Grok Build",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "category": "agent",
   "description": "xAI Grok Build ACP 适配插件，支持本地会话扫描、历史读取与流式远程对话",
   "author": "Tanner",
