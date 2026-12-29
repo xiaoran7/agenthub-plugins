@@ -6803,6 +6803,27 @@ rl.on("line", async (line) => {
       sessionId: "augment_aug_untitled_jsonl",
     });
     assert.deepEqual(deletedHist.items, []);
+    const duplicate = path.join(augCacheSessionsDir, "aug_untitled_json.jsonl");
+    fs.writeFileSync(duplicate, [
+      JSON.stringify({ sessionId: "aug_untitled_json", updatedAt: "2026-12-21T02:00:00.000Z" }),
+      JSON.stringify({ request_message: "Newest entry", response_text: "New reply" }),
+    ].join("\n"));
+    const listed = await augCacheSess.rpc("agenthub/discover", {});
+    assert.deepEqual(listed.sessions.map(session => session.title), ["Newest entry"]);
+    const winner = await augCacheSess.rpc("agenthub/history", { sessionId: "augment_aug_untitled_json" });
+    assert.equal(winner.items[0]?.text, "Newest entry");
+    fs.unlinkSync(duplicate);
+    const fallback = await augCacheSess.rpc("agenthub/history", { sessionId: "augment_aug_untitled_json" });
+    assert.ok(fallback.items.some(item => item.text === "Edited atomic JSON prompt!"));
+    fs.writeFileSync(untitledJsonPath, JSON.stringify({
+      sessionId: "another-session", messages: [{ role: "user", content: "Different transcript" }],
+    }));
+    const mismatch = await augCacheSess.rpc("agenthub/history", { sessionId: "augment_aug_untitled_json" });
+    assert.deepEqual(mismatch.items, []);
+    const moved = await augCacheSess.rpc("agenthub/discover", {});
+    assert.equal(moved.sessions[0]?.id, "augment_another-session");
+    const renamed = await augCacheSess.rpc("agenthub/history", { sessionId: "augment_another-session" });
+    assert.equal(renamed.items[0]?.text, "Different transcript");
     console.log("PASS: augment_code async cached discovery, untitled titles, invalidation & pruning tests");
   } finally {
     augCacheSess.close();

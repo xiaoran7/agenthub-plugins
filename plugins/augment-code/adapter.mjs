@@ -18,6 +18,7 @@ const SESSION_IO_CONCURRENCY = 16;
 
 // Parsed session cache keyed by canonical filePath -> { fallbackId, ino, size, mtimeMs, ctimeMs, parsed }.
 const parsedSessionCache = new Map();
+const discoveredFiles = new Map();
 let cachedSessionsRoot = null;
 
 async function runWithConcurrency(items, concurrency, fn) {
@@ -39,6 +40,7 @@ function syncSessionsRootCache(sessionsDir) {
   const resolvedRoot = path.resolve(sessionsDir);
   if (cachedSessionsRoot !== null && cachedSessionsRoot !== resolvedRoot) {
     parsedSessionCache.clear();
+    discoveredFiles.clear();
   }
   cachedSessionsRoot = resolvedRoot;
 }
@@ -139,12 +141,11 @@ function isContainedPath(parentDir, targetPath) {
   return targetPath.startsWith(prefix);
 }
 
-async function resolveContainedFileWithBase(baseDir, realBaseOverride, ...segments) {
+async function resolveContainedFileWithBase(baseDir, realBase, ...segments) {
   const resolvedBase = path.resolve(baseDir);
   const candidate = path.resolve(resolvedBase, ...segments);
   if (!isContainedPath(resolvedBase, candidate)) return null;
   try {
-    const realBase = realBaseOverride || (await fsp.realpath(resolvedBase));
     const realCandidate = await fsp.realpath(candidate);
     if (!isContainedPath(realBase, realCandidate)) return null;
     const stat = await fsp.stat(realCandidate);
@@ -153,10 +154,6 @@ async function resolveContainedFileWithBase(baseDir, realBaseOverride, ...segmen
   } catch {
     return null;
   }
-}
-
-async function resolveContainedFile(baseDir, ...segments) {
-  return resolveContainedFileWithBase(baseDir, null, ...segments);
 }
 
 function parseNpmCmdTarget(cmdPath) {
@@ -708,7 +705,7 @@ function messagesToHistoryItems(messages) {
   return items;
 }
 
-async function findSessionFile(nativeId) {
+async function findSessionPayload(nativeId) {
   if (!isValidNativeSessionId(nativeId)) return null;
   const sessionsDir = path.join(discoverAugmentDir(), "sessions-v2");
   syncSessionsRootCache(sessionsDir);
@@ -721,6 +718,13 @@ async function findSessionFile(nativeId) {
     return null;
   }
 
+  const selected = discoveredFiles.get(nativeId);
+  if (selected) {
+    const resolved = await resolveContainedFileWithBase(sessionsDir, realBase, ...selected.parts);
+    const parsed = resolved && await parseSessionPayload(resolved.filePath, selected.fallbackId, resolved.stat);
+    if (parsed?.nativeId === nativeId) return parsed;
+    discoveredFiles.delete(nativeId);
+  }
   const candidates = [
     [`${nativeId}.json`],
     [`${nativeId}.jsonl`],
@@ -729,17 +733,19 @@ async function findSessionFile(nativeId) {
     [nativeId, "messages.jsonl"],
     [nativeId, "updates.jsonl"],
   ];
+  let latest = null;
   for (const parts of candidates) {
     const resolved = await resolveContainedFileWithBase(sessionsDir, realBase, ...parts);
-    if (resolved) return resolved;
+    if (!resolved) continue;
+    const parsed = await parseSessionPayload(resolved.filePath, nativeId, resolved.stat);
+    if (parsed?.nativeId === nativeId && (!latest || parsed.timeMs >= latest.timeMs)) latest = parsed;
+    if (parts.length === 2) break;
   }
-  return null;
+  return latest;
 }
 
 async function findSessionCwd(nativeId) {
-  const resolved = await findSessionFile(nativeId);
-  if (!resolved) return null;
-  const parsed = await parseSessionPayload(resolved.filePath, nativeId, resolved.stat);
+  const parsed = await findSessionPayload(nativeId);
   return parsed?.cwd || null;
 }
 
@@ -753,12 +759,14 @@ async function discoverSessions() {
     const dirStat = await fsp.stat(sessionsDir);
     if (!dirStat.isDirectory()) {
       parsedSessionCache.clear();
+      discoveredFiles.clear();
       return [];
     }
     realBase = await fsp.realpath(path.resolve(sessionsDir));
     entries = await fsp.readdir(sessionsDir, { withFileTypes: true });
   } catch {
     parsedSessionCache.clear();
+    discoveredFiles.clear();
     return [];
   }
 
@@ -778,20 +786,24 @@ async function discoverSessions() {
 
   const seenPaths = new Set();
   const scanned = await runWithConcurrency(fileTasks, SESSION_IO_CONCURRENCY, async (task) => {
+    let parts = [task.name];
     let resolved = null;
     if (task.type === "file") {
       resolved = await resolveContainedFileWithBase(sessionsDir, realBase, task.name);
     } else {
       for (const name of ["session.json", "summary.json", "messages.jsonl", "updates.jsonl"]) {
         resolved = await resolveContainedFileWithBase(sessionsDir, realBase, task.name, name);
-        if (resolved) break;
+        if (resolved) {
+          parts = [task.name, name];
+          break;
+        }
       }
     }
     if (!resolved) return null;
     seenPaths.add(resolved.filePath);
     const parsed = await parseSessionPayload(resolved.filePath, task.fallbackId, resolved.stat);
     if (!parsed || !isValidNativeSessionId(parsed.nativeId)) return null;
-    return parsed;
+    return { parsed, parts, fallbackId: task.fallbackId };
   });
 
   for (const cachedPath of parsedSessionCache.keys()) {
@@ -801,12 +813,15 @@ async function discoverSessions() {
   }
 
   const seen = new Map();
-  for (const parsed of scanned) {
-    if (!parsed) continue;
+  discoveredFiles.clear();
+  for (const item of scanned) {
+    if (!item) continue;
+    const { parsed, parts, fallbackId } = item;
     const title = parsed.title || parsed.firstUserText || "";
     const prefixed = toPrefixedId(parsed.nativeId);
     const existing = seen.get(prefixed);
     if (!existing || parsed.timeMs >= (existing.last_activity_at_ms || 0)) {
+      discoveredFiles.set(parsed.nativeId, { parts, fallbackId });
       seen.set(prefixed, {
         id: prefixed,
         cwd: parsed.cwd || ".",
@@ -826,10 +841,7 @@ async function discoverSessions() {
 
 async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
-  if (!isValidNativeSessionId(nativeId)) return [];
-  const resolved = await findSessionFile(nativeId);
-  if (!resolved) return [];
-  const parsed = await parseSessionPayload(resolved.filePath, nativeId, resolved.stat);
+  const parsed = await findSessionPayload(nativeId);
   if (!parsed) return [];
   return messagesToHistoryItems(parsed.messages);
 }
