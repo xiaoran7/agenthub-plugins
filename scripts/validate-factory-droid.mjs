@@ -596,7 +596,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(loadEvent?.params?.sessionId, "fd_sess_resumed");
     assert.equal(loadEvent?.params?.autonomyLevel, "low");
   } finally {
-    client.close();
+    await client.closeGracefully();
   }
 
   // 4c. Exit-code mapping and raw stderr redaction regression (session/new + session/prompt)
@@ -690,7 +690,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(declinedTurn.result?.stopReason, "end_turn");
     assert.ok(approvalClient.notifications.some((msg) => msg.params?.update?.content?.text === "perm=cancel:user_declined"));
   } finally {
-    approvalClient.close();
+    await approvalClient.closeGracefully();
   }
 
   const isPidAlive = (pid) => {
@@ -839,7 +839,7 @@ process.stdin.on("data", (chunk) => {
       `Child PID ${pids[0]} must be reaped after droid.initialize_session RPC error`,
     );
   } finally {
-    initErrClient.close();
+    await initErrClient.closeGracefully();
   }
 
   const loadErrPidFile = path.join(tmpHome, "droid-load-err.pids");
@@ -864,7 +864,7 @@ process.stdin.on("data", (chunk) => {
       `Child PID ${pids[0]} must be reaped after droid.load_session RPC error`,
     );
   } finally {
-    loadErrClient.close();
+    await loadErrClient.closeGracefully();
   }
 
   // 4g. Post-cancel update suppression (assistant_text_delta, tool_progress_update, tool_result)
@@ -899,7 +899,7 @@ process.stdin.on("data", (chunk) => {
       "Post-cancel tool_result must be suppressed",
     );
   } finally {
-    postCancelClient.close();
+    await postCancelClient.closeGracefully();
   }
 
   // 4h. Bounded DROID_REQUEST_TIMEOUT_MS and DROID_PROMPT_TIMEOUT_MS with reaping and clean follow-up turn
@@ -927,7 +927,7 @@ process.stdin.on("data", (chunk) => {
       `Child PID ${pids[0]} must be reaped on droid.load_session request timeout`,
     );
   } finally {
-    reqTimeoutClient.close();
+    await reqTimeoutClient.closeGracefully();
   }
 
   const promptTimeoutPidFile = path.join(tmpHome, "droid-prompt-timeout.pids");
@@ -976,7 +976,7 @@ process.stdin.on("data", (chunk) => {
       "Expected follow-up turn after prompt timeout to stream normally",
     );
   } finally {
-    promptTimeoutClient.close();
+    await promptTimeoutClient.closeGracefully();
   }
 
   const acceptPidFile = path.join(tmpHome, "droid-accept-timeout.pids");
@@ -998,7 +998,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(retry.result?.stopReason, "end_turn");
     assert.equal(readLoggedPids(acceptPidFile).length, 2);
   } finally {
-    acceptClient.close();
+    await acceptClient.closeGracefully();
   }
 
   // 4i. SIGINT and SIGTERM adapter cleanup reaps active child processes
@@ -1028,7 +1028,7 @@ process.stdin.on("data", (chunk) => {
           `Child PID ${pids[0]} must be reaped when adapter receives ${sig}`,
         );
       } finally {
-        sigClient.close();
+        await sigClient.closeGracefully();
       }
     }
   }

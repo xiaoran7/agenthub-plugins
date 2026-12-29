@@ -85,6 +85,7 @@ const registry = validateRegistryOnDisk(rootDir, { minPlugins: 4 });
 console.log("PASS: registry.json SHA-256, contract & deterministic rebuild validation");
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-plugins-test-"));
+let validationFailed = false;
 try {
   const finalReply = startAdapterSession(tmpHome, {}, {
     args: ["-e", `process.stdin.once("data", () => {
@@ -9302,6 +9303,14 @@ rl.on("line", async (line) => {
   await (await import("./validate-cc-switch.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-fast-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
   await (await import("./validate-gitleaks.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+} catch (err) {
+  validationFailed = true;
+  throw err;
 } finally {
-  fs.rmSync(tmpHome, { recursive: true, force: true });
+  try {
+    fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (cleanupErr) {
+    if (!validationFailed) throw cleanupErr;
+    console.error(`Warning: failed to remove ${tmpHome}:`, cleanupErr);
+  }
 }

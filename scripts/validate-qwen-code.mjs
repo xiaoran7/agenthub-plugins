@@ -541,7 +541,7 @@ function handleLine(line) {
     const cancelRes = await cancelPromptPromise;
     assert.equal(cancelRes.result?.stopReason, "cancelled");
   } finally {
-    qwenSession.close();
+    await qwenSession.closeGracefully();
   }
 
   // Concurrent cold-start initialize deduplication & failure retry regression tests
@@ -637,7 +637,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(resA.result.initCount, 1);
     assert.equal(resB.result.initCount, 1);
   } finally {
-    concSession.close();
+    await concSession.closeGracefully();
   }
 
   // 4b. Failed initialize clears cached Promise so subsequent concurrent retry succeeds
@@ -669,7 +669,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(okA.result.initSuccessCount, 1);
     assert.equal(okB.result.initSuccessCount, 1);
   } finally {
-    retrySession.close();
+    await retrySession.closeGracefully();
   }
 
   // 4c. Cancel during delayed _meta.model preparation must not dispatch session/prompt and must allow next turn
@@ -825,7 +825,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(nextTurnRes.result?.promptCount, 1);
     assert.equal(nextTurnRes.result?.text, "turn_after_cancel");
   } finally {
-    prepSession.close();
+    await prepSession.closeGracefully();
   }
 
   // 4e. Hardened probe validation, sanitized stderr exit categories, and configurable RPC timeouts
@@ -1071,7 +1071,7 @@ if (attempt === 1) {
     assert.equal(recoveredNewRes.result?.sessionId, "qwen_recovered_1");
     assert.equal(fs.readFileSync(initHangStatePath, "utf8").trim(), "2");
   } finally {
-    initHangSession.close();
+    await initHangSession.closeGracefully();
   }
 
   // session/prompt timeout sends session/cancel notification for params.sessionId
@@ -1150,7 +1150,7 @@ process.stdin.on("data", (chunk) => {
     }
     assert.ok(cancelRecorded, "Expected session/cancel notification to be sent on session/prompt timeout");
   } finally {
-    promptTimeoutSession.close();
+    await promptTimeoutSession.closeGracefully();
   }
   console.log("PASS: qwen_code ACP plugin fixture & fake-CLI tests");
 }
