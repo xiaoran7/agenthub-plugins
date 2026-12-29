@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { pathToFileURL } from "node:url";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Qwen Code isolated fake-CLI, streaming, model switching, tool result & ~/.qwen isolation tests
@@ -1293,5 +1295,273 @@ process.stdin.on("data", (chunk) => {
   } finally {
     promptTimeoutHarness.child.kill();
   }
+
+  // 4f. Async discovery, stat-keyed summary cache, sidecar invalidation, QWEN_RUNTIME_DIR switch & symlink rejection
+  const qwenSupport = await import(pathToFileURL(path.join(rootDir, "plugins/qwen-code/support.mjs")).href);
+  const { discoverSessions: qwenDiscoverSessions, loadHistory: qwenLoadHistory } = qwenSupport;
+
+  const cacheRootA = path.join(tmpHome, "qwen-cache-root-a");
+  const cacheRootB = path.join(tmpHome, "qwen-cache-root-b");
+  const cacheOutside = path.join(tmpHome, "qwen-cache-outside");
+  const chatsA1 = path.join(cacheRootA, "projects", "proj-a1", "chats");
+  const chatsA2 = path.join(cacheRootA, "projects", "proj-a2", "chats");
+  const chatsB1 = path.join(cacheRootB, "projects", "proj-b1", "chats");
+  fs.mkdirSync(chatsA1, { recursive: true });
+  fs.mkdirSync(chatsA2, { recursive: true });
+  fs.mkdirSync(chatsB1, { recursive: true });
+  fs.mkdirSync(cacheOutside, { recursive: true });
+
+  const makeQwenTranscript = ({ userText, model = "qwen3-coder-plus", ts = "2026-12-26T10:00:00Z", promptTokens = 120 }) =>
+    [
+      JSON.stringify({
+        type: "user",
+        timestamp: ts,
+        message: { role: "user", parts: [{ text: userText }] },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: ts,
+        model,
+        usageMetadata: {
+          promptTokenCount: promptTokens,
+          cachedContentTokenCount: 20,
+          candidatesTokenCount: 40,
+        },
+        message: { role: "model", parts: [{ text: `reply:${userText}` }] },
+      }),
+    ].join("\n") + "\n";
+
+  const sessAJsonl = path.join(chatsA1, "cache_a.jsonl");
+  const sessACwd = path.join(chatsA1, "cache_a.cwd.json");
+  const sessATitle = path.join(chatsA1, "cache_a.title.json");
+  const sessDeleteJsonl = path.join(chatsA1, "cache_del.jsonl");
+  const sessBJsonl = path.join(chatsB1, "cache_b.jsonl");
+
+  fs.writeFileSync(sessAJsonl, makeQwenTranscript({ userText: "initial prompt A" }));
+  fs.writeFileSync(sessACwd, JSON.stringify({ cwd: "/tmp/cache-a-v1" }));
+  fs.writeFileSync(sessATitle, JSON.stringify({ title: "Sidecar Title v1" }));
+  fs.writeFileSync(sessDeleteJsonl, makeQwenTranscript({ userText: "will be deleted" }));
+  fs.writeFileSync(sessBJsonl, makeQwenTranscript({ userText: "root B session" }));
+
+  const realSessAJsonl = fs.realpathSync(sessAJsonl);
+  const realSessACwd = fs.realpathSync(sessACwd);
+  const realSessATitle = fs.realpathSync(sessATitle);
+
+  const prevRuntimeDir = process.env.QWEN_RUNTIME_DIR;
+  const prevQwenBinary = process.env.QWEN_BINARY;
+  const prevPathEnv = process.env.PATH;
+  const origReadFile = fsp.readFile;
+  const readCounts = new Map();
+  const failReadOnce = new Map();
+
+  try {
+    fsp.readFile = async function instrumentedReadFile(filePath, ...rest) {
+      const key = String(filePath);
+      readCounts.set(key, (readCounts.get(key) || 0) + 1);
+      if (failReadOnce.has(key)) {
+        const code = failReadOnce.get(key);
+        failReadOnce.delete(key);
+        const err = new Error(`Simulated ${code}`);
+        err.code = code;
+        throw err;
+      }
+      return origReadFile.call(this, filePath, ...rest);
+    };
+
+    // 1) Warm cache reuse + dynamic resumable recomputation
+    process.env.QWEN_RUNTIME_DIR = cacheRootA;
+    process.env.QWEN_BINARY = path.join(tmpHome, "nonexistent-qwen-bin");
+    process.env.PATH = "";
+    readCounts.clear();
+
+    const discCold = await qwenDiscoverSessions();
+    assert.equal(discCold.length, 2);
+    const coldA = discCold.find((s) => s.id === "qwen_cache_a");
+    assert.equal(coldA?.cwd, "/tmp/cache-a-v1");
+    assert.equal(coldA?.title, "Sidecar Title v1");
+    assert.equal(coldA?.prompt_tokens, 100);
+    assert.equal(coldA?.resumable, false);
+    assert.equal(readCounts.get(realSessAJsonl), 1);
+    assert.equal(readCounts.get(realSessACwd), 1);
+    assert.equal(readCounts.get(realSessATitle), 1);
+
+    // Warm call with same files must reuse cached summary (0 extra reads)
+    const discWarm = await qwenDiscoverSessions();
+    const warmA = discWarm.find((s) => s.id === "qwen_cache_a");
+    assert.deepEqual(warmA, coldA);
+    assert.equal(readCounts.get(realSessAJsonl), 1, "Warm discoverSessions must reuse cached transcript summary");
+    assert.equal(readCounts.get(realSessACwd), 1, "Warm discoverSessions must not re-read unchanged .cwd.json");
+    assert.equal(readCounts.get(realSessATitle), 1, "Warm discoverSessions must not re-read unchanged .title.json");
+
+    // Toggling QWEN_BINARY recomputes resumable without invalidating cached summary
+    process.env.QWEN_BINARY = fakeQwenPath;
+    const discResumableTrue = await qwenDiscoverSessions();
+    assert.equal(
+      discResumableTrue.find((s) => s.id === "qwen_cache_a")?.resumable,
+      true,
+      "resumable must be computed dynamically from discoverQwenBinary()",
+    );
+    assert.equal(readCounts.get(realSessAJsonl), 1, "Changing QWEN_BINARY must not invalidate cached summary");
+    process.env.QWEN_BINARY = path.join(tmpHome, "nonexistent-qwen-bin");
+    const discResumableFalse = await qwenDiscoverSessions();
+    assert.equal(discResumableFalse.find((s) => s.id === "qwen_cache_a")?.resumable, false);
+    assert.equal(readCounts.get(realSessAJsonl), 1);
+
+    // 2) Transcript update + same-length atomic replacement preserving mtime invalidates cache
+    fs.writeFileSync(
+      sessAJsonl,
+      makeQwenTranscript({ userText: "updated prompt A v2", ts: "2026-12-26T10:05:00Z", promptTokens: 220 }),
+    );
+    const tV2 = new Date("2026-12-26T10:05:00Z");
+    fs.utimesSync(sessAJsonl, tV2, tV2);
+    const discAfterTranscriptUpdate = await qwenDiscoverSessions();
+    const updatedA = discAfterTranscriptUpdate.find((s) => s.id === "qwen_cache_a");
+    assert.equal(updatedA?.prompt_tokens, 200);
+    assert.equal(readCounts.get(realSessAJsonl), 2, "Transcript update must invalidate cache");
+
+    // Same-length atomic replacement preserving mtimeMs must invalidate via (ino, ctimeMs)
+    const atomicContent1 = makeQwenTranscript({ userText: "atomic-body-1", ts: "2026-12-26T10:06:00Z", promptTokens: 320 });
+    const atomicContent2 = makeQwenTranscript({ userText: "atomic-body-2", ts: "2026-12-26T10:06:00Z", promptTokens: 420 });
+    assert.equal(Buffer.byteLength(atomicContent1, "utf8"), Buffer.byteLength(atomicContent2, "utf8"));
+    const tAtomic = new Date("2026-12-26T10:06:00Z");
+    const atomicTmp = path.join(chatsA1, ".cache_a.tmp");
+    fs.writeFileSync(sessAJsonl, atomicContent1);
+    fs.utimesSync(sessAJsonl, tAtomic, tAtomic);
+    const discAtomic1 = await qwenDiscoverSessions();
+    assert.equal(discAtomic1.find((s) => s.id === "qwen_cache_a")?.prompt_tokens, 300);
+
+    fs.writeFileSync(atomicTmp, atomicContent2);
+    fs.utimesSync(atomicTmp, tAtomic, tAtomic);
+    fs.renameSync(atomicTmp, sessAJsonl);
+    const discAtomic2 = await qwenDiscoverSessions();
+    assert.equal(
+      discAtomic2.find((s) => s.id === "qwen_cache_a")?.prompt_tokens,
+      400,
+      "Same-length atomic replacement preserving mtime must invalidate cache via (ino, ctimeMs)",
+    );
+
+    // 3) Sidecar (.cwd.json / .title.json) edits, removals, and additions invalidate cache
+    fs.writeFileSync(sessACwd, JSON.stringify({ cwd: "/tmp/cache-a-v2" }));
+    fs.writeFileSync(sessATitle, JSON.stringify({ title: "Sidecar Title v2" }));
+    const tSidecar = new Date("2026-12-26T10:07:00Z");
+    fs.utimesSync(sessACwd, tSidecar, tSidecar);
+    fs.utimesSync(sessATitle, tSidecar, tSidecar);
+    const discSidecarEdited = await qwenDiscoverSessions();
+    const editedSidecarA = discSidecarEdited.find((s) => s.id === "qwen_cache_a");
+    assert.equal(editedSidecarA?.cwd, "/tmp/cache-a-v2");
+    assert.equal(editedSidecarA?.title, "Sidecar Title v2");
+
+    fs.unlinkSync(sessATitle);
+    const discSidecarRemoved = await qwenDiscoverSessions();
+    assert.equal(
+      discSidecarRemoved.find((s) => s.id === "qwen_cache_a")?.title,
+      "atomic-body-2",
+      "Removing .title.json must invalidate cache and fall back to user prompt",
+    );
+
+    fs.writeFileSync(sessATitle, JSON.stringify({ title: "Sidecar Title v3" }));
+    const discSidecarAdded = await qwenDiscoverSessions();
+    assert.equal(
+      discSidecarAdded.find((s) => s.id === "qwen_cache_a")?.title,
+      "Sidecar Title v3",
+      "Adding .title.json must invalidate cache",
+    );
+
+    // 4) Transient/ENOENT sidecar read error must not cache stale/incomplete entry
+    fs.writeFileSync(sessATitle, JSON.stringify({ title: "Sidecar Title v4" }));
+    const tSidecarV4 = new Date("2026-12-26T10:08:00Z");
+    fs.utimesSync(sessATitle, tSidecarV4, tSidecarV4);
+    failReadOnce.set(realSessATitle, "ENOENT");
+    const discSidecarTransient = await qwenDiscoverSessions();
+    assert.equal(discSidecarTransient.find((s) => s.id === "qwen_cache_a")?.title, "atomic-body-2");
+    const discSidecarRecovered = await qwenDiscoverSessions();
+    assert.equal(
+      discSidecarRecovered.find((s) => s.id === "qwen_cache_a")?.title,
+      "Sidecar Title v4",
+      "Failed sidecar read must not poison summary cache",
+    );
+
+    // 5) Deleted session is pruned from discoverSessions and returns empty history
+    const delHistBefore = await qwenLoadHistory("qwen_cache_del");
+    assert.equal(delHistBefore.length, 2);
+    fs.unlinkSync(sessDeleteJsonl);
+    const discAfterDelete = await qwenDiscoverSessions();
+    assert.ok(!discAfterDelete.some((s) => s.id === "qwen_cache_del"), "Deleted session must be pruned from discover");
+    assert.deepEqual(await qwenLoadHistory("qwen_cache_del"), [], "Deleted session must return empty history");
+
+    // 6) Moved session evicts stale index entry and resolves via fallback scan
+    const movedSessA = path.join(chatsA2, "cache_a.jsonl");
+    fs.renameSync(sessAJsonl, movedSessA);
+    const movedHist = await qwenLoadHistory("qwen_cache_a");
+    assert.equal(movedHist[0]?.text, "atomic-body-2");
+    fs.renameSync(movedSessA, sessAJsonl);
+
+    // 7) Switching QWEN_RUNTIME_DIR clears both summary cache and sessionPathIndex
+    process.env.QWEN_RUNTIME_DIR = cacheRootB;
+    assert.deepEqual(
+      await qwenLoadHistory("qwen_cache_a"),
+      [],
+      "Switching QWEN_RUNTIME_DIR must evict stale sessionPathIndex entries from old root",
+    );
+    const discRootB = await qwenDiscoverSessions();
+    assert.equal(discRootB.length, 1);
+    assert.equal(discRootB[0].id, "qwen_cache_b");
+    const histRootB = await qwenLoadHistory("qwen_cache_b");
+    assert.equal(histRootB[0]?.text, "root B session");
+
+    // 8) Symlink escape rejection (cold symlink + replacing already-indexed session/sidecar)
+    process.env.QWEN_RUNTIME_DIR = cacheRootA;
+    await qwenDiscoverSessions();
+    const outsideTranscript = path.join(cacheOutside, "outside_secret.jsonl");
+    const outsideTitle = path.join(cacheOutside, "outside_title.json");
+    fs.writeFileSync(outsideTranscript, makeQwenTranscript({ userText: "SYMLINK_ESCAPE_CANARY" }));
+    fs.writeFileSync(outsideTitle, JSON.stringify({ title: "SYMLINK_TITLE_CANARY" }));
+    const coldSymlinkPath = path.join(chatsA1, "sym_cold.jsonl");
+    let symCreated = false;
+    try {
+      fs.symlinkSync(outsideTranscript, coldSymlinkPath, "file");
+      symCreated = true;
+    } catch {
+      // Symlinks may require elevated privileges on Windows
+    }
+    if (symCreated) {
+      const discColdSym = await qwenDiscoverSessions();
+      assert.ok(!discColdSym.some((s) => s.id === "qwen_sym_cold"), "Cold escaping symlink must not be discovered");
+      assert.deepEqual(await qwenLoadHistory("qwen_sym_cold"), [], "Cold escaping symlink must return empty history");
+
+      // Replace .title.json with escaping symlink -> must be ignored
+      fs.unlinkSync(sessATitle);
+      fs.symlinkSync(outsideTitle, sessATitle, "file");
+      const discSymTitle = await qwenDiscoverSessions();
+      assert.equal(
+        discSymTitle.find((s) => s.id === "qwen_cache_a")?.title,
+        "atomic-body-2",
+        "Escaping symlink sidecar must be rejected",
+      );
+
+      // Replace already-indexed .jsonl with escaping symlink -> must fail closed on indexed loadHistory
+      fs.unlinkSync(sessAJsonl);
+      fs.symlinkSync(outsideTranscript, sessAJsonl, "file");
+      assert.deepEqual(
+        await qwenLoadHistory("qwen_cache_a"),
+        [],
+        "Previously indexed session replaced with escaping symlink must be rejected",
+      );
+      const discReplacedSym = await qwenDiscoverSessions();
+      assert.ok(
+        !discReplacedSym.some((s) => s.id === "qwen_cache_a"),
+        "Session replaced with escaping symlink must not be discovered",
+      );
+    }
+  } finally {
+    fsp.readFile = origReadFile;
+    if (prevRuntimeDir === undefined) delete process.env.QWEN_RUNTIME_DIR;
+    else process.env.QWEN_RUNTIME_DIR = prevRuntimeDir;
+    if (prevQwenBinary === undefined) delete process.env.QWEN_BINARY;
+    else process.env.QWEN_BINARY = prevQwenBinary;
+    if (prevPathEnv === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPathEnv;
+  }
+
   console.log("PASS: qwen_code ACP plugin fixture & fake-CLI tests");
 }

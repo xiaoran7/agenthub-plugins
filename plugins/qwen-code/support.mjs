@@ -1,11 +1,76 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 const SESSION_PREFIX = "qwen_";
+const TRANSCRIPT_IO_CONCURRENCY = 16;
 
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+// Cached transcript summaries keyed by canonical .jsonl path -> { signature, summary }.
+const sessionSummaryCache = new Map();
+// Index from nativeId -> Array<{ realChatsDir, fileName, filePath }> for indexed lookups.
+const sessionPathIndex = new Map();
+let cachedQwenRoot = null;
+
+async function runWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function syncQwenRootCache(qwenRoot) {
+  const resolvedRoot = path.resolve(qwenRoot);
+  if (cachedQwenRoot !== null && cachedQwenRoot !== resolvedRoot) {
+    sessionSummaryCache.clear();
+    sessionPathIndex.clear();
+  }
+  cachedQwenRoot = resolvedRoot;
+}
+
+function statSignature(stat) {
+  if (!stat) return "missing";
+  return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
+function buildSummaryCacheKey(jsonlStat, cwdSidecar, titleSidecar) {
+  return [
+    `j:${statSignature(jsonlStat)}`,
+    `c:${cwdSidecar ? `${cwdSidecar.filePath}\0${statSignature(cwdSidecar.stat)}` : "missing"}`,
+    `t:${titleSidecar ? `${titleSidecar.filePath}\0${statSignature(titleSidecar.stat)}` : "missing"}`,
+  ].join("|");
+}
+
+function indexSessionPath(nativeId, entry) {
+  if (!isValidNativeSessionId(nativeId) || !entry?.filePath) return;
+  let candidates = sessionPathIndex.get(nativeId);
+  if (!candidates) {
+    candidates = [];
+    sessionPathIndex.set(nativeId, candidates);
+  }
+  const existing = candidates.find((c) => c.filePath === entry.filePath);
+  if (existing) {
+    existing.realChatsDir = entry.realChatsDir;
+    existing.fileName = entry.fileName;
+  } else {
+    candidates.push({
+      realChatsDir: entry.realChatsDir,
+      fileName: entry.fileName,
+      filePath: entry.filePath,
+    });
+  }
+}
 
 function homeDir() {
   return process.env.USERPROFILE || process.env.HOME || os.homedir();
@@ -55,15 +120,15 @@ function isContainedPath(parentDir, targetPath) {
   return targetPath.startsWith(prefix);
 }
 
-function resolveContainedFile(rootRealDir, parentDir, fileName) {
+async function resolveContainedFile(rootRealDir, parentDir, fileName) {
   const candidate = path.resolve(parentDir, fileName);
   if (!isContainedPath(parentDir, candidate)) return null;
   try {
-    const lstat = fs.lstatSync(candidate);
+    const lstat = await fsp.lstat(candidate);
     if (lstat.isSymbolicLink() || !lstat.isFile()) return null;
-    const realCandidate = fs.realpathSync(candidate);
+    const realCandidate = await fsp.realpath(candidate);
     if (!isContainedPath(rootRealDir, realCandidate)) return null;
-    return realCandidate;
+    return { filePath: realCandidate, stat: lstat };
   } catch {
     return null;
   }
@@ -224,55 +289,94 @@ function readJsonSafe(filePath) {
   }
 }
 
-function listProjectChatDirs() {
-  const projectsDir = path.join(resolveQwenRoot(), "projects");
-  if (!fs.existsSync(projectsDir)) return [];
-  let realProjectsDir;
+async function readJsonSafeAsync(filePath) {
+  if (!filePath) return { ok: true, value: null };
   try {
-    const lstat = fs.lstatSync(projectsDir);
-    if (lstat.isSymbolicLink() || !lstat.isDirectory()) return [];
-    realProjectsDir = fs.realpathSync(projectsDir);
+    return { ok: true, value: JSON.parse(await fsp.readFile(filePath, "utf8")) };
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return { ok: true, value: null };
+    }
+    return { ok: false, value: null };
+  }
+}
+
+async function resolveRealProjectsDir(qwenRoot) {
+  const projectsDir = path.join(qwenRoot, "projects");
+  try {
+    const lstat = await fsp.lstat(projectsDir);
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) return null;
+    return await fsp.realpath(projectsDir);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveContainedChatsDir(realProjectsDir, chatsDir) {
+  try {
+    const chatStat = await fsp.lstat(chatsDir);
+    if (chatStat.isSymbolicLink() || !chatStat.isDirectory()) return null;
+    const realChatsDir = await fsp.realpath(chatsDir);
+    if (!isContainedPath(realProjectsDir, realChatsDir)) return null;
+    return realChatsDir;
+  } catch {
+    return null;
+  }
+}
+
+async function listProjectChatDirs(qwenRoot = resolveQwenRoot()) {
+  const realProjectsDir = await resolveRealProjectsDir(qwenRoot);
+  if (!realProjectsDir) return [];
+
+  let entries;
+  try {
+    entries = await fsp.readdir(realProjectsDir, { withFileTypes: true });
   } catch {
     return [];
   }
 
-  const dirs = [];
-  for (const entry of fs.readdirSync(realProjectsDir, { withFileTypes: true })) {
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+  const candidateDirs = entries.filter((entry) => !entry.isSymbolicLink() && entry.isDirectory());
+  const resolved = await runWithConcurrency(candidateDirs, TRANSCRIPT_IO_CONCURRENCY, async (entry) => {
     const chatsDir = path.join(realProjectsDir, entry.name, "chats");
-    try {
-      const chatStat = fs.lstatSync(chatsDir);
-      if (chatStat.isSymbolicLink() || !chatStat.isDirectory()) continue;
-      const realChatsDir = fs.realpathSync(chatsDir);
-      if (!isContainedPath(realProjectsDir, realChatsDir)) continue;
-      dirs.push({ realProjectsDir, realChatsDir });
-    } catch {
-      // skip inaccessible or missing chats dir
-    }
-  }
-  return dirs;
+    const realChatsDir = await resolveContainedChatsDir(realProjectsDir, chatsDir);
+    if (!realChatsDir) return null;
+    return { realProjectsDir, realChatsDir };
+  });
+  return resolved.filter(Boolean);
 }
 
-function readSidecarCwd(realProjectsDir, realChatsDir, nativeId) {
-  const filePath = resolveContainedFile(realProjectsDir, realChatsDir, `${nativeId}.cwd.json`);
-  const val = readJsonSafe(filePath);
-  if (typeof val === "string" && val.trim()) return val.trim();
+async function readSidecarCwd(realProjectsDir, realChatsDir, nativeId, resolvedSidecar = undefined) {
+  const resolved =
+    resolvedSidecar === undefined
+      ? await resolveContainedFile(realProjectsDir, realChatsDir, `${nativeId}.cwd.json`)
+      : resolvedSidecar;
+  if (!resolved) return { ok: true, value: null };
+  const res = await readJsonSafeAsync(resolved.filePath);
+  if (!res.ok) return { ok: false, value: null };
+  const val = res.value;
+  if (typeof val === "string" && val.trim()) return { ok: true, value: val.trim() };
   if (val && typeof val === "object") {
     const candidate = val.cwd || val.projectPath || val.path || val.workingDirectory;
-    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+    if (typeof candidate === "string" && candidate.trim()) return { ok: true, value: candidate.trim() };
   }
-  return null;
+  return { ok: true, value: null };
 }
 
-function readSidecarTitle(realProjectsDir, realChatsDir, nativeId) {
-  const filePath = resolveContainedFile(realProjectsDir, realChatsDir, `${nativeId}.title.json`);
-  const val = readJsonSafe(filePath);
-  if (typeof val === "string" && val.trim()) return val.trim().slice(0, 160);
+async function readSidecarTitle(realProjectsDir, realChatsDir, nativeId, resolvedSidecar = undefined) {
+  const resolved =
+    resolvedSidecar === undefined
+      ? await resolveContainedFile(realProjectsDir, realChatsDir, `${nativeId}.title.json`)
+      : resolvedSidecar;
+  if (!resolved) return { ok: true, value: null };
+  const res = await readJsonSafeAsync(resolved.filePath);
+  if (!res.ok) return { ok: false, value: null };
+  const val = res.value;
+  if (typeof val === "string" && val.trim()) return { ok: true, value: val.trim().slice(0, 160) };
   if (val && typeof val === "object") {
     const candidate = val.title || val.generatedTitle || val.summary;
-    if (typeof candidate === "string" && candidate.trim()) return candidate.trim().slice(0, 160);
+    if (typeof candidate === "string" && candidate.trim()) return { ok: true, value: candidate.trim().slice(0, 160) };
   }
-  return null;
+  return { ok: true, value: null };
 }
 
 function extractTextFromValue(value) {
@@ -303,8 +407,8 @@ function extractTextFromValue(value) {
   return "";
 }
 
-function parseJsonlRecords(filePath) {
-  const raw = fs.readFileSync(filePath, "utf8");
+async function parseJsonlRecords(filePath) {
+  const raw = await fsp.readFile(filePath, "utf8");
   const records = [];
   for (const line of splitStrictLines(raw)) {
     const trimmed = line.trim();
@@ -321,38 +425,96 @@ function parseJsonlRecords(filePath) {
   return records;
 }
 
-function discoverSessions() {
-  const chatDirs = listProjectChatDirs();
-  if (chatDirs.length === 0) return [];
+async function discoverSessions() {
+  const qwenRoot = resolveQwenRoot();
+  syncQwenRootCache(qwenRoot);
+
+  const chatDirs = await listProjectChatDirs(qwenRoot);
+  if (chatDirs.length === 0) {
+    sessionSummaryCache.clear();
+    sessionPathIndex.clear();
+    return [];
+  }
 
   const binAvailable = Boolean(discoverQwenBinary());
-  const seen = new Map();
 
-  for (const { realProjectsDir, realChatsDir } of chatDirs) {
-    for (const entry of fs.readdirSync(realChatsDir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink() || !entry.isFile()) continue;
-      if (!entry.name.endsWith(".jsonl")) continue;
-      const nativeId = entry.name.slice(0, -".jsonl".length);
-      if (!isValidNativeSessionId(nativeId)) continue;
-
-      const jsonlPath = resolveContainedFile(realProjectsDir, realChatsDir, entry.name);
-      if (!jsonlPath) continue;
-
-      let records;
+  const candidateGroups = await runWithConcurrency(
+    chatDirs,
+    TRANSCRIPT_IO_CONCURRENCY,
+    async ({ realProjectsDir, realChatsDir }) => {
+      let entries;
       try {
-        records = parseJsonlRecords(jsonlPath);
+        entries = await fsp.readdir(realChatsDir, { withFileTypes: true });
       } catch {
-        continue;
+        return [];
+      }
+      const regularFileNames = new Set();
+      const list = [];
+      for (const entry of entries) {
+        if (entry.isSymbolicLink() || !entry.isFile()) continue;
+        regularFileNames.add(entry.name);
+        if (!entry.name.endsWith(".jsonl")) continue;
+        const nativeId = entry.name.slice(0, -".jsonl".length);
+        if (!isValidNativeSessionId(nativeId)) continue;
+        list.push({ realProjectsDir, realChatsDir, fileName: entry.name, nativeId, regularFileNames });
+      }
+      return list;
+    },
+  );
+  const candidates = candidateGroups.flat();
+
+  const scanned = await runWithConcurrency(
+    candidates,
+    TRANSCRIPT_IO_CONCURRENCY,
+    async ({ realProjectsDir, realChatsDir, fileName, nativeId, regularFileNames }) => {
+      const jsonl = await resolveContainedFile(realProjectsDir, realChatsDir, fileName);
+      if (!jsonl) return null;
+
+      const cwdFileName = `${nativeId}.cwd.json`;
+      const titleFileName = `${nativeId}.title.json`;
+      const [cwdSidecar, titleSidecar] = await Promise.all([
+        regularFileNames.has(cwdFileName)
+          ? resolveContainedFile(realProjectsDir, realChatsDir, cwdFileName)
+          : null,
+        regularFileNames.has(titleFileName)
+          ? resolveContainedFile(realProjectsDir, realChatsDir, titleFileName)
+          : null,
+      ]);
+
+      const signature = buildSummaryCacheKey(jsonl.stat, cwdSidecar, titleSidecar);
+      const cached = sessionSummaryCache.get(jsonl.filePath);
+      if (cached && cached.signature === signature) {
+        return {
+          nativeId,
+          realChatsDir,
+          fileName,
+          filePath: jsonl.filePath,
+          summary: cached.summary,
+        };
       }
 
-      let cwd = readSidecarCwd(realProjectsDir, realChatsDir, nativeId);
-      let title = readSidecarTitle(realProjectsDir, realChatsDir, nativeId);
+      let records;
+      let cwdRes;
+      let titleRes;
+      try {
+        [records, cwdRes, titleRes] = await Promise.all([
+          parseJsonlRecords(jsonl.filePath),
+          readSidecarCwd(realProjectsDir, realChatsDir, nativeId, cwdSidecar),
+          readSidecarTitle(realProjectsDir, realChatsDir, nativeId, titleSidecar),
+        ]);
+      } catch {
+        sessionSummaryCache.delete(jsonl.filePath);
+        return null;
+      }
+
+      let cwd = cwdRes.value;
+      let title = titleRes.value;
       let model = null;
       let inputTokens = 0;
       let outputTokens = 0;
       let cachedTokens = 0;
       let requests = 0;
-      let lastMs = Math.floor(fs.statSync(jsonlPath).mtimeMs || 0);
+      let lastMs = Math.floor(jsonl.stat.mtimeMs || 0);
 
       for (const rec of records) {
         if (rec.timestamp) {
@@ -377,36 +539,71 @@ function discoverSessions() {
         if (usage && typeof usage === "object") {
           requests += 1;
           const rawIn = Number(usage.promptTokenCount ?? usage.input ?? usage.input_tokens ?? 0);
-          const cached = Number(usage.cachedContentTokenCount ?? usage.cached ?? usage.cache_read_tokens ?? 0);
+          const cachedTok = Number(usage.cachedContentTokenCount ?? usage.cached ?? usage.cache_read_tokens ?? 0);
           const out =
             Number(usage.candidatesTokenCount ?? usage.output ?? usage.output_tokens ?? 0) +
             Number(usage.thoughtsTokenCount ?? usage.thoughts ?? 0);
-          inputTokens += Math.max(0, rawIn - cached);
-          cachedTokens += cached;
+          inputTokens += Math.max(0, rawIn - cachedTok);
+          cachedTokens += cachedTok;
           outputTokens += out;
         }
       }
 
-      const prefixed = toPrefixedId(nativeId);
-      const existing = seen.get(prefixed);
-      if (!existing || lastMs >= (existing.last_activity_at_ms || 0)) {
-        seen.set(prefixed, {
-          id: prefixed,
-          cwd: cwd || homeDir(),
-          title,
-          model,
-          prompt_tokens: inputTokens,
-          completion_tokens: outputTokens,
-          total_tokens: inputTokens + outputTokens,
-          cache_read_tokens: cachedTokens,
-          context_used_tokens: inputTokens + cachedTokens,
-          context_window_tokens: 1_000_000,
-          request_count: Math.max(1, requests),
-          last_activity_at_ms: lastMs,
-          resumable: binAvailable,
-          status: { type: "idle" },
-        });
+      const summary = {
+        id: toPrefixedId(nativeId),
+        cwd,
+        title,
+        model,
+        prompt_tokens: inputTokens,
+        completion_tokens: outputTokens,
+        total_tokens: inputTokens + outputTokens,
+        cache_read_tokens: cachedTokens,
+        context_used_tokens: inputTokens + cachedTokens,
+        context_window_tokens: 1_000_000,
+        request_count: Math.max(1, requests),
+        last_activity_at_ms: lastMs,
+        status: { type: "idle" },
+      };
+
+      if (cwdRes.ok && titleRes.ok) {
+        sessionSummaryCache.set(jsonl.filePath, { signature, summary });
+      } else {
+        sessionSummaryCache.delete(jsonl.filePath);
       }
+
+      return {
+        nativeId,
+        realChatsDir,
+        fileName,
+        filePath: jsonl.filePath,
+        summary,
+      };
+    },
+  );
+
+  const seenPaths = new Set();
+  const seen = new Map();
+  sessionPathIndex.clear();
+  const fallbackCwd = homeDir();
+
+  for (const item of scanned) {
+    if (!item) continue;
+    seenPaths.add(item.filePath);
+    indexSessionPath(item.nativeId, item);
+
+    const existing = seen.get(item.summary.id);
+    if (!existing || item.summary.last_activity_at_ms >= (existing.last_activity_at_ms || 0)) {
+      seen.set(item.summary.id, {
+        ...item.summary,
+        cwd: item.summary.cwd || fallbackCwd,
+        resumable: binAvailable,
+      });
+    }
+  }
+
+  for (const cachedPath of sessionSummaryCache.keys()) {
+    if (!seenPaths.has(cachedPath)) {
+      sessionSummaryCache.delete(cachedPath);
     }
   }
 
@@ -415,12 +612,97 @@ function discoverSessions() {
   );
 }
 
-function findContainedSessionJsonl(nativeId) {
+async function findContainedSessionJsonl(nativeId) {
   if (!isValidNativeSessionId(nativeId)) return null;
-  for (const { realProjectsDir, realChatsDir } of listProjectChatDirs()) {
-    const filePath = resolveContainedFile(realProjectsDir, realChatsDir, `${nativeId}.jsonl`);
-    if (filePath) return filePath;
+  const qwenRoot = resolveQwenRoot();
+  syncQwenRootCache(qwenRoot);
+
+  const indexed = sessionPathIndex.get(nativeId);
+  if (indexed && indexed.length > 0) {
+    const realProjectsDir = await resolveRealProjectsDir(qwenRoot);
+    if (realProjectsDir) {
+      const checks = await runWithConcurrency(indexed, TRANSCRIPT_IO_CONCURRENCY, async (entry) => {
+        const verifiedChatsDir = await resolveContainedChatsDir(realProjectsDir, entry.realChatsDir);
+        if (!verifiedChatsDir) {
+          sessionSummaryCache.delete(entry.filePath);
+          return null;
+        }
+        const contained = await resolveContainedFile(realProjectsDir, verifiedChatsDir, entry.fileName);
+        if (!contained) {
+          sessionSummaryCache.delete(entry.filePath);
+          return null;
+        }
+        return {
+          realChatsDir: verifiedChatsDir,
+          fileName: entry.fileName,
+          filePath: contained.filePath,
+          mtimeMs: Math.floor(contained.stat.mtimeMs || 0),
+        };
+      });
+
+      const retained = [];
+      let best = null;
+      for (const hit of checks) {
+        if (!hit) continue;
+        retained.push({
+          realChatsDir: hit.realChatsDir,
+          fileName: hit.fileName,
+          filePath: hit.filePath,
+        });
+        if (!best || hit.mtimeMs >= best.mtimeMs) {
+          best = hit;
+        }
+      }
+
+      if (retained.length > 0) {
+        sessionPathIndex.set(nativeId, retained);
+        if (best) return best.filePath;
+      } else {
+        sessionPathIndex.delete(nativeId);
+      }
+    } else {
+      sessionPathIndex.delete(nativeId);
+    }
   }
+
+  const chatDirs = await listProjectChatDirs(qwenRoot);
+  if (chatDirs.length === 0) return null;
+
+  const fileName = `${nativeId}.jsonl`;
+  const probes = await runWithConcurrency(
+    chatDirs,
+    TRANSCRIPT_IO_CONCURRENCY,
+    async ({ realProjectsDir, realChatsDir }) => {
+      const contained = await resolveContainedFile(realProjectsDir, realChatsDir, fileName);
+      if (!contained) return null;
+      return {
+        realChatsDir,
+        fileName,
+        filePath: contained.filePath,
+        mtimeMs: Math.floor(contained.stat.mtimeMs || 0),
+      };
+    },
+  );
+
+  const matches = [];
+  let best = null;
+  for (const hit of probes) {
+    if (!hit) continue;
+    matches.push({
+      realChatsDir: hit.realChatsDir,
+      fileName: hit.fileName,
+      filePath: hit.filePath,
+    });
+    if (!best || hit.mtimeMs >= best.mtimeMs) {
+      best = hit;
+    }
+  }
+
+  if (matches.length > 0) {
+    sessionPathIndex.set(nativeId, matches);
+    return best.filePath;
+  }
+
   return null;
 }
 
@@ -436,12 +718,21 @@ function formatToolOutput(raw) {
   }
 }
 
-function loadHistory(sessionId) {
+async function loadHistory(sessionId) {
   const nativeId = toNativeId(sessionId);
-  const jsonlPath = findContainedSessionJsonl(nativeId);
+  const jsonlPath = await findContainedSessionJsonl(nativeId);
   if (!jsonlPath) return [];
 
-  const records = parseJsonlRecords(jsonlPath);
+  let records;
+  try {
+    records = await parseJsonlRecords(jsonlPath);
+  } catch (err) {
+    sessionSummaryCache.delete(jsonlPath);
+    if (err && typeof err === "object" && err.code === "ENOENT") {
+      sessionPathIndex.delete(nativeId);
+    }
+    return [];
+  }
   const items = [];
   const toolItemsByCallId = new Map();
   let idx = 0;
