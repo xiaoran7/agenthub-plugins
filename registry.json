@@ -1133,14 +1133,14 @@
         {
           "path": "http-client.mjs",
           "url": "plugins/magpie/http-client.mjs",
-          "sha256": "3caebda74608e0b68972c33fda614d3a0802a257cc319e32cf02effa97e72eb0",
-          "size": 10763
+          "sha256": "1bd73ae70c357a4328bc5e94364e3d360b5141996b9c2acd4b5a630708ddda9e",
+          "size": 12550
         },
         {
           "path": "http-usage-source.mjs",
           "url": "plugins/magpie/http-usage-source.mjs",
-          "sha256": "68c0fc105c8c934733aafbf1a4683a336ff0e52e1722a9f2db6a4e1af12bed3b",
-          "size": 8088
+          "sha256": "96b97824ac5a7f8dfe053ea173241a978efc5a66fc0c233e728edb09602c280e",
+          "size": 8357
         },
         {
           "path": "icon.svg",
