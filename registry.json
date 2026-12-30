@@ -184,7 +184,7 @@
       "id": "ccusage",
       "name": "ccusage",
       "display_name": "ccusage",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "category": "tool",
       "description": "本地 AI CLI 用量与费用只读报告工具插件（基于 ccusage --json --offline），支持按日、按周、按月与会话维度查看统计",
       "author": "Tanner",
@@ -220,8 +220,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/ccusage/adapter.mjs",
-          "sha256": "418e14c5475f73efcfe563b88b3f8f9118dde70ef6640bc6e6f240ffe40c9fee",
-          "size": 29566
+          "sha256": "38792f49a6d371ba6541cd671113cbb91bcfa044f5f41dc1948a874254180329",
+          "size": 35904
         },
         {
           "path": "icon.svg",
@@ -232,7 +232,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/ccusage/plugin.json",
-          "sha256": "da90de72c1b0b332f826275fa6d4fc22d142a2f1f401bc01864efe92fc9c0395",
+          "sha256": "22d3e1cc855d4399deb85c2c648e13ab2f15d9e1939fc0386b3cc2fe15b3db57",
           "size": 895
         }
       ]
@@ -1715,6 +1715,130 @@
           "url": "plugins/repomix/support.mjs",
           "sha256": "b6a6989840121caadfbd64eedd0f89b0aaf45091ef839c01091f456f89e724dc",
           "size": 24802
+        }
+      ]
+    },
+    {
+      "id": "scc",
+      "name": "SCC",
+      "display_name": "SCC Code Metrics",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only scc tool plugin for language breakdowns, COCOMO estimates, and file complexity hotspots per allowlisted local directory",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/scc",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "scc_",
+      "icon": "icon.svg",
+      "aliases": [
+        "scc-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "scc"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/scc/adapter.mjs",
+          "sha256": "e624711986b38ece16d42a56e5eecb6a62f38b61fb950a32df5b35092db15891",
+          "size": 11060
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/scc/icon.svg",
+          "sha256": "850c66cff33567b03a2b5e38e252d72c4d6d2b2af8f5c6675dcb137ee7778cbb",
+          "size": 434
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/scc/plugin.json",
+          "sha256": "d8c31c714660d9d82ce2bccef2268b18e5be2bea45c2b56a5fbfaf12c4b0e81e",
+          "size": 849
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/scc/support.mjs",
+          "sha256": "21036037f68c7c34e8a72924da059b55ba30541b6a374a53b198d86188305373",
+          "size": 30997
+        }
+      ]
+    },
+    {
+      "id": "shellcheck",
+      "name": "ShellCheck",
+      "display_name": "ShellCheck Script Linter",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only ShellCheck tool plugin providing full and warnings-only static analysis reports for shell scripts in allowlisted local directories",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/shellcheck",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "shellcheck_",
+      "icon": "icon.svg",
+      "aliases": [
+        "shellcheck-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "shellcheck"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/shellcheck/adapter.mjs",
+          "sha256": "adda963730c5811394f6113459e0734a3578b23d388b5a7c11ed85f36efbe156",
+          "size": 12055
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/shellcheck/icon.svg",
+          "sha256": "02bf429b77a7923ccd2bc59eeac50bdd69e177fe477624a7159f2db22d63eee5",
+          "size": 572
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/shellcheck/plugin.json",
+          "sha256": "2864cfc92cba30c8c10be0998f444deb79d0ae2b3ce49a466717c3f19f5ec44f",
+          "size": 910
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/shellcheck/support.mjs",
+          "sha256": "8ed7dafb71014b1ad6ac5ea8312a1313bc80c86324a5a49847adbe98a9ebf431",
+          "size": 29744
         }
       ]
     },

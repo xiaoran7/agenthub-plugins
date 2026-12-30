@@ -10438,6 +10438,8 @@ setInterval(() => {}, 60_000);
   await (await import("./validate-cc-switch.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-fast-agent.mjs")).default({ rootDir, registry, tmpHome, callAdapter });
   await (await import("./validate-gitleaks.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-scc.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-shellcheck.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 }
