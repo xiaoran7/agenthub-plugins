@@ -43,8 +43,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/augment-code/adapter.mjs",
-          "sha256": "05a961edfffc956409e345d0b99f823d66e4efee95fba30ce57cd39d59c271f2",
-          "size": 43693
+          "sha256": "a8afd6d34c0c6da93e82fb3c6fa7678f418c9f32a98cfcbde4ddd0f554b3c273",
+          "size": 48863
         },
         {
           "path": "icon.svg",
@@ -540,7 +540,7 @@
       "id": "fast_agent",
       "name": "Fast Agent",
       "display_name": "Fast Agent",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Fast Agent native ACP stdio adapter supporting session discovery, replay history, streaming prompts, and interactive tool approvals",
       "author": "Tanner",
@@ -581,8 +581,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/fast-agent/adapter.mjs",
-          "sha256": "cdbb53770cf442fee239b241d17d67d8c716a2baf157ad8dd3a3065ebaee0ed4",
-          "size": 26967
+          "sha256": "2be895611466e0a10fa9c48326e8cbb6bf074f90873cb97e85947ccd481b394f",
+          "size": 35360
         },
         {
           "path": "icon.svg",
@@ -593,14 +593,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/fast-agent/plugin.json",
-          "sha256": "95f186433945dc5df640cd38eebb682724f843c4226f2722cda2b8f92026413a",
+          "sha256": "4ab7fd7c09496dc020a37c0495de99ef0564ba660151eac6f187c761dbc39b2f",
           "size": 994
         },
         {
           "path": "support.mjs",
           "url": "plugins/fast-agent/support.mjs",
-          "sha256": "29ac132ad13b88b8d6e42983ca0f8fe5fd3d32c2599b838f566f925d6abf4ddc",
-          "size": 10774
+          "sha256": "deae6fd0a25f600e53dc0b2f9dfed4ee22412b176f421c7242bad8adf92d694f",
+          "size": 12433
         }
       ]
     },
@@ -608,7 +608,7 @@
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "category": "agent",
       "description": "Google Gemini CLI ACP 适配插件，支持本地对话发现、历史读取与官方 --experimental-acp 协议代理",
       "author": "Tanner",
@@ -643,8 +643,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/gemini-cli/adapter.mjs",
-          "sha256": "ec462f7a3a7a6b4ec445ff2f880db4999599d38572f7281c667544221a0015df",
-          "size": 41803
+          "sha256": "ee5fd9c10cffa9b603f816dd15df89e5c583bf1b3eb0435da4a0c1218dd75885",
+          "size": 46518
         },
         {
           "path": "icon.svg",
@@ -655,7 +655,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/gemini-cli/plugin.json",
-          "sha256": "dc8f0622a787fa643bc869aa29c13f1d2b7ed9b2f63df6c1c7aab1dbd13ff6ef",
+          "sha256": "1672ec6516897e8c4ae89788e30487580330ce22624afcb8c0154ea567741367",
           "size": 861
         }
       ]
@@ -1633,8 +1633,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/qwen-code/adapter.mjs",
-          "sha256": "cf70baa1d742381895cf8ff9798e79f8859c468f81a4a870333325e39e26c720",
-          "size": 22280
+          "sha256": "c21cf39870c61086fbd7c0ac71a0a1676d83429e509b0c31591c4948788c643b",
+          "size": 22292
         },
         {
           "path": "icon.svg",
@@ -1651,8 +1651,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/qwen-code/support.mjs",
-          "sha256": "5c2274cc25b8cad443fbf2c9ddb61501f035b7d5633201aa876fb1edcb5ec24f",
-          "size": 22675
+          "sha256": "d26c7099feea5536ceb7d6c3d4e400734c99c41c0bde5fb1c2a883df7bcc97fe",
+          "size": 31153
         }
       ]
     },

@@ -6,6 +6,10 @@
 
 - 适配器测试客户端按 LF 解析增量 UTF-8，兼容 CRLF 和末尾无换行的完整消息。验证脚本共用读帧与退出逻辑；临时目录清理在有限重试后仍失败时，测试保留失败状态。
 - 对齐清单审计和适配器契约测试：初始化版本接受非空字符串或正整数，复用清单别名校验，拒绝以符号链接声明入口或图标。审计在 Windows 显式清空宿主 `PATH`，等适配器进程退出后再清理临时目录。自测覆盖环境隔离、无效版本及目录内链接。
+- `augment_code`：历史和工作目录使用发现时选中的同一份会话文件。重名时按活动时间选取，文件更名或替换后重新校验目录边界与会话 ID，避免读到另一条会话。
+- `augment_code`：将会话路径边界校验、会话发现、历史读取与工作目录查找改为并发上限 16 的异步 `node:fs/promises` I/O，按 `(ino, size, mtimeMs, ctimeMs)` 缓存解析结果并在切换目录或文件删除时清理；JSONL 元数据改为原地合并，无标题会话直接扫描首条非空用户消息，并补齐缓存失效、删除清理、无标题与子目录符号链接逃逸回归测试。
+- `qwen_code`：会话发现和历史改用有界异步读取。摘要缓存同时检查正文和目录、标题旁文件；切换根目录时清空索引。不同项目出现相同会话 ID 时，列表和历史都按消息时间与文件修改时间中的较新值选择，避免打开旧副本。
+- Gemini 初始化超时会回收忽略 `SIGTERM` 的子进程，替换进程时清除旧的权限请求并丢弃迟到的输出。隔离测试验证首次超时、旧进程退出和同一适配器再次创建会话。
 - `magpie`: sanitize HTTP client network errors into fixed allowlisted summaries (including `AggregateError` child code extraction) while exposing `networkCode`, preserve allowlisted degraded network error codes (`ECONNREFUSED`, `ECONNRESET`, `EHOSTUNREACH`, `ENETUNREACH`, `ENOTFOUND`, `EAI_AGAIN`) in `http-usage-source.mjs`, and add isolated local fake-server disconnect tests (closed port, pre-header drop, mid-body drop) to `scripts/validate-plugins.mjs` and `scripts/validate-magpie-usage.mjs`.
 - `pi_coding_agent`：将会话扫描、路径边界校验、记录解析与查找改为有界并发异步 I/O，按 `(mtimeMs, size, ctimeMs, ino)` 缓存解析结果并建立 `nativeId` 索引；补齐热缓存、等长原子替换失效、重名取新、目录切换清理、瞬时读错重试与符号链接逃逸拦截回归。
 - `openhands`：会话发现和历史读取改为有界异步处理，未变的事件与元数据复用缓存，读失败的摘要不缓存，下次发现重试。
@@ -69,6 +73,8 @@
 
 ### Fixed & Improved
 
+- **`fast_agent` (`1.0.1`)**: Hardened binary executability checks (`X_OK` on POSIX, distinguishing missing paths, directories, and `EACCES`), Windows `%~dp0` `.cmd` shim resolution (`cmd.exe /d /s /c` fallback without `shell: true`), configurable probe/request/prompt timeouts with `1 MiB` probe `maxBuffer`, sanitized version output and `binary_path: null` on probe failure, strict `protocolVersion === 1` handshake validation, 4 KiB bounded `stderr` exit classification without raw output leakage, proc-bound single-fire teardown, and `SIGTERM` -> `SIGKILL`/`taskkill` child reaping on host EOF/signals.
+- **`gemini_cli` (`1.0.2`)**：转发宿主审批错误响应并安全处理 `id === 0` 与缺失 `result`（不自动批准），为带 `id` 的 `session/cancel` 返回 `{ cancelled: true }`，并通过 `childInitPromise` 去重并发 `initialize` 握手；在二进制发现中校验 POSIX 可执行权限并跳过不可执行文件，修复 Windows `%~dp0` `.cmd` 垫片匹配与 `bin` 壳元字符校验，探测超时使用 `SIGKILL`、失败返回 `binary_path: null` 并提取脱敏版本号；stdin EOF 及 `SIGTERM`/`SIGINT` 时先发 `SIGTERM` 等待再升级 `SIGKILL`/`taskkill` 回收子进程；在 `scripts/validate-plugins.mjs` 补齐隔离 fake-CLI 回归测试。
 - **`magpie` (`plugins/magpie/usage.mjs`)**: Restored safe slug-shaped `clean.err` fallback (`SAFE_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]{0,47}$/`, checking `err_type` before `err` and normalizing unsafe/prose values to `"http_error"`) and exported zero-dependency A5 host ingestion serializers (`HOST_PLUGIN_USAGE_SCHEMA_VERSION`, `toHostPluginUsageRecord`, `buildSanitizedPluginUsageBatch`) that strip internal `retried`/`recovered` keys, emit only the 17 allowed `SanitizedPluginUsageRecord` fields, and enforce `plugin_id: "magpie"`; added A5 contract and error-slug regression tests in `scripts/validate-magpie-usage.mjs` and refreshed `registry.json`.
 - **`qoder_cli` (`1.0.1`)**：离线版本只认 Qoder 包，探测与退出诊断不回显私有输出。校验 ACP v1，控制超时后重建进程，提示词超时取消对应会话，结束后丢弃过期审批。
 - **`openclaw` (`1.0.1`)**：探测失败不返回命令路径，版本字段不回显诊断。校验 ACP v1；控制请求超时、握手不兼容或关闭时回收子进程。提示词超时仅取消对应会话，丢弃过期审批。补并发恢复、超时与脱敏回归。

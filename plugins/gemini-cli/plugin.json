@@ -3,7 +3,7 @@
   "id": "gemini_cli",
   "name": "Gemini CLI",
   "display_name": "Google Gemini CLI",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "category": "agent",
   "description": "Google Gemini CLI ACP 适配插件，支持本地对话发现、历史读取与官方 --experimental-acp 协议代理",
   "author": "Tanner",

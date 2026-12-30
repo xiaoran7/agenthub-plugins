@@ -503,7 +503,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/discover": {
-        sendResult(id, { sessions: discoverSessions() });
+        sendResult(id, { sessions: await discoverSessions() });
         break;
       }
       case "agenthub/models": {
@@ -511,7 +511,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/history": {
-        sendResult(id, { items: loadHistory(String(params.sessionId || "")) });
+        sendResult(id, { items: await loadHistory(String(params.sessionId || "")) });
         break;
       }
       case "session/new": {

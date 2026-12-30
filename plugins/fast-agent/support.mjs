@@ -38,9 +38,9 @@ function parseNpmCmdTarget(cmdPath) {
   try {
     const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
     const patterns = [
-      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"%(?:~dp0%?|dp0%)[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
       /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
-      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+      /%(?:~dp0%?|dp0%)[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
     ];
     for (const re of patterns) {
       const match = re.exec(content);
@@ -52,7 +52,7 @@ function parseNpmCmdTarget(cmdPath) {
       }
     }
   } catch {
-    // Fall through to cmd shell wrapper
+    // Fall through to cmd.exe wrapper
   }
   return null;
 }
@@ -68,15 +68,18 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
       };
     }
     const unsafe = /[\r\n&|<>^%!"']/;
-    for (const arg of [bin, ...args]) {
+    if (unsafe.test(String(bin))) {
+      throw new Error("Unsafe shell metacharacter in Windows command path");
+    }
+    for (const arg of args) {
       if (unsafe.test(String(arg))) {
         throw new Error("Unsafe shell metacharacter in Windows command argument");
       }
     }
     return {
-      command: bin,
-      args,
-      options: { shell: true, windowsHide: true },
+      command: "cmd.exe",
+      args: ["/d", "/s", "/c", bin, ...args],
+      options: { windowsHide: true },
     };
   }
   return {
@@ -86,11 +89,55 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-function isRegularFile(filePath) {
+function isExecutableFile(filePath, platform = process.platform) {
   try {
-    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      return false;
+    }
+    if (platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
+  }
+}
+
+function inspectExplicitBinary(varName, filePath, platform = process.platform) {
+  try {
+    if (!fs.existsSync(filePath)) {
+      return {
+        binary: null,
+        error: `${varName} points to a path that does not exist. Update or unset ${varName} to use default fast-agent discovery.`,
+      };
+    }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      return {
+        binary: null,
+        error: `${varName} must point to a file, not a directory. Update or unset ${varName} to use default fast-agent discovery.`,
+      };
+    }
+    if (platform !== "win32") {
+      try {
+        fs.accessSync(filePath, fs.constants.X_OK);
+      } catch (accessErr) {
+        const code =
+          typeof accessErr?.code === "string" && /^[A-Z0-9_]+$/.test(accessErr.code)
+            ? accessErr.code
+            : "EACCES";
+        return {
+          binary: null,
+          error: `${varName} points to a non-executable file (${code}). Ensure the binary is executable (chmod +x) or update or unset ${varName}.`,
+        };
+      }
+    }
+    return { binary: filePath, error: null };
+  } catch {
+    return {
+      binary: null,
+      error: `${varName} could not be accessed. Verify permissions or update or unset ${varName}.`,
+    };
   }
 }
 
@@ -102,28 +149,30 @@ function isAcpEntrypointName(binPath) {
 export function discoverFastAgentLaunch(env = process.env, platform = process.platform) {
   const acpOverride = String(env.FAST_AGENT_ACP_BINARY || "").trim();
   if (acpOverride) {
-    if (isRegularFile(acpOverride)) {
-      return { binary: acpOverride, mode: "acp", source: "FAST_AGENT_ACP_BINARY", error: null };
+    const inspected = inspectExplicitBinary("FAST_AGENT_ACP_BINARY", acpOverride, platform);
+    if (inspected.binary) {
+      return { binary: inspected.binary, mode: "acp", source: "FAST_AGENT_ACP_BINARY", error: null };
     }
     return {
       binary: null,
       mode: null,
       source: "FAST_AGENT_ACP_BINARY",
-      error: "FAST_AGENT_ACP_BINARY does not point to an existing executable file.",
+      error: inspected.error,
     };
   }
 
   const cliOverride = String(env.FAST_AGENT_BINARY || "").trim();
   if (cliOverride) {
-    if (isRegularFile(cliOverride)) {
-      const mode = isAcpEntrypointName(cliOverride) ? "acp" : "serve";
-      return { binary: cliOverride, mode, source: "FAST_AGENT_BINARY", error: null };
+    const inspected = inspectExplicitBinary("FAST_AGENT_BINARY", cliOverride, platform);
+    if (inspected.binary) {
+      const mode = isAcpEntrypointName(inspected.binary) ? "acp" : "serve";
+      return { binary: inspected.binary, mode, source: "FAST_AGENT_BINARY", error: null };
     }
     return {
       binary: null,
       mode: null,
       source: "FAST_AGENT_BINARY",
-      error: "FAST_AGENT_BINARY does not point to an existing executable file.",
+      error: inspected.error,
     };
   }
 
@@ -150,7 +199,7 @@ export function discoverFastAgentLaunch(env = process.env, platform = process.pl
     for (const dir of [...pathDirs, ...userDirs]) {
       for (const ext of exts) {
         const full = path.join(dir, `${name}${ext}`);
-        if (isRegularFile(full)) {
+        if (isExecutableFile(full, platform)) {
           return { binary: full, mode, source: "auto", error: null };
         }
       }

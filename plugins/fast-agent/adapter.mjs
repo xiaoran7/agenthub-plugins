@@ -30,9 +30,147 @@ export {
 } from "./support.mjs";
 
 const PLUGIN_NAME = "agenthub-fast-agent-acp";
-const PLUGIN_VERSION = "1.0.0";
-const PROBE_TIMEOUT_MS = 2500;
+const PLUGIN_VERSION = "1.0.1";
+const STDERR_CAPTURE_LIMIT = 4096;
+const PROBE_MAX_BUFFER = 1024 * 1024;
+const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
 const MAX_DISCOVER_PAGES = 20;
+
+function resolveTimeoutMs(envName, fallbackMs) {
+  const raw = String(process.env[envName] || "").trim();
+  if (!/^\d+$/.test(raw)) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallbackMs;
+}
+
+function formatDuration(ms) {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function createStderrCollector(limit = STDERR_CAPTURE_LIMIT) {
+  let text = "";
+  let bytes = 0;
+  return {
+    append(chunk) {
+      if (bytes >= limit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = limit - bytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      text += slice.toString("utf8");
+      bytes += slice.length;
+    },
+    getText() {
+      return text.trim();
+    },
+  };
+}
+
+function formatFastAgentSpawnError(err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  if (code === "EACCES" || code === "EPERM") {
+    return `Failed to launch Fast Agent ACP (${code}): permission denied. Ensure the binary is executable (chmod +x) or update FAST_AGENT_ACP_BINARY / FAST_AGENT_BINARY.`;
+  }
+  if (code === "ENOENT") {
+    return "Failed to launch Fast Agent ACP (ENOENT): executable or interpreter not found. Verify Fast Agent is installed or update FAST_AGENT_ACP_BINARY / FAST_AGENT_BINARY.";
+  }
+  if (code === "ENOEXEC") {
+    return "Failed to launch Fast Agent ACP (ENOEXEC): invalid executable format. Verify FAST_AGENT_ACP_BINARY / FAST_AGENT_BINARY points to a runnable executable.";
+  }
+  const safeCode = typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? code : "spawn_failed";
+  return `Failed to launch Fast Agent ACP (${safeCode}). Verify Fast Agent is installed and FAST_AGENT_ACP_BINARY / FAST_AGENT_BINARY points to a valid executable.`;
+}
+
+function classifyFastAgentExitDiagnostics(code, signal, stderrText) {
+  if (signal) {
+    return {
+      category: "signal termination",
+      hint: "Retry the request or run 'fast-agent-acp --version' in a terminal to check your installation.",
+    };
+  }
+  const text = String(stderrText || "");
+  if (
+    /\b(unauthenticated|unauthorized|auth(?:entication|orization)?\s*(?:required|failed|error|expired)|invalid\s+api[\s_-]?key|api[\s_-]?key\s+(?:missing|invalid|required)|please\s+(?:sign\s*in|log\s*in|login|authenticate)|not\s+(?:logged|signed)\s+in|401)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "authentication error",
+      hint: "Verify your Fast Agent provider credentials or API key configuration in a terminal.",
+    };
+  }
+  if (/\b(eacces|eperm|permission\s+denied)\b/i.test(text)) {
+    return {
+      category: "permission error",
+      hint: "Check executable and workspace file permissions, then verify 'fast-agent-acp --version' in a terminal.",
+    };
+  }
+  if (
+    code === 127 ||
+    /\b(enoent|command\s+not\s+found|cannot\s+find\s+module|err_module_not_found|modulenotfounderror)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "missing binary or dependency",
+      hint: "Verify that Fast Agent CLI and its runtime dependencies are installed properly, or update FAST_AGENT_ACP_BINARY / FAST_AGENT_BINARY.",
+    };
+  }
+  if (
+    /\b(econnrefused|econnreset|etimedout|enotfound|fetch\s+failed|network\s+error|rate[\s_-]?limit|too\s+many\s+requests|429)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      category: "network or rate-limit error",
+      hint: "Check your network connection and provider rate limits, then retry.",
+    };
+  }
+  return {
+    category: "process exit error",
+    hint: "Run 'fast-agent-acp --version' in a terminal to inspect local diagnostics and check your installation.",
+  };
+}
+
+function formatFastAgentExitError(code, signal, stderrText) {
+  const status = signal
+    ? `terminated by signal ${signal}`
+    : `exited with code ${code ?? "unknown"}`;
+  const { category, hint } = classifyFastAgentExitDiagnostics(code, signal, stderrText);
+  return `Fast Agent ACP process ${status} (${category}). ${hint}`;
+}
+
+function extractSanitizedVersion(stdout) {
+  const lines = String(stdout || "").split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^(?:fast-agent(?:-acp)?(?:\s+version)?\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?$/i.test(line)) {
+      return line.slice(0, 80);
+    }
+  }
+  return null;
+}
+
+function forceKillChild(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    if (process.platform === "win32" && proc.pid) {
+      const result = spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 2000,
+      });
+      if (result.status === 0) return;
+    }
+    proc.kill("SIGKILL");
+  } catch {
+    // Ignore ESRCH or already-exited child errors
+  }
+}
 
 const CAPABILITIES = Object.freeze({
   discover: true,
@@ -68,12 +206,16 @@ const historyCollectors = new Map();
 const historyInFlight = new Map();
 const sessionChains = new Map();
 
-function writeToChild(msg) {
-  if (!childProc || childProc.killed || childProc.exitCode !== null || !childProc.stdin.writable) {
+function isChildAlive(proc) {
+  return Boolean(proc && !proc.killed && proc.exitCode === null && proc.signalCode === null);
+}
+
+function writeToChild(msg, targetProc = childProc) {
+  if (!isChildAlive(targetProc) || !targetProc.stdin?.writable) {
     return false;
   }
   try {
-    childProc.stdin.write(JSON.stringify(msg) + "\n");
+    targetProc.stdin.write(JSON.stringify(msg) + "\n");
     return true;
   } catch {
     return false;
@@ -86,25 +228,41 @@ function cancelPendingPermissionsForSession(nativeSessionId) {
       continue;
     }
     pendingPermissions.delete(hostReqId);
-    writeToChild({
-      jsonrpc: "2.0",
-      id: entry.childReqId,
-      result: { outcome: { outcome: "cancelled" } },
-    });
+    if (entry.proc === childProc && isChildAlive(entry.proc)) {
+      writeToChild(
+        {
+          jsonrpc: "2.0",
+          id: entry.childReqId,
+          result: { outcome: { outcome: "cancelled" } },
+        },
+        entry.proc,
+      );
+    }
   }
 }
 
-function handleChildExit(reason) {
+function handleChildExit(proc, reason) {
   const err = new Error(reason || "fast-agent ACP process exited unexpectedly");
 
-  for (const [, p] of childPending.entries()) {
+  for (const [key, p] of Array.from(childPending.entries())) {
+    if (p.proc !== proc) continue;
+    childPending.delete(key);
     if (p.timer) clearTimeout(p.timer);
     p.reject(err);
   }
-  childPending.clear();
-  pendingPermissions.clear();
+
+  for (const [hostReqId, entry] of Array.from(pendingPermissions.entries())) {
+    if (entry.proc === proc) {
+      pendingPermissions.delete(hostReqId);
+    }
+  }
+
+  if (childProc !== proc) {
+    return;
+  }
 
   for (const [nativeSessionId, promptState] of Array.from(activePrompts.entries())) {
+    if (promptState.proc && promptState.proc !== proc) continue;
     if (promptState.cancelTimer) clearTimeout(promptState.cancelTimer);
     activePrompts.delete(nativeSessionId);
     if (!promptState.settled) {
@@ -124,7 +282,7 @@ function handleChildExit(reason) {
 }
 
 function ensureFastAgentChild() {
-  if (childProc && !childProc.killed && childProc.exitCode === null) {
+  if (isChildAlive(childProc)) {
     return childProc;
   }
   const launch = discoverFastAgentLaunch();
@@ -134,18 +292,22 @@ function ensureFastAgentChild() {
   const spawnArgs = getAcpSpawnArgs(launch.binary, launch.mode);
   const spec = resolveSpawnSpec(launch.binary, spawnArgs);
   const proc = spawn(spec.command, spec.args, {
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "pipe"],
     ...spec.options,
   });
   childProc = proc;
   childInitialized = false;
   childInitPromise = null;
-  proc.stdin.on("error", () => {
-    if (childProc === proc) {
-      proc.kill();
-      handleChildExit("Fast Agent ACP input stream closed");
-    }
-  });
+
+  const stderrCollector = createStderrCollector(STDERR_CAPTURE_LIMIT);
+  if (proc.stderr) {
+    proc.stderr.on("data", (chunk) => stderrCollector.append(chunk));
+  }
+  if (proc.stdin) {
+    proc.stdin.on("error", () => {
+      // Handled by proc error/close listeners
+    });
+  }
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
@@ -162,7 +324,7 @@ function ensureFastAgentChild() {
     if (msg.id !== undefined && msg.id !== null && msg.method === undefined) {
       const key = String(msg.id);
       const pending = childPending.get(key);
-      if (pending) {
+      if (pending && pending.proc === proc) {
         childPending.delete(key);
         if (pending.timer) clearTimeout(pending.timer);
         if (msg.error) {
@@ -199,17 +361,21 @@ function ensureFastAgentChild() {
     if (msg.method === "session/request_permission" && msg.id !== undefined && msg.id !== null) {
       const nativeId = String(msg.params?.sessionId || "");
       const promptState = activePrompts.get(nativeId);
-      if (!promptState?.childReqKey || promptState.cancelling) {
-        writeToChild({
-          jsonrpc: "2.0",
-          id: msg.id,
-          result: { outcome: { outcome: "cancelled" } },
-        });
+      if (!promptState?.childReqKey || promptState.cancelling || promptState.proc !== proc) {
+        writeToChild(
+          {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { outcome: { outcome: "cancelled" } },
+          },
+          proc,
+        );
         return;
       }
       permSeq += 1;
       const hostReqId = `fastagentperm_${Date.now()}_${permSeq}`;
       pendingPermissions.set(hostReqId, {
+        proc,
         childReqId: msg.id,
         nativeSessionId: nativeId,
       });
@@ -226,23 +392,27 @@ function ensureFastAgentChild() {
     }
   });
 
+  let closed = false;
   proc.on("error", (err) => {
-    if (childProc === proc) {
-      handleChildExit(`fast-agent ACP spawn error (${err.code || "spawn_failed"})`);
-    }
+    if (closed) return;
+    closed = true;
+    handleChildExit(proc, formatFastAgentSpawnError(err));
   });
 
-  proc.on("exit", (code, signal) => {
-    if (childProc === proc) {
-      const detail = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
-      handleChildExit(`fast-agent ACP exited (${detail})`);
-    }
+  proc.on("close", (code, signal) => {
+    if (closed) return;
+    closed = true;
+    handleChildExit(proc, formatFastAgentExitError(code, signal, stderrCollector.getText()));
   });
 
   return proc;
 }
 
-function childRequest(method, params, timeoutMs = 30_000) {
+function childRequest(
+  method,
+  params,
+  timeoutMs = resolveTimeoutMs("FAST_AGENT_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS),
+) {
   const proc = ensureFastAgentChild();
   const id = childNextId++;
   const key = String(id);
@@ -252,13 +422,19 @@ function childRequest(method, params, timeoutMs = 30_000) {
       timer = setTimeout(() => {
         if (childPending.has(key)) {
           childPending.delete(key);
-          if (method === "initialize" && childProc === proc) proc.kill("SIGKILL");
-          reject(new Error(`fast-agent ACP request timed out: ${method}`));
+          const timeoutErr = new Error(
+            `fast-agent ACP request timed out after ${formatDuration(timeoutMs)}: ${method}`,
+          );
+          if (childProc === proc) {
+            forceKillChild(proc);
+            handleChildExit(proc, timeoutErr.message);
+          }
+          reject(timeoutErr);
         }
       }, timeoutMs);
     }
-    childPending.set(key, { resolve, reject, timer });
-    const ok = writeToChild({ jsonrpc: "2.0", id, method, params });
+    childPending.set(key, { resolve, reject, timer, proc });
+    const ok = writeToChild({ jsonrpc: "2.0", id, method, params }, proc);
     if (!ok) {
       childPending.delete(key);
       if (timer) clearTimeout(timer);
@@ -267,12 +443,14 @@ function childRequest(method, params, timeoutMs = 30_000) {
   });
 }
 
-async function ensureChildInit(timeoutMs = getMetaTimeoutMs()) {
-  ensureFastAgentChild();
-  if (childInitialized) return;
+async function ensureChildInit(
+  timeoutMs = resolveTimeoutMs("FAST_AGENT_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS),
+) {
+  const proc = ensureFastAgentChild();
+  if (childInitialized && childProc === proc) return;
   if (childInitPromise) return childInitPromise;
   childInitPromise = (async () => {
-    await childRequest(
+    const res = await childRequest(
       "initialize",
       {
         protocolVersion: 1,
@@ -281,12 +459,26 @@ async function ensureChildInit(timeoutMs = getMetaTimeoutMs()) {
       },
       timeoutMs,
     );
-    childInitialized = true;
+    if (res?.protocolVersion !== 1) {
+      const err = new Error(
+        "Fast Agent ACP initialize returned unsupported protocolVersion (expected 1).",
+      );
+      if (childProc === proc) {
+        forceKillChild(proc);
+        handleChildExit(proc, err.message);
+      }
+      throw err;
+    }
+    if (childProc === proc) {
+      childInitialized = true;
+    }
   })();
   try {
     await childInitPromise;
   } finally {
-    childInitPromise = null;
+    if (childProc === proc) {
+      childInitPromise = null;
+    }
   }
 }
 
@@ -301,9 +493,7 @@ function handleSessionCancel(params = {}, requestId = undefined) {
   const promptState = nativeId ? activePrompts.get(nativeId) : null;
   const shouldForwardCancel =
     Boolean(nativeId) &&
-    childProc &&
-    !childProc.killed &&
-    childProc.exitCode === null &&
+    isChildAlive(childProc) &&
     !historyCollectors.has(nativeId);
   if (shouldForwardCancel) {
     writeToChild({
@@ -530,59 +720,70 @@ function probeFastAgent() {
     };
   }
 
+  const probeTimeoutMs = resolveTimeoutMs("FAST_AGENT_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
+
   try {
     const probeSpec = resolveSpawnSpec(launch.binary, ["--version"]);
     const out = spawnSync(probeSpec.command, probeSpec.args, {
       encoding: "utf8",
-      timeout: PROBE_TIMEOUT_MS,
+      timeout: probeTimeoutMs,
       killSignal: "SIGKILL",
-      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: PROBE_MAX_BUFFER,
+      stdio: ["ignore", "pipe", "pipe"],
       ...probeSpec.options,
     });
 
     if (out.error) {
       const code = out.error.code || "spawn_error";
+      if (code === "ETIMEDOUT") {
+        return {
+          available: false,
+          binary_path: null,
+          version: null,
+          error: `fast-agent version probe timed out after ${formatDuration(probeTimeoutMs)} (ETIMEDOUT). Verify the binary is responsive or adjust FAST_AGENT_PROBE_TIMEOUT_MS.`,
+        };
+      }
+      const safeCode = typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? code : "spawn_error";
       return {
         available: false,
-        binary_path: launch.binary,
+        binary_path: null,
         version: null,
-        error: `Failed to execute fast-agent binary (${code}). Verify executable permissions or FAST_AGENT_ACP_BINARY / FAST_AGENT_BINARY.`,
+        error: `Failed to execute fast-agent binary (${safeCode}). Verify executable permissions or FAST_AGENT_ACP_BINARY / FAST_AGENT_BINARY.`,
       };
     }
 
     if (out.signal) {
       return {
         available: false,
-        binary_path: launch.binary,
+        binary_path: null,
         version: null,
         error: `fast-agent version probe terminated by signal ${out.signal}.`,
       };
     }
 
     if (out.status !== 0) {
+      const stderrText = String(out.stderr || "").slice(0, STDERR_CAPTURE_LIMIT);
+      const { category, hint } = classifyFastAgentExitDiagnostics(out.status, null, stderrText);
       return {
         available: false,
-        binary_path: launch.binary,
+        binary_path: null,
         version: null,
-        error: `fast-agent version probe exited with code ${out.status ?? "unknown"}.`,
+        error: `fast-agent version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
       };
     }
 
-    const firstLine = String(out.stdout || "")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find(Boolean);
+    const version = extractSanitizedVersion(out.stdout);
 
     return {
       available: true,
       binary_path: launch.binary,
-      version: firstLine ? firstLine.slice(0, 80) : null,
+      version,
       error: null,
     };
   } catch {
     return {
       available: false,
-      binary_path: launch.binary,
+      binary_path: null,
       version: null,
       error: "Failed to probe fast-agent binary. Verify executable permissions and configuration.",
     };
@@ -717,6 +918,7 @@ async function handleRequest(msg) {
 
         const promptState = {
           hostReqId: id,
+          proc: null,
           childReqKey: null,
           cancelling: false,
           settled: false,
@@ -763,6 +965,12 @@ async function handleRequest(msg) {
             return;
           }
 
+          const proc = ensureFastAgentChild();
+          promptState.proc = proc;
+          const promptTimeoutMs = resolveTimeoutMs(
+            "FAST_AGENT_PROMPT_TIMEOUT_MS",
+            DEFAULT_PROMPT_TIMEOUT_MS,
+          );
           const nextParams = { ...params, sessionId: nativeId };
           const reqId = childNextId++;
           const reqKey = String(reqId);
@@ -770,17 +978,29 @@ async function handleRequest(msg) {
 
           const childPromise = new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
+              if (!childPending.has(reqKey)) return;
               childPending.delete(reqKey);
-              writeToChild({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: nativeId } });
-              reject(new Error("Fast Agent ACP request timed out: session/prompt"));
-            }, 600_000);
-            childPending.set(reqKey, { resolve, reject, timer });
-            const ok = writeToChild({
-              jsonrpc: "2.0",
-              id: reqId,
-              method: "session/prompt",
-              params: nextParams,
-            });
+              cancelPendingPermissionsForSession(nativeId);
+              writeToChild(
+                { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: nativeId } },
+                proc,
+              );
+              reject(
+                new Error(
+                  `Fast Agent ACP request timed out after ${formatDuration(promptTimeoutMs)}: session/prompt`,
+                ),
+              );
+            }, promptTimeoutMs);
+            childPending.set(reqKey, { resolve, reject, timer, proc });
+            const ok = writeToChild(
+              {
+                jsonrpc: "2.0",
+                id: reqId,
+                method: "session/prompt",
+                params: nextParams,
+              },
+              proc,
+            );
             if (!ok) {
               childPending.delete(reqKey);
               clearTimeout(timer);
@@ -846,6 +1066,31 @@ async function handleRequest(msg) {
   }
 }
 
+function shutdownChild() {
+  const proc = childProc;
+  pendingPermissions.clear();
+  childProc = null;
+  childInitialized = false;
+  childInitPromise = null;
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+    return;
+  }
+  try {
+    proc.stdin?.end();
+  } catch {
+    // Ignore already-closed stdin
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // Ignore ESRCH or already-exited child
+  }
+  const timer = setTimeout(() => {
+    forceKillChild(proc);
+  }, 500);
+  proc.once("exit", () => clearTimeout(timer));
+}
+
 const isMain =
   Boolean(process.argv[1]) &&
   import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
@@ -867,10 +1112,12 @@ if (isMain) {
       const perm = pendingPermissions.get(key);
       if (perm) {
         pendingPermissions.delete(key);
-        if (msg.error) {
-          writeToChild({ jsonrpc: "2.0", id: perm.childReqId, error: msg.error });
-        } else {
-          writeToChild({ jsonrpc: "2.0", id: perm.childReqId, result: msg.result });
+        if (perm.proc === childProc && isChildAlive(perm.proc)) {
+          if (msg.error) {
+            writeToChild({ jsonrpc: "2.0", id: perm.childReqId, error: msg.error }, perm.proc);
+          } else {
+            writeToChild({ jsonrpc: "2.0", id: perm.childReqId, result: msg.result }, perm.proc);
+          }
         }
       }
       return;
@@ -886,13 +1133,7 @@ if (isMain) {
     }
   });
 
-  rl.on("close", () => {
-    if (childProc && !childProc.killed) {
-      try {
-        childProc.kill();
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
-  });
+  rl.on("close", shutdownChild);
+  process.once("SIGTERM", () => rl.close());
+  process.once("SIGINT", () => rl.close());
 }
