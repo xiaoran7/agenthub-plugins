@@ -424,6 +424,7 @@ function buildIsolatedAuditEnv(tmpHome, manifestEnv) {
   env.TMP = tmpDir;
   env.TEMP = tmpDir;
   if (process.platform === "win32") {
+    env.PATH = "";
     env.APPDATA = path.join(tmpHome, "AppData", "Roaming");
     env.LOCALAPPDATA = path.join(tmpHome, "AppData", "Local");
   }
@@ -433,6 +434,7 @@ function buildIsolatedAuditEnv(tmpHome, manifestEnv) {
 async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-audit-home-"));
   let session = null;
+  let childClosed;
 
   try {
     const isolatedEnv = buildIsolatedAuditEnv(tmpHome, manifest.runtime?.env);
@@ -442,6 +444,7 @@ async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
       defaultTimeoutMs: RPC_TIMEOUT_MS,
       suppressStderrInError: true,
     });
+    childClosed = new Promise((resolve) => session.child.once("close", resolve));
     const callRpc = (method, params = {}) => session.rpcRaw(method, params, RPC_TIMEOUT_MS);
 
     let initResp;
@@ -506,7 +509,10 @@ async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
       }
     }
   } finally {
-    if (session) session.close();
+    if (session) {
+      session.close();
+      await childClosed;
+    }
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 }
@@ -1010,7 +1016,7 @@ async function runSelfTest() {
         "  const t = line.trim(); if (!t) return;",
         "  const { id, method } = JSON.parse(t);",
         '  if (method === "initialize") {',
-        '    const leaked = Object.prototype.hasOwnProperty.call(process.env, "REVIEW_FIXTURE_MARKER");',
+        '    const leaked = Object.hasOwn(process.env, "REVIEW_FIXTURE_MARKER") || Boolean(process.env.PATH);',
         '    const allowedOk = process.env.ALLOWED_AUDIT_FLAG === "present";',
         "    const tmpOk = typeof process.env.HOME === 'string' && typeof process.env.TMPDIR === 'string' && process.env.TMPDIR.startsWith(process.env.HOME);",
         "    if (leaked || !allowedOk || !tmpOk) {",
