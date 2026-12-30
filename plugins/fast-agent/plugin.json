@@ -3,7 +3,7 @@
   "id": "fast_agent",
   "name": "Fast Agent",
   "display_name": "Fast Agent",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "Fast Agent native ACP stdio adapter supporting session discovery, replay history, streaming prompts, and interactive tool approvals",
   "author": "Tanner",
