@@ -1846,7 +1846,7 @@
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "category": "agent",
       "description": "ZCode ACP 适配插件，支持本地 SQLite 会话发现、历史回放、模型列表与双向审批",
       "author": "Tanner",
@@ -1887,8 +1887,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/zcode/adapter.mjs",
-          "sha256": "b8334c5052dbd57342cdc4cf7f0bcad66685efa505707369318896f78e17430e",
-          "size": 34119
+          "sha256": "ec3631679a9c38a71a65d3fbc6fedec531b93517f2f78f178389edf87806404f",
+          "size": 40748
         },
         {
           "path": "icon.png",
@@ -1899,7 +1899,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/zcode/plugin.json",
-          "sha256": "c4ac9d2f546a94604b4443f54f2bd69eeb8580d783295900e1293242aab0b1ed",
+          "sha256": "816a453eef859301fba13fcc75c2a44e7459d2be0f69a556ec75c20eb75b4e20",
           "size": 911
         }
       ]

@@ -3,7 +3,7 @@
   "id": "zcode",
   "name": "ZCode",
   "display_name": "ZCode Agent",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "category": "agent",
   "description": "ZCode ACP 适配插件，支持本地 SQLite 会话发现、历史回放、模型列表与双向审批",
   "author": "Tanner",
