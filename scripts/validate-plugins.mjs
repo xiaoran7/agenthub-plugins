@@ -6862,6 +6862,147 @@ rl.on("line", async (line) => {
   }
   console.log("PASS: augment_code probe, discovery, history, models & path-traversal tests");
 
+  // Augment Test 1b: Async cached discovery, untitled title scanning, edit invalidation, deletion pruning & subdir symlink rejection
+  const augCacheDataDir = path.join(tmpHome, "augment-cache-data");
+  const augCacheSessionsDir = path.join(augCacheDataDir, "sessions-v2");
+  fs.mkdirSync(augCacheSessionsDir, { recursive: true });
+
+  const untitledJsonPath = path.join(augCacheSessionsDir, "aug_untitled_json.json");
+  const untitledJsonlPath = path.join(augCacheSessionsDir, "aug_untitled_jsonl.jsonl");
+  const fixedBaseTime = new Date("2026-12-20T01:00:00.000Z");
+
+  fs.writeFileSync(
+    untitledJsonPath,
+    JSON.stringify({
+      sessionId: "aug_untitled_json",
+      workspaceRoot: "/tmp/aug-untitled-json",
+      model: "claude-sonnet-4",
+      updatedAt: "2026-12-20T01:00:00.000Z",
+      messages: [
+        { role: "assistant", content: "preamble before user prompt" },
+        { role: "user", content: "   " },
+        { role: "user", content: "First untitled JSON prompt" },
+        { role: "assistant", content: "JSON reply" },
+      ],
+    }),
+  );
+  fs.utimesSync(untitledJsonPath, fixedBaseTime, fixedBaseTime);
+
+  fs.writeFileSync(
+    untitledJsonlPath,
+    [
+      JSON.stringify({ sessionId: "aug_untitled_jsonl", workspaceRoot: "/tmp/aug-untitled-jsonl" }),
+      JSON.stringify({ sessionId: "aug_untitled_jsonl", model: "gpt-5", updatedAt: "2026-12-20T02:00:00.000Z" }),
+      JSON.stringify({ request_message: "   ", response_text: "ignored empty prompt" }),
+      JSON.stringify({ request_message: "First untitled JSONL prompt", response_text: "JSONL reply" }),
+    ].join("\n") + "\n",
+  );
+  fs.utimesSync(untitledJsonlPath, fixedBaseTime, fixedBaseTime);
+
+  const augSubSymDir = path.join(augCacheSessionsDir, "sym_sub_escape");
+  fs.mkdirSync(augSubSymDir, { recursive: true });
+  let augSubSymCreated = false;
+  try {
+    fs.symlinkSync(augOutsideFile, path.join(augSubSymDir, "session.json"), "file");
+    augSubSymCreated = true;
+  } catch {
+    // Symlinks may require elevated privileges on Windows
+  }
+
+  const augCacheSess = startAdapterSession(augPluginDir, {
+    ...augBaseEnv,
+    AUGGIE_CODING_AGENT_DIR: augCacheDataDir,
+  });
+  try {
+    await augCacheSess.rpc("initialize", { protocolVersion: "1.0" });
+
+    // Cold scan + warm cached scan
+    const coldDisc = await augCacheSess.rpc("agenthub/discover", {});
+    const warmDisc = await augCacheSess.rpc("agenthub/discover", {});
+    assert.deepEqual(warmDisc, coldDisc, "Warm cached discovery must match cold discovery");
+    assert.equal(coldDisc.sessions.length, 2);
+    assert.equal(coldDisc.sessions[0].id, "augment_aug_untitled_jsonl");
+    assert.equal(coldDisc.sessions[0].title, "First untitled JSONL prompt");
+    assert.equal(coldDisc.sessions[0].cwd, "/tmp/aug-untitled-jsonl");
+    assert.equal(coldDisc.sessions[0].model, "gpt-5");
+    assert.equal(coldDisc.sessions[1].id, "augment_aug_untitled_json");
+    assert.equal(coldDisc.sessions[1].title, "First untitled JSON prompt");
+    assert.equal(coldDisc.sessions[1].cwd, "/tmp/aug-untitled-json");
+
+    if (augSubSymCreated) {
+      assert.ok(
+        !coldDisc.sessions.some((s) => s.id === "augment_sym_sub_escape" || s.id === "augment_outside"),
+        "Subdirectory symlink escape must not appear in discovery",
+      );
+      const subSymHist = await augCacheSess.rpc("agenthub/history", {
+        sessionId: "augment_sym_sub_escape",
+      });
+      assert.deepEqual(subSymHist.items, []);
+    }
+
+    // Same-size atomic replacement must invalidate cache via ino/ctimeMs
+    const replacedTmp = path.join(augCacheDataDir, "aug_untitled_json.tmp");
+    fs.writeFileSync(
+      replacedTmp,
+      JSON.stringify({
+        sessionId: "aug_untitled_json",
+        workspaceRoot: "/tmp/aug-untitled-json",
+        model: "claude-sonnet-4",
+        updatedAt: "2026-12-20T01:00:00.000Z",
+        messages: [
+          { role: "assistant", content: "preamble before user prompt" },
+          { role: "user", content: "   " },
+          { role: "user", content: "Edited atomic JSON prompt!" },
+          { role: "assistant", content: "JSON reply" },
+        ],
+      }),
+    );
+    fs.utimesSync(replacedTmp, fixedBaseTime, fixedBaseTime);
+    fs.renameSync(replacedTmp, untitledJsonPath);
+
+    const editedDisc = await augCacheSess.rpc("agenthub/discover", {});
+    const editedJson = editedDisc.sessions.find((s) => s.id === "augment_aug_untitled_json");
+    assert.equal(editedJson?.title, "Edited atomic JSON prompt!");
+    const editedHist = await augCacheSess.rpc("agenthub/history", {
+      sessionId: "augment_aug_untitled_json",
+    });
+    assert.ok(editedHist.items.some((item) => item.type === "userMessage" && item.text === "Edited atomic JSON prompt!"));
+
+    // Deleting a session file must prune it from discovery and cache
+    fs.unlinkSync(untitledJsonlPath);
+    const afterDeleteDisc = await augCacheSess.rpc("agenthub/discover", {});
+    assert.equal(afterDeleteDisc.sessions.length, 1);
+    assert.equal(afterDeleteDisc.sessions[0].id, "augment_aug_untitled_json");
+    const deletedHist = await augCacheSess.rpc("agenthub/history", {
+      sessionId: "augment_aug_untitled_jsonl",
+    });
+    assert.deepEqual(deletedHist.items, []);
+    const duplicate = path.join(augCacheSessionsDir, "aug_untitled_json.jsonl");
+    fs.writeFileSync(duplicate, [
+      JSON.stringify({ sessionId: "aug_untitled_json", updatedAt: "2026-12-21T02:00:00.000Z" }),
+      JSON.stringify({ request_message: "Newest entry", response_text: "New reply" }),
+    ].join("\n"));
+    const listed = await augCacheSess.rpc("agenthub/discover", {});
+    assert.deepEqual(listed.sessions.map(session => session.title), ["Newest entry"]);
+    const winner = await augCacheSess.rpc("agenthub/history", { sessionId: "augment_aug_untitled_json" });
+    assert.equal(winner.items[0]?.text, "Newest entry");
+    fs.unlinkSync(duplicate);
+    const fallback = await augCacheSess.rpc("agenthub/history", { sessionId: "augment_aug_untitled_json" });
+    assert.ok(fallback.items.some(item => item.text === "Edited atomic JSON prompt!"));
+    fs.writeFileSync(untitledJsonPath, JSON.stringify({
+      sessionId: "another-session", messages: [{ role: "user", content: "Different transcript" }],
+    }));
+    const mismatch = await augCacheSess.rpc("agenthub/history", { sessionId: "augment_aug_untitled_json" });
+    assert.deepEqual(mismatch.items, []);
+    const moved = await augCacheSess.rpc("agenthub/discover", {});
+    assert.equal(moved.sessions[0]?.id, "augment_another-session");
+    const renamed = await augCacheSess.rpc("agenthub/history", { sessionId: "augment_another-session" });
+    assert.equal(renamed.items[0]?.text, "Different transcript");
+    console.log("PASS: augment_code async cached discovery, untitled titles, invalidation & pruning tests");
+  } finally {
+    augCacheSess.close();
+  }
+
   // Augment Test 2: Two-turn session/new, session/prompt, streaming session/update, session/cancel & integer protocolVersion 1
   const repoA = path.join(tmpHome, "repo-a");
   const repoB = path.join(tmpHome, "repo-b");
