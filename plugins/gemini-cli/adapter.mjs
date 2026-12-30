@@ -7,12 +7,13 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-gemini-cli-acp";
-const PLUGIN_VERSION = "1.0.1";
+const PLUGIN_VERSION = "1.0.2";
 const TRANSCRIPT_IO_CONCURRENCY = 16;
 const STDERR_CAPTURE_LIMIT = 4096;
 const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_SHUTDOWN_GRACE_MS = 500;
 
 // Lightweight summary cache keyed by file path -> { mtimeMs, size, summary } (no messages retained).
 const transcriptSummaryCache = new Map();
@@ -73,9 +74,9 @@ function parseNpmCmdTarget(cmdPath) {
   try {
     const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
     const patterns = [
-      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"(?:%dp0%|%~dp0%?)[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
       /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
-      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+      /(?:%dp0%|%~dp0%?)[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
     ];
     for (const re of patterns) {
       const match = re.exec(content);
@@ -103,6 +104,9 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
       };
     }
     const unsafe = /[\r\n&|<>^%!"']/;
+    if (unsafe.test(String(bin))) {
+      throw new Error("Unsafe shell metacharacter in Windows command path");
+    }
     for (const arg of args) {
       if (unsafe.test(String(arg))) {
         throw new Error("Unsafe shell metacharacter in Windows command argument");
@@ -121,8 +125,20 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-function inspectGeminiBinary() {
-  const override = (process.env.GEMINI_BINARY || "").trim();
+function isExecutableFile(candidate, platform = process.platform) {
+  try {
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(candidate, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function inspectGeminiBinary(env = process.env, platform = process.platform) {
+  const override = String(env?.GEMINI_BINARY || "").trim();
   if (override) {
     try {
       if (!fs.existsSync(override)) {
@@ -137,6 +153,17 @@ function inspectGeminiBinary() {
           error: `GEMINI_BINARY must point to a file, not a directory: ${override}. Update or unset GEMINI_BINARY to use default Gemini CLI discovery.`,
         };
       }
+      if (platform !== "win32") {
+        try {
+          fs.accessSync(override, fs.constants.X_OK);
+        } catch (err) {
+          const code = err && typeof err === "object" && err.code ? err.code : "EACCES";
+          return {
+            binary: null,
+            error: `GEMINI_BINARY is not executable (permission error: ${code}): ${override}. Ensure the binary is executable (for example, chmod +x) or update GEMINI_BINARY.`,
+          };
+        }
+      }
       return { binary: override, error: null };
     } catch (err) {
       return {
@@ -145,21 +172,21 @@ function inspectGeminiBinary() {
       };
     }
   }
-  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  const home = env?.USERPROFILE || env?.HOME || os.homedir();
   const candidates = [
     path.join(home, ".local", "bin", "gemini"),
     path.join(home, ".local", "bin", "gemini.exe"),
     path.join(home, "AppData", "Roaming", "npm", "gemini.cmd"),
   ];
   for (const c of candidates) {
-    if (fs.existsSync(c) && fs.statSync(c).isFile()) return { binary: c, error: null };
+    if (isExecutableFile(c, platform)) return { binary: c, error: null };
   }
-  const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  const pathEnv = String(env?.PATH || "").split(path.delimiter).filter(Boolean);
+  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `gemini${ext}`);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) return { binary: full, error: null };
+      if (isExecutableFile(full, platform)) return { binary: full, error: null };
     }
   }
   return {
@@ -875,9 +902,60 @@ function sendError(id, code, message) {
 
 let childProc = null;
 let childInitialized = false;
+let childInitPromise = null;
+let childInitProc = null;
 let childNextId = 1;
 const childPending = new Map();
 const hostPermissions = new Map();
+let shuttingDown = false;
+
+function isChildWritable(proc) {
+  return Boolean(
+    proc &&
+      !proc.killed &&
+      proc.exitCode === null &&
+      proc.signalCode === null &&
+      proc.stdin &&
+      !proc.stdin.destroyed &&
+      proc.stdin.writable,
+  );
+}
+
+function forceKillChild(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    if (process.platform === "win32" && proc.pid) {
+      const result = spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 2000,
+      });
+      if (result.status === 0) return;
+    }
+    proc.kill("SIGKILL");
+  } catch {
+    // ignore
+  }
+}
+
+function extractGeminiVersion(stdout) {
+  const text = String(stdout || "").slice(0, 4096);
+  const semverMatch = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b/.exec(text);
+  if (semverMatch) {
+    return semverMatch[1].slice(0, 64);
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tokenMatch = /^(?:gemini(?:-cli)?\s+)?v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/i.exec(
+      line,
+    );
+    if (tokenMatch) {
+      return tokenMatch[1].slice(0, 64);
+    }
+  }
+  return null;
+}
 
 function formatGeminiSpawnError(bin, err) {
   const code = err && typeof err === "object" ? err.code : undefined;
@@ -974,7 +1052,7 @@ function probeGeminiBinary(bin) {
   } catch {
     return {
       available: false,
-      binary_path: bin,
+      binary_path: null,
       version: null,
       error: "Gemini CLI version probe failed (invalid executable specification). Verify GEMINI_BINARY points to a valid executable.",
     };
@@ -982,13 +1060,14 @@ function probeGeminiBinary(bin) {
   const out = spawnSync(probeSpec.command, probeSpec.args, {
     encoding: "utf8",
     timeout: probeTimeoutMs,
+    killSignal: "SIGKILL",
     maxBuffer: 1024 * 1024,
     ...probeSpec.options,
   });
   if (out.error) {
     return {
       available: false,
-      binary_path: bin,
+      binary_path: null,
       version: null,
       error: classifyGeminiProbeSpawnError(out.error, probeTimeoutMs),
     };
@@ -998,7 +1077,7 @@ function probeGeminiBinary(bin) {
     const { category, hint } = classifyGeminiExitDiagnostics(out.status, out.signal, stderrText);
     return {
       available: false,
-      binary_path: bin,
+      binary_path: null,
       version: null,
       error: `Gemini CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
     };
@@ -1008,7 +1087,7 @@ function probeGeminiBinary(bin) {
     const { category, hint } = classifyGeminiExitDiagnostics(out.status, null, stderrText);
     return {
       available: false,
-      binary_path: bin,
+      binary_path: null,
       version: null,
       error: `Gemini CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
     };
@@ -1016,7 +1095,7 @@ function probeGeminiBinary(bin) {
   return {
     available: true,
     binary_path: bin,
-    version: (out.stdout || "").trim().slice(0, 80) || null,
+    version: extractGeminiVersion(out.stdout),
     error: null,
   };
 }
@@ -1029,8 +1108,11 @@ function ensureGeminiChild() {
   if (!bin) throw new Error(error);
   const spec = resolveSpawnSpec(bin, ["--experimental-acp"]);
   const proc = spawn(spec.command, spec.args, { stdio: ["pipe", "pipe", "pipe"], ...spec.options });
+  hostPermissions.clear();
   childProc = proc;
   childInitialized = false;
+  childInitPromise = null;
+  childInitProc = null;
 
   const stderrCollector = createStderrCollector();
   if (proc.stderr) {
@@ -1050,6 +1132,10 @@ function ensureGeminiChild() {
       clearTimeout(p.timer);
       p.reject(err);
     }
+    if (childInitProc === proc) {
+      childInitPromise = null;
+      childInitProc = null;
+    }
     if (childProc === proc) {
       hostPermissions.clear();
       childProc = null;
@@ -1059,6 +1145,7 @@ function ensureGeminiChild() {
 
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
+    if (childProc !== proc || proc.killed) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -1132,11 +1219,7 @@ function childRequest(method, params) {
           // ignore
         }
       } else if (!childInitialized && childProc === proc && !proc.killed) {
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        forceKillChild(proc);
       }
       reject(
         new Error(
@@ -1160,14 +1243,79 @@ function childRequest(method, params) {
 }
 
 async function ensureChildInit() {
-  ensureGeminiChild();
-  if (childInitialized) return;
-  await childRequest("initialize", {
-    protocolVersion: "1.0",
-    clientInfo: { name: "AgentHub", version: "2.8.0" },
-    clientCapabilities: {},
-  });
-  childInitialized = true;
+  const proc = ensureGeminiChild();
+  if (childInitialized && childProc === proc) return;
+  if (childInitPromise && childInitProc === proc) {
+    return childInitPromise;
+  }
+  childInitProc = proc;
+  const pendingInit = (async () => {
+    try {
+      await childRequest("initialize", {
+        protocolVersion: "1.0",
+        clientInfo: { name: "AgentHub", version: "2.8.0" },
+        clientCapabilities: {},
+      });
+      if (childProc === proc) {
+        childInitialized = true;
+      }
+    } catch (err) {
+      if (childProc === proc) {
+        childInitialized = false;
+      }
+      throw err;
+    } finally {
+      if (childInitProc === proc) {
+        childInitPromise = null;
+        childInitProc = null;
+      }
+    }
+  })();
+  childInitPromise = pendingInit;
+  return pendingInit;
+}
+
+async function shutdownAdapter(exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const proc = childProc;
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+    process.exit(exitCode);
+    return;
+  }
+  const waitForExit = (timeoutMs) =>
+    new Promise((resolve) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        resolve();
+        return;
+      }
+      const onDone = () => {
+        clearTimeout(timer);
+        proc.removeListener("exit", onDone);
+        proc.removeListener("close", onDone);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        proc.removeListener("exit", onDone);
+        proc.removeListener("close", onDone);
+        resolve();
+      }, timeoutMs);
+      proc.once("exit", onDone);
+      proc.once("close", onDone);
+    });
+
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // ignore
+  }
+  const graceMs = resolveTimeoutMs("GEMINI_SHUTDOWN_GRACE_MS", DEFAULT_SHUTDOWN_GRACE_MS);
+  await waitForExit(graceMs);
+  if (proc.exitCode === null && proc.signalCode === null) {
+    forceKillChild(proc);
+    await waitForExit(200);
+  }
+  process.exit(exitCode);
 }
 
 async function handleRequest(msg) {
@@ -1261,18 +1409,33 @@ if (isMain) {
     } catch {
       return;
     }
-    if (msg.id !== undefined && msg.method === undefined) {
+    if (msg.id !== undefined && msg.id !== null && msg.method === undefined) {
       const childReqId = hostPermissions.get(String(msg.id));
-      if (childReqId !== undefined && childProc && !childProc.killed) {
+      if (childReqId !== undefined && isChildWritable(childProc)) {
         hostPermissions.delete(String(msg.id));
-        childProc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: childReqId, result: msg.result }) + "\n");
+        const reply =
+          msg.error !== undefined && msg.error !== null
+            ? { jsonrpc: "2.0", id: childReqId, error: msg.error }
+            : { jsonrpc: "2.0", id: childReqId, result: msg.result ?? null };
+        try {
+          childProc.stdin.write(JSON.stringify(reply) + "\n");
+        } catch {
+          // ignore write failures if child stdin already closed
+        }
       }
       return;
     }
     if (msg.method === "session/cancel") {
-      if (childProc && !childProc.killed) {
+      if (isChildWritable(childProc)) {
         const nextParams = { ...(msg.params || {}), sessionId: toNativeId(String(msg.params?.sessionId || "")) };
-        childProc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n");
+        try {
+          childProc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: nextParams }) + "\n");
+        } catch {
+          // ignore write failures if child stdin already closed
+        }
+      }
+      if (msg.id !== undefined && msg.id !== null) {
+        sendResult(msg.id, { cancelled: true });
       }
       return;
     }
@@ -1282,13 +1445,14 @@ if (isMain) {
   });
 
   rl.on("close", () => {
-    if (childProc && !childProc.killed) {
-      try {
-        childProc.kill();
-      } catch {
-        // ignore
-      }
-    }
-    process.exit(0);
+    void shutdownAdapter(0);
+  });
+
+  process.on("SIGTERM", () => {
+    void shutdownAdapter(0);
+  });
+
+  process.on("SIGINT", () => {
+    void shutdownAdapter(0);
   });
 }

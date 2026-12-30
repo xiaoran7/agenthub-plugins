@@ -608,7 +608,7 @@
       "id": "gemini_cli",
       "name": "Gemini CLI",
       "display_name": "Google Gemini CLI",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "category": "agent",
       "description": "Google Gemini CLI ACP 适配插件，支持本地对话发现、历史读取与官方 --experimental-acp 协议代理",
       "author": "Tanner",
@@ -643,8 +643,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/gemini-cli/adapter.mjs",
-          "sha256": "ec462f7a3a7a6b4ec445ff2f880db4999599d38572f7281c667544221a0015df",
-          "size": 41803
+          "sha256": "ee5fd9c10cffa9b603f816dd15df89e5c583bf1b3eb0435da4a0c1218dd75885",
+          "size": 46518
         },
         {
           "path": "icon.svg",
@@ -655,7 +655,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/gemini-cli/plugin.json",
-          "sha256": "dc8f0622a787fa643bc869aa29c13f1d2b7ed9b2f63df6c1c7aab1dbd13ff6ef",
+          "sha256": "1672ec6516897e8c4ae89788e30487580330ce22624afcb8c0154ea567741367",
           "size": 861
         }
       ]
