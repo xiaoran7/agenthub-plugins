@@ -68,6 +68,7 @@
 ### Fixed & Improved
 
 - **`gemini_cli` (`1.0.2`)**：转发宿主审批错误响应并安全处理 `id === 0` 与缺失 `result`（不自动批准），为带 `id` 的 `session/cancel` 返回 `{ cancelled: true }`，并通过 `childInitPromise` 去重并发 `initialize` 握手；在二进制发现中校验 POSIX 可执行权限并跳过不可执行文件，修复 Windows `%~dp0` `.cmd` 垫片匹配与 `bin` 壳元字符校验，探测超时使用 `SIGKILL`、失败返回 `binary_path: null` 并提取脱敏版本号；stdin EOF 及 `SIGTERM`/`SIGINT` 时先发 `SIGTERM` 等待再升级 `SIGKILL`/`taskkill` 回收子进程；在 `scripts/validate-plugins.mjs` 补齐隔离 fake-CLI 回归测试。
+- **`magpie` (`plugins/magpie/usage.mjs`)**: Restored safe slug-shaped `clean.err` fallback (`SAFE_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]{0,47}$/`, checking `err_type` before `err` and normalizing unsafe/prose values to `"http_error"`) and exported zero-dependency A5 host ingestion serializers (`HOST_PLUGIN_USAGE_SCHEMA_VERSION`, `toHostPluginUsageRecord`, `buildSanitizedPluginUsageBatch`) that strip internal `retried`/`recovered` keys, emit only the 17 allowed `SanitizedPluginUsageRecord` fields, and enforce `plugin_id: "magpie"`; added A5 contract and error-slug regression tests in `scripts/validate-magpie-usage.mjs` and refreshed `registry.json`.
 - **`qoder_cli` (`1.0.1`)**：离线版本只认 Qoder 包，探测与退出诊断不回显私有输出。校验 ACP v1，控制超时后重建进程，提示词超时取消对应会话，结束后丢弃过期审批。
 - **`openclaw` (`1.0.1`)**：探测失败不返回命令路径，版本字段不回显诊断。校验 ACP v1；控制请求超时、握手不兼容或关闭时回收子进程。提示词超时仅取消对应会话，丢弃过期审批。补并发恢复、超时与脱敏回归。
 - **`copilot_cli` (`1.0.1`)**：检查命令路径及 ACP 版本，拒绝不兼容的初始化；探测回收子进程后再返回，避免泄露版本、登录与探测错误中的私有数据。补齐超时、重试、审批清理与协议回归。
