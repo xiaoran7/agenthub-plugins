@@ -5,6 +5,7 @@
 ### Added & Changed
 
 - Gemini 初始化超时会回收忽略 `SIGTERM` 的子进程，替换进程时清除旧的权限请求并丢弃迟到的输出。隔离测试验证首次超时、旧进程退出和同一适配器再次创建会话。
+- `magpie`: sanitize HTTP client network errors into fixed allowlisted summaries (including `AggregateError` child code extraction) while exposing `networkCode`, preserve allowlisted degraded network error codes (`ECONNREFUSED`, `ECONNRESET`, `EHOSTUNREACH`, `ENETUNREACH`, `ENOTFOUND`, `EAI_AGAIN`) in `http-usage-source.mjs`, and add isolated local fake-server disconnect tests (closed port, pre-header drop, mid-body drop) to `scripts/validate-plugins.mjs` and `scripts/validate-magpie-usage.mjs`.
 - `pi_coding_agent`：将会话扫描、路径边界校验、记录解析与查找改为有界并发异步 I/O，按 `(mtimeMs, size, ctimeMs, ino)` 缓存解析结果并建立 `nativeId` 索引；补齐热缓存、等长原子替换失效、重名取新、目录切换清理、瞬时读错重试与符号链接逃逸拦截回归。
 - `openhands`：会话发现和历史读取改为有界异步处理，未变的事件与元数据复用缓存，读失败的摘要不缓存，下次发现重试。
 - `scripts`：补齐运行时环境变量与 Node 参数禁用清单，拒绝选项式入口和指向插件目录外的入口。统一审计与构建对工具、网关六项能力的校验，拦截重复别名及跨插件 ID、别名、默认前缀和旧前缀冲突。贡献指南同步更新。
