@@ -1654,7 +1654,7 @@ rl.on("line", (line) => {
   const grokEntry = registry.plugins.find((p) => p.id === "grok_build");
   const vibeEntry = registry.plugins.find((p) => p.id === "mistral_vibe");
   assert.equal(gemEntry?.version, "1.0.2");
-  assert.equal(grokEntry?.version, "1.0.1");
+  assert.equal(grokEntry?.version, "1.0.2");
   assert.equal(vibeEntry?.version, "1.0.0");
   assert.equal(vibeEntry?.session_prefix, "vibe_");
 
@@ -7995,6 +7995,7 @@ rl.on("line", async (line) => {
 
   const existingGrokStub = path.join(diagDir, "grok-stub");
   fs.writeFileSync(existingGrokStub, "#!/bin/sh\nexit 0\n");
+  if (process.platform !== "win32") fs.chmodSync(existingGrokStub, 0o755);
   const [grokDiscPresent] = await callAdapter(
     path.join(rootDir, "plugins/grok-build"),
     {
@@ -8281,6 +8282,7 @@ rl.on("line", async (line) => {
         baseEnv: { HOME: tmpHome, USERPROFILE: tmpHome, GROK_HOME: path.join(tmpHome, ".grok") },
         binEnv: "GROK_BINARY",
         timeoutEnv: "GROK_PROBE_TIMEOUT_MS",
+        expectNullBinaryPathOnFailure: true,
       },
       {
         name: "augment-code",
@@ -8384,6 +8386,372 @@ rl.on("line", async (line) => {
     assert.equal(augInvalidTimeoutProbe.version, "1.2.3");
     assert.equal(augInvalidTimeoutProbe.error, null);
     console.log("PASS: probe executability, exit/signal/timeout, and healthy control tests");
+  }
+
+  // 6g. grok-build hardened lifecycle, discovery, Windows shim, and probe tests
+  {
+    const grokPluginDir = path.join(rootDir, "plugins/grok-build");
+    const grokHardeningDir = path.join(tmpHome, "grok-hardening");
+    fs.mkdirSync(grokHardeningDir, { recursive: true });
+
+    // Windows %~dp0 .cmd shim parsing (without trailing %) & unsafe bin/args rejection
+    const tildeShimDir = path.join(grokHardeningDir, "win-tilde-shim");
+    const tildeJsDir = path.join(tildeShimDir, "node_modules", "@xai", "grok", "dist");
+    fs.mkdirSync(tildeJsDir, { recursive: true });
+    const tildeJsTarget = path.join(tildeJsDir, "cli.mjs");
+    fs.writeFileSync(tildeJsTarget, "console.log('2.3.4');\n");
+    const tildeCmd = path.join(tildeShimDir, "grok.cmd");
+    fs.writeFileSync(
+      tildeCmd,
+      '@ECHO off\r\n"%_prog%" "%~dp0\\node_modules\\@xai\\grok\\dist\\cli.mjs" %*\r\n',
+    );
+    const tildeSpec = resolveGrokSpawn(tildeCmd, ["--version"], "win32");
+    assert.equal(tildeSpec.command, process.execPath);
+    assert.deepEqual(tildeSpec.args, [tildeJsTarget, "--version"]);
+    assert.equal(tildeSpec.options?.shell, undefined);
+    assert.equal(tildeSpec.options?.windowsHide, true);
+
+    const unparsedCmd = path.join(grokHardeningDir, "grok&calc.cmd");
+    fs.writeFileSync(unparsedCmd, "@ECHO off\r\necho plain\r\n");
+    assert.throws(
+      () => resolveGrokSpawn(unparsedCmd, ["--version"], "win32"),
+      /Unsafe shell metacharacter in Windows command path/,
+    );
+    const safeFallbackCmd = path.join(grokHardeningDir, "grok-plain.cmd");
+    fs.writeFileSync(safeFallbackCmd, "@ECHO off\r\necho plain\r\n");
+    assert.throws(
+      () => resolveGrokSpawn(safeFallbackCmd, ["hello&calc"], "win32"),
+      /Unsafe shell metacharacter in Windows command argument/,
+    );
+    const safeFallbackSpec = resolveGrokSpawn(safeFallbackCmd, ["--version"], "win32");
+    assert.equal(safeFallbackSpec.options?.shell, true);
+    const spacedCmd = path.join(grokHardeningDir, "grok build.cmd");
+    const spacedSpec = resolveGrokSpawn(spacedCmd, ["--file", "my prompts/one.txt"], "win32");
+    assert.equal(spacedSpec.command, `"${spacedCmd}"`);
+    assert.deepEqual(spacedSpec.args, ["--file", '"my prompts/one.txt"']);
+
+    // Missing binary probe
+    const emptyHome = path.join(grokHardeningDir, "empty-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const [grokProbeNoBin] = await callAdapter(
+      grokPluginDir,
+      { HOME: emptyHome, USERPROFILE: emptyHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: "", PATH: "" },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(grokProbeNoBin.available, false);
+    assert.equal(grokProbeNoBin.binary_path, null);
+    assert.equal(grokProbeNoBin.version, null);
+    assert.match(grokProbeNoBin.error || "", /not found/i);
+
+    if (process.platform !== "win32") {
+      const isPidAlive = (pid) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (err) {
+          return err?.code !== "ESRCH";
+        }
+      };
+
+      const waitForPidDead = async (pid, timeoutMs = 2000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (!isPidAlive(pid)) return true;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        return !isPidAlive(pid);
+      };
+
+      // Probe: healthy ("grok 2.3.4"), 0644 PATH & ~/.local/bin shadowing, noisy stdout, SIGTERM-ignoring timeout
+      const shadowHome = path.join(grokHardeningDir, "shadow-home");
+      const shadowLocalBin = path.join(shadowHome, ".local", "bin");
+      const shadowPathDir1 = path.join(grokHardeningDir, "path1");
+      const shadowPathDir2 = path.join(grokHardeningDir, "path2");
+      fs.mkdirSync(shadowLocalBin, { recursive: true });
+      fs.mkdirSync(shadowPathDir1, { recursive: true });
+      fs.mkdirSync(shadowPathDir2, { recursive: true });
+
+      const nonExecLocal = path.join(shadowLocalBin, "grok");
+      fs.writeFileSync(nonExecLocal, "#!/bin/sh\necho 0.0.1\n");
+      fs.chmodSync(nonExecLocal, 0o644);
+
+      const nonExecPath1 = path.join(shadowPathDir1, "grok");
+      fs.writeFileSync(nonExecPath1, "#!/bin/sh\necho 0.0.2\n");
+      fs.chmodSync(nonExecPath1, 0o644);
+
+      // With only 0644 files in ~/.local/bin and PATH, discover must report resumable: false
+      const [grokDiscShadowOnly] = await callAdapter(
+        grokPluginDir,
+        {
+          HOME: shadowHome,
+          USERPROFILE: shadowHome,
+          GROK_HOME: path.join(tmpHome, ".grok"),
+          GROK_BINARY: "",
+          PATH: shadowPathDir1,
+        },
+        [["agenthub/discover", {}]],
+      );
+      assert.equal(grokDiscShadowOnly.sessions.length, 1);
+      assert.equal(grokDiscShadowOnly.sessions[0].resumable, false);
+
+      // Adding a valid executable in path2 must bypass 0644 files in ~/.local/bin and path1
+      const validPath2 = path.join(shadowPathDir2, "grok");
+      fs.writeFileSync(
+        validPath2,
+        `#!${process.execPath}\nprocess.stdout.write("grok 2.3.4 (abc1234)\\n");\nprocess.exit(0);\n`,
+      );
+      fs.chmodSync(validPath2, 0o755);
+
+      const [grokProbeShadowed] = await callAdapter(
+        grokPluginDir,
+        {
+          HOME: shadowHome,
+          USERPROFILE: shadowHome,
+          GROK_HOME: path.join(tmpHome, ".grok"),
+          GROK_BINARY: "",
+          PATH: `${shadowPathDir1}${path.delimiter}${shadowPathDir2}`,
+        },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(grokProbeShadowed.available, true);
+      assert.equal(grokProbeShadowed.binary_path, validPath2);
+      assert.equal(grokProbeShadowed.version, "2.3.4");
+      assert.equal(grokProbeShadowed.error, null);
+
+      // Noisy stdout probe (exits 0 with secret/banner) -> version: null, no secret leakage
+      const noisyProbeScript = path.join(grokHardeningDir, "probe-noisy.mjs");
+      fs.writeFileSync(
+        noisyProbeScript,
+        `#!${process.execPath}\nprocess.stdout.write("Welcome! API_KEY=GROK_SECRET_CANARY_9911\\n");\nprocess.exit(0);\n`,
+      );
+      fs.chmodSync(noisyProbeScript, 0o755);
+      const [grokProbeNoisy] = await callAdapter(
+        grokPluginDir,
+        { HOME: emptyHome, USERPROFILE: emptyHome, GROK_HOME: path.join(tmpHome, ".grok"), GROK_BINARY: noisyProbeScript },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(grokProbeNoisy.available, true);
+      assert.equal(grokProbeNoisy.binary_path, noisyProbeScript);
+      assert.equal(grokProbeNoisy.version, null);
+      assert.equal(grokProbeNoisy.error, null);
+      assert.ok(!JSON.stringify(grokProbeNoisy).includes("GROK_SECRET_CANARY_9911"));
+
+      // SIGTERM-ignoring probe script -> killed via SIGKILL on timeout
+      const probeSigtermPidFile = path.join(grokHardeningDir, "probe-sigterm-pid.txt");
+      const probeIgnoreSigtermScript = path.join(grokHardeningDir, "probe-ignore-sigterm.mjs");
+      fs.writeFileSync(
+        probeIgnoreSigtermScript,
+        `#!${process.execPath}
+import fs from "node:fs";
+process.on("SIGTERM", () => {});
+fs.writeFileSync(${JSON.stringify(probeSigtermPidFile)}, String(process.pid));
+setInterval(() => {}, 60_000);
+`,
+      );
+      fs.chmodSync(probeIgnoreSigtermScript, 0o755);
+      const [grokProbeIgnoreTimeout] = await callAdapter(
+        grokPluginDir,
+        {
+          HOME: emptyHome,
+          USERPROFILE: emptyHome,
+          GROK_HOME: path.join(tmpHome, ".grok"),
+          GROK_BINARY: probeIgnoreSigtermScript,
+          GROK_PROBE_TIMEOUT_MS: "150",
+        },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(grokProbeIgnoreTimeout.available, false);
+      assert.equal(grokProbeIgnoreTimeout.binary_path, null);
+      assert.equal(grokProbeIgnoreTimeout.version, null);
+      assert.match(grokProbeIgnoreTimeout.error || "", /probe timeout|timed out/i);
+      if (fs.existsSync(probeSigtermPidFile)) {
+        const probePid = Number(fs.readFileSync(probeSigtermPidFile, "utf8").trim());
+        assert.ok(await waitForPidDead(probePid), `Probe PID ${probePid} should have been killed by SIGKILL`);
+      }
+
+      // Streaming output + two-turn resume + temp prompt file cleanup
+      const turnLogFile = path.join(grokHardeningDir, "turns.jsonl");
+      const streamingFakeCli = path.join(grokHardeningDir, "fake-grok-stream.mjs");
+      fs.writeFileSync(
+        streamingFakeCli,
+        `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const pfIdx = args.indexOf("--prompt-file");
+const tmpFile = pfIdx >= 0 ? args[pfIdx + 1] : null;
+const promptText = tmpFile && fs.existsSync(tmpFile) ? fs.readFileSync(tmpFile, "utf8") : "";
+fs.appendFileSync(${JSON.stringify(turnLogFile)}, JSON.stringify({ args, tmpFile, promptText }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "tool_call", id: "tc_1", toolName: "read_file" }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "tool_call_update", id: "tc_1", status: "completed" }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "text", data: "echo:" + promptText }) + "\\n");
+process.exit(0);
+`,
+      );
+      fs.chmodSync(streamingFakeCli, 0o755);
+
+      const streamSession = startAdapterSession(grokPluginDir, {
+        HOME: emptyHome,
+        USERPROFILE: emptyHome,
+        GROK_HOME: path.join(tmpHome, ".grok"),
+        GROK_BINARY: streamingFakeCli,
+      });
+      try {
+        const initRes = await streamSession.rpc("initialize", { protocolVersion: "1.0" });
+        assert.equal(initRes.agentInfo?.version, "1.0.2");
+        const created = await streamSession.rpc("session/new", { cwd: tmpHome, _meta: { model: "grok-3-developer" } });
+        assert.ok(created.sessionId.startsWith("grok_"));
+        const nativeId = created.sessionId.slice(5);
+
+        const turn1 = await streamSession.rpc("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ text: "first turn" }],
+        });
+        assert.equal(turn1.stopReason, "end_turn");
+
+        const turn2 = await streamSession.rpc("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ text: "second turn" }],
+        });
+        assert.equal(turn2.stopReason, "end_turn");
+
+        const updates = streamSession.notifications
+          .filter((n) => n.method === "session/update")
+          .map((n) => n.params.update);
+        assert.ok(updates.some((u) => u.sessionUpdate === "tool_call" && u.toolCallId === "tc_1"));
+        assert.ok(updates.some((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed"));
+        assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content?.text === "echo:first turn"));
+        assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content?.text === "echo:second turn"));
+
+        const recordedTurns = fs
+          .readFileSync(turnLogFile, "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.equal(recordedTurns.length, 2);
+        assert.ok(!recordedTurns[0].args.includes("--resume"), "Turn 1 should not pass --resume");
+        assert.ok(recordedTurns[0].args.includes("--model"), "Turn 1 should pass --model");
+        const resumeIdx = recordedTurns[1].args.indexOf("--resume");
+        assert.ok(resumeIdx >= 0 && recordedTurns[1].args[resumeIdx + 1] === nativeId, "Turn 2 should pass --resume <nativeId>");
+        assert.equal(fs.existsSync(recordedTurns[0].tmpFile), false, "Turn 1 temp prompt file must be deleted");
+        assert.equal(fs.existsSync(recordedTurns[1].tmpFile), false, "Turn 2 temp prompt file must be deleted");
+      } finally {
+        streamSession.close();
+      }
+
+      // SIGTERM-ignoring fake CLI helper for cancel, prompt timeout, EOF, SIGTERM, and SIGINT tests
+      const makeStubbornCli = (name, markerPath) => {
+        const scriptPath = path.join(grokHardeningDir, name);
+        fs.writeFileSync(
+          scriptPath,
+          `#!${process.execPath}
+import fs from "node:fs";
+process.on("SIGTERM", () => {});
+const args = process.argv.slice(2);
+const pfIdx = args.indexOf("--prompt-file");
+const tmpFile = pfIdx >= 0 ? args[pfIdx + 1] : null;
+fs.writeFileSync(${JSON.stringify(markerPath)}, JSON.stringify({ pid: process.pid, tmpFile }));
+process.stdout.write(JSON.stringify({ type: "text", data: "ready" }) + "\\n");
+setInterval(() => {}, 60_000);
+`,
+        );
+        fs.chmodSync(scriptPath, 0o755);
+        return scriptPath;
+      };
+
+      // session/cancel: invalid sessionId returns -32602; valid cancel returns { cancelled: true } and SIGKILLs stubborn child
+      const cancelMarker = path.join(grokHardeningDir, "cancel-marker.json");
+      const cancelCli = makeStubbornCli("fake-grok-cancel.mjs", cancelMarker);
+      const cancelSession = startAdapterSession(grokPluginDir, {
+        HOME: emptyHome,
+        USERPROFILE: emptyHome,
+        GROK_HOME: path.join(tmpHome, ".grok"),
+        GROK_BINARY: cancelCli,
+        GROK_KILL_GRACE_MS: "150",
+      });
+      try {
+        const invalidCancel = await cancelSession.rpcRaw("session/cancel", { sessionId: "grok_../bad" });
+        assert.equal(invalidCancel.error?.code, -32602);
+
+        const created = await cancelSession.rpc("session/new", { cwd: tmpHome });
+        const promptPromise = cancelSession.rpc("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ text: "cancel me" }],
+        });
+        await cancelSession.waitForNotification(
+          (n) => n.method === "session/update" && n.params?.update?.content?.text === "ready",
+        );
+        const cancelRes = await cancelSession.rpc("session/cancel", { sessionId: created.sessionId });
+        assert.deepEqual(cancelRes, { cancelled: true });
+
+        const promptOutcome = await promptPromise;
+        assert.equal(promptOutcome.stopReason, "cancelled");
+        const cancelInfo = JSON.parse(fs.readFileSync(cancelMarker, "utf8"));
+        assert.ok(await waitForPidDead(cancelInfo.pid), `Cancelled child PID ${cancelInfo.pid} must be reaped`);
+        assert.equal(fs.existsSync(cancelInfo.tmpFile), false, "Cancelled prompt temp file must be deleted");
+      } finally {
+        cancelSession.close();
+      }
+
+      // Prompt timeout SIGKILL escalation & temp prompt file cleanup
+      const timeoutMarker = path.join(grokHardeningDir, "timeout-marker.json");
+      const timeoutCli = makeStubbornCli("fake-grok-timeout.mjs", timeoutMarker);
+      const [timeoutResp] = await callAdapterRaw(
+        grokPluginDir,
+        {
+          HOME: emptyHome,
+          USERPROFILE: emptyHome,
+          GROK_HOME: path.join(tmpHome, ".grok"),
+          GROK_BINARY: timeoutCli,
+          GROK_PROMPT_TIMEOUT_MS: "150",
+          GROK_KILL_GRACE_MS: "150",
+        },
+        [["session/prompt", { sessionId: "grok_s_grok_1", prompt: [{ text: "timeout me" }] }]],
+      );
+      assert.equal(timeoutResp.error?.code, -32000);
+      assert.match(timeoutResp.error?.message || "", /timed out/i);
+      const timeoutInfo = JSON.parse(fs.readFileSync(timeoutMarker, "utf8"));
+      assert.ok(await waitForPidDead(timeoutInfo.pid), `Timed-out child PID ${timeoutInfo.pid} must be reaped via SIGKILL`);
+      assert.equal(fs.existsSync(timeoutInfo.tmpFile), false, "Timed-out prompt temp file must be deleted");
+
+      // Host stdin EOF, SIGTERM, and SIGINT reaping with temp prompt file cleanup
+      for (const mode of ["eof", "SIGTERM", "SIGINT"]) {
+        const marker = path.join(grokHardeningDir, `reap-${mode}.json`);
+        const cli = makeStubbornCli(`fake-grok-reap-${mode}.mjs`, marker);
+        const reapSession = startAdapterSession(grokPluginDir, {
+          HOME: emptyHome,
+          USERPROFILE: emptyHome,
+          GROK_HOME: path.join(tmpHome, ".grok"),
+          GROK_BINARY: cli,
+          GROK_KILL_GRACE_MS: "150",
+        });
+        const exitPromise = new Promise((resolve) => {
+          reapSession.child.once("close", (code, signal) => resolve({ code, signal }));
+        });
+        const created = await reapSession.rpc("session/new", { cwd: tmpHome });
+        const pendingPrompt = reapSession
+          .rpcRaw("session/prompt", { sessionId: created.sessionId, prompt: [{ text: `reap ${mode}` }] })
+          .catch(() => null);
+        await reapSession.waitForNotification(
+          (n) => n.method === "session/update" && n.params?.update?.content?.text === "ready",
+        );
+        const info = JSON.parse(fs.readFileSync(marker, "utf8"));
+        assert.equal(fs.existsSync(info.tmpFile), true, `Temp prompt file should exist before ${mode}`);
+
+        if (mode === "eof") {
+          reapSession.child.stdin.end();
+        } else {
+          reapSession.child.kill(mode);
+        }
+        await Promise.race([
+          exitPromise,
+          new Promise((_, reject) => setTimeout(() => reject(new Error(`Adapter did not exit on ${mode}`)), 4000)),
+        ]);
+        await pendingPrompt;
+        assert.ok(await waitForPidDead(info.pid), `Child PID ${info.pid} must be reaped on host ${mode}`);
+        assert.equal(fs.existsSync(info.tmpFile), false, `Temp prompt file must be deleted on host ${mode}`);
+      }
+    }
+    console.log("PASS: grok_build hardened lifecycle, discovery, Windows shim, and probe tests");
   }
 
   await (await import("./validate-cline-cli.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
