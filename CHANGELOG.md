@@ -5,8 +5,8 @@
 ### Added & Changed
 
 - **`shellcheck`**: Keep Windows batch launcher paths and script names containing spaces intact. Only quote validated arguments; retain the shell metacharacter checks.
-
 - **`shellcheck` (`plugins/shellcheck`)**：新增零依赖只读 ShellCheck 工具插件（面向 `koalaman/shellcheck` `v0.12.0`，`category: "tool"`，`session_prefix: "shellcheck_"`），为显式允许的本地目录静态生成全量（`shellcheck_all_*`）与警告及以上（`shellcheck_warn_*`）两个只读视图；预检收集 `*.sh`/`*.bash`/`*.ksh` 脚本（排除 `.git`、`node_modules`、符号链接与超过 512 KiB 的文件，上限 100 个，无脚本时零启动返回干净摘要），以 `--format=json1 --norc --color=never` 与 `--` 执行并清除 `SHELLCHECK_OPTS`，省略 `fix.replacements` 原始片段、脱敏敏感内容与路径逃逸，分类映射退出码 `2`/`3`/`4` 且不回显原始 `stderr`，支持取消、超时及宿主退出时回收进程树，并在 `scripts/validate-shellcheck.mjs` 补齐离线伪 CLI 与 Windows shim 回归测试。
+- 对齐清单审计和适配器契约测试：初始化版本接受非空字符串或正整数，复用清单别名校验，拒绝以符号链接声明入口或图标。审计在 Windows 显式清空宿主 `PATH`，等适配器进程退出后再清理临时目录。自测覆盖环境隔离、无效版本及目录内链接。
 - `magpie`: sanitize HTTP client network errors into fixed allowlisted summaries (including `AggregateError` child code extraction) while exposing `networkCode`, preserve allowlisted degraded network error codes (`ECONNREFUSED`, `ECONNRESET`, `EHOSTUNREACH`, `ENETUNREACH`, `ENOTFOUND`, `EAI_AGAIN`) in `http-usage-source.mjs`, and add isolated local fake-server disconnect tests (closed port, pre-header drop, mid-body drop) to `scripts/validate-plugins.mjs` and `scripts/validate-magpie-usage.mjs`.
 - `pi_coding_agent`：将会话扫描、路径边界校验、记录解析与查找改为有界并发异步 I/O，按 `(mtimeMs, size, ctimeMs, ino)` 缓存解析结果并建立 `nativeId` 索引；补齐热缓存、等长原子替换失效、重名取新、目录切换清理、瞬时读错重试与符号链接逃逸拦截回归。
 - `openhands`：会话发现和历史读取改为有界异步处理，未变的事件与元数据复用缓存，读失败的摘要不缓存，下次发现重试。
