@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw }) {
   // 4. Factory Droid isolated fake-CLI fixture tests
@@ -352,76 +351,6 @@ process.stdin.on("data", (chunk) => {
     );
   }
 
-  function openAdapterClient(pluginDir, envOverrides, onServerRequest = null) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: { ...process.env, ...envOverrides },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const decoder = new StringDecoder("utf8");
-    let stdoutBuf = "";
-    const pending = new Map();
-    const notifications = [];
-    let nextId = 1;
-    const onLine = (rawLine) => {
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      } else if (msg.id !== undefined && msg.method) {
-        notifications.push(msg);
-        if (onServerRequest) {
-          const result = onServerRequest(msg);
-          if (result !== undefined) {
-            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
-          }
-        }
-      } else if (msg.method) {
-        notifications.push(msg);
-      }
-    };
-    child.stdout.on("data", (chunk) => {
-      stdoutBuf += decoder.write(chunk);
-      let idx = stdoutBuf.indexOf("\n");
-      while (idx !== -1) {
-        const line = stdoutBuf.slice(0, idx);
-        stdoutBuf = stdoutBuf.slice(idx + 1);
-        onLine(line);
-        idx = stdoutBuf.indexOf("\n");
-      }
-    });
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
-    const rpcAndNotifyBatch = (rpcMethod, rpcParams, notifyMethod, notifyParams) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        const line1 = JSON.stringify({ jsonrpc: "2.0", id, method: rpcMethod, params: rpcParams });
-        const line2 = JSON.stringify({ jsonrpc: "2.0", method: notifyMethod, params: notifyParams });
-        child.stdin.write(line1 + "\n" + line2 + "\n");
-      });
-    const close = () => {
-      try {
-        child.kill();
-      } catch {
-        // ignore
-      }
-    };
-    return { child, rpc, notify, rpcAndNotifyBatch, notifications, close };
-  }
-
   const droidDir = path.join(rootDir, "plugins/factory-droid");
   const droidBaseEnv = {
     HOME: tmpHome,
@@ -455,24 +384,24 @@ process.stdin.on("data", (chunk) => {
   assert.equal(dNewMiss.error?.data?.reason, "binary_not_found");
 
   // 4b. Present binary probe, live models, 2-turn streaming (with U+2028/U+2029), read-only refusal, resume
-  const client = openAdapterClient(droidDir, { ...droidBaseEnv, DROID_BINARY: fakeDroidBin });
+  const client = startAdapterSession(droidDir, { ...droidBaseEnv, DROID_BINARY: fakeDroidBin });
   try {
-    const initRes = await client.rpc("initialize", { protocolVersion: "1.0" });
+    const initRes = await client.rpcRaw("initialize", { protocolVersion: "1.0" });
     assert.equal(initRes.result?.capabilities?.cancel, true);
 
-    const probeRes = await client.rpc("agenthub/probe", {});
+    const probeRes = await client.rpcRaw("agenthub/probe", {});
     assert.equal(probeRes.result?.available, true);
     assert.equal(probeRes.result?.version, "droid 1.42.0");
 
-    const newRes = await client.rpc("session/new", { cwd: tmpHome });
+    const newRes = await client.rpcRaw("session/new", { cwd: tmpHome });
     assert.equal(newRes.result?.sessionId, "droid_fd_sess_001");
 
     // Live droid.list_models when session is active
-    const liveModelsRes = await client.rpc("agenthub/models", {});
+    const liveModelsRes = await client.rpcRaw("agenthub/models", {});
     assert.equal(liveModelsRes.result?.models?.[0]?.id, "droid-live-model");
 
     // Turn 1 streaming with U+2028/U+2029 + tool progress + tool result
-    const turn1Res = await client.rpc("session/prompt", {
+    const turn1Res = await client.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "turn1" }],
     });
@@ -503,7 +432,7 @@ process.stdin.on("data", (chunk) => {
     );
 
     // Turn 2 reusing same session ID
-    const turn2Res = await client.rpc("session/prompt", {
+    const turn2Res = await client.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "turn2" }],
     });
@@ -517,7 +446,7 @@ process.stdin.on("data", (chunk) => {
     );
 
     // Read-only default permission refusal
-    const permTurnRes = await client.rpc("session/prompt", {
+    const permTurnRes = await client.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "mutate_readonly" }],
     });
@@ -542,7 +471,7 @@ process.stdin.on("data", (chunk) => {
 
     // JSON-RPC error code mapping (-32001, -32004, -32005, -32006)
     for (const code of [-32001, -32004, -32005, -32006]) {
-      const errRes = await client.rpc("session/prompt", {
+      const errRes = await client.rpcRaw("session/prompt", {
         sessionId: "droid_fd_sess_001",
         prompt: [{ text: `rpc_err_${code}` }],
       });
@@ -555,15 +484,21 @@ process.stdin.on("data", (chunk) => {
       .trim()
       .split("\n")
       .filter(Boolean).length;
-    const immediateCancelRes = await client.rpcAndNotifyBatch(
-      "session/prompt",
+    const [immediateCancelPromise] = client.writeBatch([
       {
-        sessionId: "droid_fd_sess_001",
-        prompt: [{ text: "turn2_must_not_dispatch" }],
+        request: true,
+        method: "session/prompt",
+        params: {
+          sessionId: "droid_fd_sess_001",
+          prompt: [{ text: "turn2_must_not_dispatch" }],
+        },
       },
-      "session/cancel",
-      { sessionId: "droid_fd_sess_001" },
-    );
+      {
+        method: "session/cancel",
+        params: { sessionId: "droid_fd_sess_001" },
+      },
+    ]);
+    const immediateCancelRes = await immediateCancelPromise;
     assert.equal(immediateCancelRes.result?.stopReason, "cancelled");
     await new Promise((r) => setTimeout(r, 40));
     const loggedAfterBatchCancel = fs
@@ -585,7 +520,7 @@ process.stdin.on("data", (chunk) => {
     );
 
     // Subsequent normal turn after same-batch cancel still works on the same session
-    const postBatchCancelTurn = await client.rpc("session/prompt", {
+    const postBatchCancelTurn = await client.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "turn2" }],
     });
@@ -597,7 +532,7 @@ process.stdin.on("data", (chunk) => {
       .trim()
       .split("\n")
       .filter(Boolean).length;
-    const cancelRpcPrompt = client.rpc("session/prompt", {
+    const cancelRpcPrompt = client.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "slow_cancel_rpc" }],
     });
@@ -624,14 +559,14 @@ process.stdin.on("data", (chunk) => {
     );
 
     // Subsequent normal turn after in-flight cancel still works on the same session
-    const postInflightCancelTurn = await client.rpc("session/prompt", {
+    const postInflightCancelTurn = await client.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "turn2" }],
     });
     assert.equal(postInflightCancelTurn.result?.stopReason, "end_turn");
 
     // Cancellation escalation to SIGTERM when child ignores droid.interrupt_session
-    const cancelTermPrompt = client.rpc("session/prompt", {
+    const cancelTermPrompt = client.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "slow_cancel_sigterm" }],
     });
@@ -641,13 +576,13 @@ process.stdin.on("data", (chunk) => {
     assert.equal(cancelTermRes.result?.stopReason, "cancelled");
 
     // Resume via session/load (spawns fresh child and calls droid.load_session)
-    const loadRes = await client.rpc("session/load", {
+    const loadRes = await client.rpcRaw("session/load", {
       sessionId: "droid_fd_sess_resumed",
       cwd: tmpHome,
       _meta: { permissionMode: "acceptEdits" },
     });
     assert.equal(loadRes.result?.sessionId, "droid_fd_sess_resumed");
-    const resumedTurn = await client.rpc("session/prompt", {
+    const resumedTurn = await client.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_resumed",
       prompt: [{ text: "turn2" }],
     });
@@ -661,7 +596,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(loadEvent?.params?.sessionId, "fd_sess_resumed");
     assert.equal(loadEvent?.params?.autonomyLevel, "low");
   } finally {
-    client.close();
+    await client.closeGracefully();
   }
 
   // 4c. Exit-code mapping and raw stderr redaction regression (session/new + session/prompt)
@@ -715,25 +650,26 @@ process.stdin.on("data", (chunk) => {
   // 4d. Interactive ACP permission approval bridging (session/request_permission)
   let receivedPermRequest = null;
   let selectedOption = "allow_once";
-  const approvalClient = openAdapterClient(
+  const approvalClient = startAdapterSession(
     droidDir,
     { ...droidBaseEnv, DROID_BINARY: fakeDroidBin },
-    (req) => {
-      if (req.method === "session/request_permission") {
-        receivedPermRequest = req;
-        return { outcome: { outcome: "selected", optionId: selectedOption } };
-      }
-      return undefined;
+    {
+      onRequest: (req) => {
+        if (req.method === "session/request_permission") {
+          receivedPermRequest = req;
+          approvalClient.respond(req.id, { outcome: { outcome: "selected", optionId: selectedOption } });
+        }
+      },
     },
   );
   try {
-    await approvalClient.rpc("initialize", {
+    await approvalClient.rpcRaw("initialize", {
       protocolVersion: "1.0",
       clientCapabilities: { approvals: true },
     });
-    const newR = await approvalClient.rpc("session/new", { cwd: tmpHome });
+    const newR = await approvalClient.rpcRaw("session/new", { cwd: tmpHome });
     assert.equal(newR.result?.sessionId, "droid_fd_sess_001");
-    const approvedTurn = await approvalClient.rpc("session/prompt", {
+    const approvedTurn = await approvalClient.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "mutate_readonly" }],
     });
@@ -747,14 +683,14 @@ process.stdin.on("data", (chunk) => {
       ),
     );
     selectedOption = "unknown";
-    const declinedTurn = await approvalClient.rpc("session/prompt", {
+    const declinedTurn = await approvalClient.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "mutate_readonly" }],
     });
     assert.equal(declinedTurn.result?.stopReason, "end_turn");
     assert.ok(approvalClient.notifications.some((msg) => msg.params?.update?.content?.text === "perm=cancel:user_declined"));
   } finally {
-    approvalClient.close();
+    await approvalClient.closeGracefully();
   }
 
   const isPidAlive = (pid) => {
@@ -885,15 +821,15 @@ process.stdin.on("data", (chunk) => {
 
   // 4f. Child process reaping on session/new and session/load RPC errors
   const initErrPidFile = path.join(tmpHome, "droid-init-err.pids");
-  const initErrClient = openAdapterClient(droidDir, {
+  const initErrClient = startAdapterSession(droidDir, {
     ...droidBaseEnv,
     DROID_BINARY: fakeDroidBin,
     FAKE_DROID_PID_FILE: initErrPidFile,
     FAKE_DROID_INIT_RPC_ERROR: "-32001",
   });
   try {
-    await initErrClient.rpc("initialize", { protocolVersion: "1.0" });
-    const initErrRes = await initErrClient.rpc("session/new", { cwd: tmpHome });
+    await initErrClient.rpcRaw("initialize", { protocolVersion: "1.0" });
+    const initErrRes = await initErrClient.rpcRaw("session/new", { cwd: tmpHome });
     assert.equal(initErrRes.error?.code, -32001);
     const pids = readLoggedPids(initErrPidFile);
     assert.equal(pids.length, 1, "Expected one spawned child PID for failed session/new");
@@ -903,19 +839,19 @@ process.stdin.on("data", (chunk) => {
       `Child PID ${pids[0]} must be reaped after droid.initialize_session RPC error`,
     );
   } finally {
-    initErrClient.close();
+    await initErrClient.closeGracefully();
   }
 
   const loadErrPidFile = path.join(tmpHome, "droid-load-err.pids");
-  const loadErrClient = openAdapterClient(droidDir, {
+  const loadErrClient = startAdapterSession(droidDir, {
     ...droidBaseEnv,
     DROID_BINARY: fakeDroidBin,
     FAKE_DROID_PID_FILE: loadErrPidFile,
     FAKE_DROID_LOAD_RPC_ERROR: "-32004",
   });
   try {
-    await loadErrClient.rpc("initialize", { protocolVersion: "1.0" });
-    const loadErrRes = await loadErrClient.rpc("session/load", {
+    await loadErrClient.rpcRaw("initialize", { protocolVersion: "1.0" });
+    const loadErrRes = await loadErrClient.rpcRaw("session/load", {
       sessionId: "droid_missing_load_sess",
       cwd: tmpHome,
     });
@@ -928,19 +864,19 @@ process.stdin.on("data", (chunk) => {
       `Child PID ${pids[0]} must be reaped after droid.load_session RPC error`,
     );
   } finally {
-    loadErrClient.close();
+    await loadErrClient.closeGracefully();
   }
 
   // 4g. Post-cancel update suppression (assistant_text_delta, tool_progress_update, tool_result)
-  const postCancelClient = openAdapterClient(droidDir, {
+  const postCancelClient = startAdapterSession(droidDir, {
     ...droidBaseEnv,
     DROID_BINARY: fakeDroidBin,
   });
   try {
-    await postCancelClient.rpc("initialize", { protocolVersion: "1.0" });
-    const newR = await postCancelClient.rpc("session/new", { cwd: tmpHome });
+    await postCancelClient.rpcRaw("initialize", { protocolVersion: "1.0" });
+    const newR = await postCancelClient.rpcRaw("session/new", { cwd: tmpHome });
     assert.equal(newR.result?.sessionId, "droid_fd_sess_001");
-    const latePrompt = postCancelClient.rpc("session/prompt", {
+    const latePrompt = postCancelClient.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "cancel_then_late_updates" }],
     });
@@ -963,12 +899,12 @@ process.stdin.on("data", (chunk) => {
       "Post-cancel tool_result must be suppressed",
     );
   } finally {
-    postCancelClient.close();
+    await postCancelClient.closeGracefully();
   }
 
   // 4h. Bounded DROID_REQUEST_TIMEOUT_MS and DROID_PROMPT_TIMEOUT_MS with reaping and clean follow-up turn
   const reqTimeoutPidFile = path.join(tmpHome, "droid-req-timeout.pids");
-  const reqTimeoutClient = openAdapterClient(droidDir, {
+  const reqTimeoutClient = startAdapterSession(droidDir, {
     ...droidBaseEnv,
     DROID_BINARY: fakeDroidBin,
     FAKE_DROID_PID_FILE: reqTimeoutPidFile,
@@ -976,8 +912,8 @@ process.stdin.on("data", (chunk) => {
     DROID_REQUEST_TIMEOUT_MS: "120",
   });
   try {
-    await reqTimeoutClient.rpc("initialize", { protocolVersion: "1.0" });
-    const loadTimeoutRes = await reqTimeoutClient.rpc("session/load", {
+    await reqTimeoutClient.rpcRaw("initialize", { protocolVersion: "1.0" });
+    const loadTimeoutRes = await reqTimeoutClient.rpcRaw("session/load", {
       sessionId: "droid_hang_load",
       cwd: tmpHome,
     });
@@ -991,11 +927,11 @@ process.stdin.on("data", (chunk) => {
       `Child PID ${pids[0]} must be reaped on droid.load_session request timeout`,
     );
   } finally {
-    reqTimeoutClient.close();
+    await reqTimeoutClient.closeGracefully();
   }
 
   const promptTimeoutPidFile = path.join(tmpHome, "droid-prompt-timeout.pids");
-  const promptTimeoutClient = openAdapterClient(droidDir, {
+  const promptTimeoutClient = startAdapterSession(droidDir, {
     ...droidBaseEnv,
     DROID_BINARY: fakeDroidBin,
     FAKE_DROID_PID_FILE: promptTimeoutPidFile,
@@ -1003,14 +939,14 @@ process.stdin.on("data", (chunk) => {
     DROID_PROMPT_TIMEOUT_MS: "150",
   });
   try {
-    await promptTimeoutClient.rpc("initialize", { protocolVersion: "1.0" });
-    const newR = await promptTimeoutClient.rpc("session/new", { cwd: tmpHome });
+    await promptTimeoutClient.rpcRaw("initialize", { protocolVersion: "1.0" });
+    const newR = await promptTimeoutClient.rpcRaw("session/new", { cwd: tmpHome });
     assert.equal(newR.result?.sessionId, "droid_fd_sess_001");
     const pidsBeforeTimeout = readLoggedPids(promptTimeoutPidFile);
     assert.equal(pidsBeforeTimeout.length, 1);
     const stalledPid = pidsBeforeTimeout[0];
 
-    const stalledRes = await promptTimeoutClient.rpc("session/prompt", {
+    const stalledRes = await promptTimeoutClient.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "stall_prompt" }],
     });
@@ -1023,7 +959,7 @@ process.stdin.on("data", (chunk) => {
     );
 
     // Follow-up turn on same session spawns a fresh child and completes cleanly
-    const followUpRes = await promptTimeoutClient.rpc("session/prompt", {
+    const followUpRes = await promptTimeoutClient.rpcRaw("session/prompt", {
       sessionId: "droid_fd_sess_001",
       prompt: [{ text: "turn2" }],
     });
@@ -1040,43 +976,43 @@ process.stdin.on("data", (chunk) => {
       "Expected follow-up turn after prompt timeout to stream normally",
     );
   } finally {
-    promptTimeoutClient.close();
+    await promptTimeoutClient.closeGracefully();
   }
 
   const acceptPidFile = path.join(tmpHome, "droid-accept-timeout.pids");
-  const acceptClient = openAdapterClient(droidDir, {
+  const acceptClient = startAdapterSession(droidDir, {
     ...droidBaseEnv,
     DROID_BINARY: fakeDroidBin,
     FAKE_DROID_PID_FILE: acceptPidFile,
     DROID_REQUEST_TIMEOUT_MS: "500",
   });
   try {
-    await acceptClient.rpc("initialize", { protocolVersion: "1.0" });
-    const created = await acceptClient.rpc("session/new", { cwd: tmpHome });
+    await acceptClient.rpcRaw("initialize", { protocolVersion: "1.0" });
+    const created = await acceptClient.rpcRaw("session/new", { cwd: tmpHome });
     const sessionId = created.result.sessionId;
-    const response = await acceptClient.rpc("session/prompt", { sessionId, prompt: [{ text: "stall_accept" }] });
+    const response = await acceptClient.rpcRaw("session/prompt", { sessionId, prompt: [{ text: "stall_accept" }] });
     assert.equal(response.error?.data?.category, "request_timeout");
     const [stalledPid] = readLoggedPids(acceptPidFile);
     assert.ok(stalledPid > 0 && await waitForPidDead(stalledPid));
-    const retry = await acceptClient.rpc("session/prompt", { sessionId, prompt: [{ text: "turn2" }] });
+    const retry = await acceptClient.rpcRaw("session/prompt", { sessionId, prompt: [{ text: "turn2" }] });
     assert.equal(retry.result?.stopReason, "end_turn");
     assert.equal(readLoggedPids(acceptPidFile).length, 2);
   } finally {
-    acceptClient.close();
+    await acceptClient.closeGracefully();
   }
 
   // 4i. SIGINT and SIGTERM adapter cleanup reaps active child processes
   if (process.platform !== "win32") {
     for (const sig of ["SIGINT", "SIGTERM"]) {
       const sigPidFile = path.join(tmpHome, `droid-${sig.toLowerCase()}.pids`);
-      const sigClient = openAdapterClient(droidDir, {
+      const sigClient = startAdapterSession(droidDir, {
         ...droidBaseEnv,
         DROID_BINARY: fakeDroidBin,
         FAKE_DROID_PID_FILE: sigPidFile,
       });
       try {
-        await sigClient.rpc("initialize", { protocolVersion: "1.0" });
-        const newR = await sigClient.rpc("session/new", { cwd: tmpHome });
+        await sigClient.rpcRaw("initialize", { protocolVersion: "1.0" });
+        const newR = await sigClient.rpcRaw("session/new", { cwd: tmpHome });
         assert.equal(newR.result?.sessionId, "droid_fd_sess_001");
         const pids = readLoggedPids(sigPidFile);
         assert.equal(pids.length, 1);
@@ -1092,7 +1028,7 @@ process.stdin.on("data", (chunk) => {
           `Child PID ${pids[0]} must be reaped when adapter receives ${sig}`,
         );
       } finally {
-        sigClient.close();
+        await sigClient.closeGracefully();
       }
     }
   }

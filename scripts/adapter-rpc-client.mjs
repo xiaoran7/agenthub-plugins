@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 
 export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) {
   const {
@@ -31,7 +31,8 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
     stdio: ["pipe", "pipe", "pipe"],
   });
 
-  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const decoder = new StringDecoder("utf8");
+  let stdoutBuf = "";
   const pending = new Map();
   const notifications = [];
   const notificationHandlers = [];
@@ -60,7 +61,8 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
     pending.clear();
   };
 
-  rl.on("line", (line) => {
+  const handleLine = (rawLine) => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     const t = line.trim();
     if (!t) return;
     if (!t.startsWith("{")) {
@@ -98,6 +100,26 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
       for (const handler of [...notificationHandlers]) {
         handler(msg);
       }
+    }
+  };
+
+  child.stdout.on("data", (chunk) => {
+    stdoutBuf += decoder.write(chunk);
+    let idx = stdoutBuf.indexOf("\n");
+    while (idx !== -1) {
+      const line = stdoutBuf.slice(0, idx);
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      handleLine(line);
+      idx = stdoutBuf.indexOf("\n");
+    }
+  });
+
+  child.stdout.on("end", () => {
+    stdoutBuf += decoder.end();
+    if (stdoutBuf.length > 0) {
+      const remainder = stdoutBuf;
+      stdoutBuf = "";
+      handleLine(remainder);
     }
   });
 
@@ -276,6 +298,30 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
     child.once("close", () => clearTimeout(force));
   };
 
+  const closeGracefully = (timeoutMs = 4000) =>
+    new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null || exited) {
+        resolve(child.exitCode);
+        return;
+      }
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        resolve(-1);
+      }, timeoutMs);
+      timer.unref();
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+      if (!child.stdin.writableEnded) {
+        child.stdin.end();
+      }
+    });
+
   return {
     child,
     rpc,
@@ -292,6 +338,7 @@ export function startAdapterSession(pluginDir, envOverrides = {}, options = {}) 
     incomingRequests,
     getStderr,
     close,
+    closeGracefully,
   };
 }
 

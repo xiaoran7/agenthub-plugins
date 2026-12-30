@@ -338,7 +338,7 @@ rl.on("line", (line) => {
           { method: notifyMethod, params: notifyParams },
         ])[0];
       },
-      close: session.close,
+      close: session.closeGracefully,
     };
   }
 
@@ -473,7 +473,7 @@ rl.on("line", (line) => {
     const stateAfterCancel = JSON.parse(fs.readFileSync(fakeKimiStatePath, "utf8"));
     assert.deepEqual(stateAfterCancel.cancelled, ["native-kimi-001"]);
   } finally {
-    kimiClient1.close();
+    await kimiClient1.close();
   }
 
   // 4c. Restart recovery across a new adapter process via session/resume (no replay)
@@ -500,7 +500,7 @@ rl.on("line", (line) => {
     assert.equal(kimiClient2.updates[0].update.content.text, "thought-3:post-restart resume");
     assert.equal(kimiClient2.updates[1].update.content.text, "answer-3:post-restart resume");
   } finally {
-    kimiClient2.close();
+    await kimiClient2.close();
   }
 
   // 4d. Restart recovery fallback to session/load with replay suppression
@@ -531,7 +531,7 @@ rl.on("line", (line) => {
     assert.equal(kimiClient3.updates[0].update.content.text, "thought-4:post-restart load fallback");
     assert.equal(kimiClient3.updates[1].update.content.text, "answer-4:post-restart load fallback");
   } finally {
-    kimiClient3.close();
+    await kimiClient3.close();
   }
   // 4e. Opaque native ID isolation (demo01 vs kimi_demo01) across prompt, permission, cancel, and restarts
   const opaqueStatePath = path.join(tmpHome, "fake-kimi-opaque-state.json");
@@ -616,7 +616,7 @@ rl.on("line", (line) => {
     assert.equal(opaqueState1.sessions.demo01.turns.length, 1);
     assert.equal(opaqueState1.sessions.kimi_demo01.turns.length, 1);
   } finally {
-    kimiOpaque1.close();
+    await kimiOpaque1.close();
   }
 
   // Restart recovery (session/resume) routing for both demo01 and kimi_demo01
@@ -663,7 +663,7 @@ rl.on("line", (line) => {
     assert.equal(kimiOpaque2.updates[1].sessionId, "kimi_demo01");
     assert.equal(kimiOpaque2.updates[1].update.content.text, "answer-2:msg-a2");
   } finally {
-    kimiOpaque2.close();
+    await kimiOpaque2.close();
   }
 
   // Restart recovery (session/load fallback with replay suppression) for both demo01 and kimi_demo01
@@ -718,7 +718,7 @@ rl.on("line", (line) => {
     assert.equal(opaqueStateFinal.sessions.demo01.turns.length, 3);
     assert.equal(opaqueStateFinal.sessions.kimi_demo01.turns.length, 3);
   } finally {
-    kimiOpaque3.close();
+    await kimiOpaque3.close();
   }
 
   // 4f. Immediate session/cancel written in the same chunk as session/prompt must not dispatch prompt to child
@@ -774,7 +774,7 @@ rl.on("line", (line) => {
     );
     assert.equal(stateAfterNextTurn.sessions["cancel-race-01"].turns.length, 1);
   } finally {
-    kimiImmediateCancel.close();
+    await kimiImmediateCancel.close();
   }
 
   // 4g. Explicit KIMI_BINARY override diagnostics (missing path, directory, and unset PATH fallback)
@@ -966,7 +966,7 @@ rl.on("line", (line) => {
     const recoveredNew = await kimiControlTimeoutClient.rpc("session/new", { cwd: tmpHome, mcpServers: [] });
     assert.equal(recoveredNew.result?.sessionId, "kimi_recovered-01");
   } finally {
-    kimiControlTimeoutClient.close();
+    await kimiControlTimeoutClient.close();
   }
 
   // 4j. Prompt timeout (KIMI_ACP_PROMPT_TIMEOUT_MS) with session/cancel forwarding and recovery
@@ -1003,7 +1003,7 @@ rl.on("line", (line) => {
     assert.equal(kimiPromptTimeoutClient.updates[0].update.content.text, "thought-1:after-prompt-timeout");
     assert.equal(kimiPromptTimeoutClient.updates[1].update.content.text, "answer-1:after-prompt-timeout");
   } finally {
-    kimiPromptTimeoutClient.close();
+    await kimiPromptTimeoutClient.close();
   }
   console.log("PASS: kimi_cli ACP plugin fixture test");
 }

@@ -105,6 +105,24 @@ try {
     finalReply.close();
   }
 
+  const lfFraming = startAdapterSession(tmpHome, {}, {
+    args: ["-e", `process.stdin.once("data", () => {
+      const payload = "line\\u2028sep\\u2029end";
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { text: payload } }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { text: payload } }) + "\\r\\n");
+    });`],
+  });
+  try {
+    const lfReply = await lfFraming.rpc("echo", {});
+    assert.equal(lfReply.text, "line\u2028sep\u2029end");
+    assert.equal(lfFraming.notifications.length, 1);
+    assert.equal(lfFraming.notifications[0].params.text, "line\u2028sep\u2029end");
+    const exitCode = await lfFraming.closeGracefully();
+    assert.equal(exitCode, 0);
+  } finally {
+    lfFraming.close();
+  }
+
   // 1. ZCode synthetic SQLite + config fixture
   const zcodeDbDir = path.join(tmpHome, ".zcode", "cli", "db");
   const zcodeCfgDir = path.join(tmpHome, ".zcode", "v2");
@@ -10073,5 +10091,5 @@ rl.on("line", async (line) => {
   await (await import("./validate-scc.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-shellcheck.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
 } finally {
-  fs.rmSync(tmpHome, { recursive: true, force: true });
+  fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
