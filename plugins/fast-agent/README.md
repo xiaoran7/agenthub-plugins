@@ -20,6 +20,9 @@ The adapter resolves the Fast Agent executable in the following priority order:
 | --- | --- | --- |
 | `FAST_AGENT_ACP_BINARY` | Explicit path to the `fast-agent-acp` binary or shim. | Unset |
 | `FAST_AGENT_BINARY` | Explicit path to the `fast-agent` binary or shim. | Unset |
+| `FAST_AGENT_PROBE_TIMEOUT_MS` | Timeout (ms, positive integer) for `agenthub/probe` (`--version`) execution. | `2500` |
+| `FAST_AGENT_REQUEST_TIMEOUT_MS` | Timeout (ms, positive integer) for ACP control RPC requests (`initialize`, `session/new`, `session/load`, `session/resume`, `session/set_mode`). | `30000` |
+| `FAST_AGENT_PROMPT_TIMEOUT_MS` | Timeout (ms, positive integer) for `session/prompt` execution. | `600000` |
 | `FAST_AGENT_METADATA_TIMEOUT_MS` | Timeout (ms, range `200..5500`) for `agenthub/discover` and `agenthub/history` RPC calls. | `4500` |
 | `FAST_AGENT_CANCEL_TIMEOUT_MS` | Fallback convergence timeout (ms, range `20..5000`) for settling an in-flight `session/prompt` after `session/cancel`. | `500` |
 
