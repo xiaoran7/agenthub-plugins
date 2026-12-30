@@ -3,7 +3,7 @@
   "id": "ccusage",
   "name": "ccusage",
   "display_name": "ccusage",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "category": "tool",
   "description": "本地 AI CLI 用量与费用只读报告工具插件（基于 ccusage --json --offline），支持按日、按周、按月与会话维度查看统计",
   "author": "Tanner",
