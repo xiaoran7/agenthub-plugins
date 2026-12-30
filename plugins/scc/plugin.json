@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "scc",
+  "name": "SCC",
+  "display_name": "SCC Code Metrics",
+  "version": "1.0.0",
+  "category": "tool",
+  "description": "Read-only scc tool plugin for language breakdowns, COCOMO estimates, and file complexity hotspots per allowlisted local directory",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/scc",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "scc_",
+  "icon": "icon.svg",
+  "aliases": [
+    "scc-cli"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "scc"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": false,
+    "resume": false,
+    "models": false,
+    "history": true,
+    "approvals": false
+  }
+}

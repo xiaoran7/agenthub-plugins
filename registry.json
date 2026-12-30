@@ -1719,6 +1719,68 @@
       ]
     },
     {
+      "id": "scc",
+      "name": "SCC",
+      "display_name": "SCC Code Metrics",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only scc tool plugin for language breakdowns, COCOMO estimates, and file complexity hotspots per allowlisted local directory",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/scc",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "scc_",
+      "icon": "icon.svg",
+      "aliases": [
+        "scc-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "scc"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/scc/adapter.mjs",
+          "sha256": "e624711986b38ece16d42a56e5eecb6a62f38b61fb950a32df5b35092db15891",
+          "size": 11060
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/scc/icon.svg",
+          "sha256": "850c66cff33567b03a2b5e38e252d72c4d6d2b2af8f5c6675dcb137ee7778cbb",
+          "size": 434
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/scc/plugin.json",
+          "sha256": "d8c31c714660d9d82ce2bccef2268b18e5be2bea45c2b56a5fbfaf12c4b0e81e",
+          "size": 849
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/scc/support.mjs",
+          "sha256": "21036037f68c7c34e8a72924da059b55ba30541b6a374a53b198d86188305373",
+          "size": 30997
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",

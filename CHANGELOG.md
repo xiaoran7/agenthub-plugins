@@ -4,6 +4,7 @@
 
 ### Added & Changed
 
+- **`scc` (`plugins/scc`)**: Added a zero-dependency, read-only `category: "tool"` codebase metrics plugin (`session_prefix: "scc_"`, `capabilities: { discover: true, history: true, launch: false, resume: false, models: false, approvals: false }`) wrapping upstream `boyter/scc` `v4.1.0`. Enforces an explicit canonicalized local directory allowlist (`SCC_ALLOWED_DIRS` or `SCC_ALLOWLIST_FILE` / `~/.agenthub/scc-dirs.json`), emits two static `resumable: false` views per directory (`scc_summary_*` and `scc_hotspots_*`) without spawning `scc`, executes bounded JSON2 scans (`--format json2 --no-config --no-large --large-line-count 40000 --large-byte-count 1000000 --no-duplicates`), enforces `FORBIDDEN_CLI_FLAGS`, 4.5s default timeout (`SCC_TIMEOUT_MS`, capped at 5500ms), 256 KiB stdout cap (`SCC_MAX_STDOUT_BYTES`), Windows shim resolution (`resolveSpawnSpec`), and process-tree reaping on timeout, `session/cancel`, and stdin EOF; added isolated fake-CLI tests in `scripts/validate-scc.mjs` wired into `scripts/validate-plugins.mjs`.
 - 对齐清单审计和适配器契约测试：初始化版本接受非空字符串或正整数，复用清单别名校验，拒绝以符号链接声明入口或图标。审计在 Windows 显式清空宿主 `PATH`，等适配器进程退出后再清理临时目录。自测覆盖环境隔离、无效版本及目录内链接。
 - `augment_code`：历史和工作目录使用发现时选中的同一份会话文件。重名时按活动时间选取，文件更名或替换后重新校验目录边界与会话 ID，避免读到另一条会话。
 - `augment_code`：将会话路径边界校验、会话发现、历史读取与工作目录查找改为并发上限 16 的异步 `node:fs/promises` I/O，按 `(ino, size, mtimeMs, ctimeMs)` 缓存解析结果并在切换目录或文件删除时清理；JSONL 元数据改为原地合并，无标题会话直接扫描首条非空用户消息，并补齐缓存失效、删除清理、无标题与子目录符号链接逃逸回归测试。
