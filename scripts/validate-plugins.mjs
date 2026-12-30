@@ -7621,6 +7621,10 @@ rl.on("line", async (line) => {
     );
     const safeFallbackSpec = resolveGrokSpawn(safeFallbackCmd, ["--version"], "win32");
     assert.equal(safeFallbackSpec.options?.shell, true);
+    const spacedCmd = path.join(grokHardeningDir, "grok build.cmd");
+    const spacedSpec = resolveGrokSpawn(spacedCmd, ["--file", "my prompts/one.txt"], "win32");
+    assert.equal(spacedSpec.command, `"${spacedCmd}"`);
+    assert.deepEqual(spacedSpec.args, ["--file", '"my prompts/one.txt"']);
 
     // Missing binary probe
     const emptyHome = path.join(grokHardeningDir, "empty-home");
