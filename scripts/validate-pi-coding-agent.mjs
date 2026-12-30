@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { callAdapter as sharedCallAdapter, callAdapterRaw as sharedCallAdapterRaw } from "./adapter-rpc-client.mjs";
+import {
+  callAdapter as sharedCallAdapter,
+  callAdapterRaw as sharedCallAdapterRaw,
+  startAdapterSession,
+} from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Pi Coding Agent isolated fake-CLI & offline JSONL v3 fixture suite
@@ -21,96 +23,6 @@ export default async function validate({ rootDir, registry, tmpHome, callAdapter
   assert.equal(piEntry.capabilities?.resume, true);
   assert.equal(piEntry.capabilities?.models, true);
   assert.equal(piEntry.capabilities?.history, true);
-
-  function createLfAdapterSession(pluginDir, envOverrides) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
-    const child = spawn(process.execPath, manifest.runtime.args, {
-      cwd: pluginDir,
-      env: { ...process.env, ...envOverrides },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const pending = new Map();
-    const updates = [];
-    let nextId = 1;
-    let stderr = "";
-    child.stderr.on("data", (c) => {
-      stderr += c.toString("utf8");
-    });
-
-    const decoder = new StringDecoder("utf8");
-    let buf = "";
-    const handleLine = (rawLine) => {
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-      const t = line.trim();
-      if (!t.startsWith("{")) return;
-      const msg = JSON.parse(t);
-      if (msg.method === "session/update") {
-        updates.push(msg.params);
-        return;
-      }
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id);
-        pending.delete(msg.id);
-        p.resolve(msg);
-      }
-    };
-    child.stdout.on("data", (chunk) => {
-      buf += decoder.write(chunk);
-      let idx = buf.indexOf("\n");
-      while (idx !== -1) {
-        handleLine(buf.slice(0, idx));
-        buf = buf.slice(idx + 1);
-        idx = buf.indexOf("\n");
-      }
-    });
-    child.stdout.on("end", () => {
-      buf += decoder.end();
-      if (buf.length > 0) {
-        handleLine(buf);
-        buf = "";
-      }
-    });
-
-    const rpcRaw = (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const id = nextId++;
-        pending.set(id, { resolve, reject });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-
-    const rpc = async (method, params = {}) => {
-      const res = await rpcRaw(method, params);
-      if (res.error) throw new Error(res.error.message);
-      return res.result;
-    };
-
-    const notify = (method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-    };
-
-    const closeGracefully = () =>
-      new Promise((resolve) => {
-        if (child.exitCode !== null) {
-          resolve(child.exitCode);
-          return;
-        }
-        const timer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-          resolve(-1);
-        }, 4000);
-        child.once("exit", (code) => {
-          clearTimeout(timer);
-          resolve(code);
-        });
-        child.stdin.end();
-      });
-
-    return { child, updates, rpcRaw, rpc, notify, closeGracefully, getStderr: () => stderr };
-  }
 
   const piAgentDir = path.join(tmpHome, ".pi", "agent");
   const piSessionsDir = path.join(piAgentDir, "sessions");
@@ -594,7 +506,12 @@ process.stdin.on("end", () => {
     FAKE_PI_PID_FILE: fakePiPidFile,
   };
 
-  const piClient = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), piLiveEnv);
+  const piUpdates = [];
+  const piClient = startAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), piLiveEnv, {
+    onNotification: (msg) => {
+      if (msg.method === "session/update") piUpdates.push(msg.params);
+    },
+  });
   let createdPiSessionId = "";
   let childPid = 0;
   try {
@@ -641,7 +558,7 @@ process.stdin.on("end", () => {
     });
     assert.equal(retryOutcome.stopReason, "end_turn");
 
-    const textChunks = piClient.updates
+    const textChunks = piUpdates
       .filter((u) => u.update?.sessionUpdate === "agent_message_chunk")
       .map((u) => u.update.content.text);
     assert.ok(textChunks.includes("part1 "), "Missing pre-retry chunk");
@@ -650,31 +567,31 @@ process.stdin.on("end", () => {
       "Missing post-retry chunk with literal U+2028/U+2029",
     );
     assert.ok(
-      piClient.updates.some(
+      piUpdates.some(
         (u) => u.update?.sessionUpdate === "agent_thought_chunk" && u.update.content.text === "analyzing retry",
       ),
       "Missing thinking_delta update",
     );
     assert.ok(
-      piClient.updates.some(
+      piUpdates.some(
         (u) => u.update?.sessionUpdate === "tool_call" && u.update.toolCallId === "tc_ok" && u.update.status === "in_progress",
       ),
       "Missing tool_execution_start update",
     );
     assert.ok(
-      piClient.updates.some(
+      piUpdates.some(
         (u) => u.update?.sessionUpdate === "tool_call_update" && u.update.toolCallId === "tc_ok" && u.update.status === "completed",
       ),
       "Missing tool_execution_end completed update",
     );
     assert.ok(
-      piClient.updates.some(
+      piUpdates.some(
         (u) => u.update?.sessionUpdate === "tool_call_update" && u.update.toolCallId === "tc_fail" && u.update.status === "failed",
       ),
       "Missing tool_execution_end failed update",
     );
     assert.ok(
-      piClient.updates.some(
+      piUpdates.some(
         (u) => u.update?.sessionUpdate === "usage_update" && u.update.usage?.totalTokens === 85,
       ),
       "Missing usage_update notification",
@@ -698,7 +615,7 @@ process.stdin.on("end", () => {
     });
     assert.equal(followUpOutcome.stopReason, "end_turn");
     assert.ok(
-      piClient.updates.some(
+      piUpdates.some(
         (u) => u.update?.sessionUpdate === "agent_message_chunk" && u.update.content.text === "turn-1:second-turn-check",
       ),
       "Missing second-turn follow-up reply",
@@ -785,7 +702,7 @@ process.stdin.on("end", () => {
     );
     assert.equal(uiOutcome.stopReason, "end_turn");
     assert.ok(
-      piClient.updates.some(
+      piUpdates.some(
         (u) => u.update?.sessionUpdate === "agent_message_chunk" && u.update.content.text === "ui-cancelled:true",
       ),
       "Expected confirm extension_ui_request to receive cancelled: true",
@@ -862,7 +779,12 @@ process.stdin.on("end", () => {
   assert.ok(postRestartHist.items.some((i) => i.type === "userMessage" && i.text === "second-turn-check"));
   assert.ok(postRestartHist.items.some((i) => i.type === "agentMessage" && i.text === "turn-1:second-turn-check"));
 
-  const piResumeClient = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), piLiveEnv);
+  const piResumeUpdates = [];
+  const piResumeClient = startAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), piLiveEnv, {
+    onNotification: (msg) => {
+      if (msg.method === "session/update") piResumeUpdates.push(msg.params);
+    },
+  });
   try {
     const loaded = await piResumeClient.rpc("session/load", { sessionId: createdPiSessionId });
     assert.equal(loaded.sessionId, createdPiSessionId);
@@ -872,7 +794,7 @@ process.stdin.on("end", () => {
     });
     assert.equal(resumedOutcome.stopReason, "end_turn");
     assert.ok(
-      piResumeClient.updates.some(
+      piResumeUpdates.some(
         (u) => u.update?.sessionUpdate === "agent_message_chunk" && u.update.content.text === "turn-1:resumed-turn",
       ),
       "Missing resumed turn reply",
@@ -968,7 +890,7 @@ process.stdin.on("data", (chunk) => {
     PI_CODING_AGENT_DIR: piAgentDir,
     PI_BINARY: fakeFailingPiBin,
   };
-  const piFailClient = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), piFailingEnv);
+  const piFailClient = startAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), piFailingEnv);
   try {
     const failSessAuth = await piFailClient.rpc("session/new", { cwd: tmpHome });
     assert.equal(failSessAuth.sessionId, "pi_agent_11111111-2222-4333-8444-555555555555");
@@ -1011,7 +933,7 @@ process.stdin.on("data", (chunk) => {
       { mode: 0o644 },
     );
     fs.chmodSync(nonExecPiScript, 0o644);
-    const nonExecClient = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), {
+    const nonExecClient = startAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       PI_CODING_AGENT_DIR: piAgentDir,
@@ -1134,14 +1056,23 @@ process.stdin.on("data", (chunk) => {
 
   // 4g. PI_PROMPT_TIMEOUT_MS prompt timeout triggers abort and rejects cleanly
   const piTimeoutLog = path.join(tmpHome, "fake-pi-timeout-log.jsonl");
-  const piTimeoutClient = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), {
-    HOME: tmpHome,
-    USERPROFILE: tmpHome,
-    PI_CODING_AGENT_DIR: piAgentDir,
-    PI_BINARY: fakePiBin,
-    FAKE_PI_LOG_FILE: piTimeoutLog,
-    PI_PROMPT_TIMEOUT_MS: "750",
-  });
+  const piTimeoutUpdates = [];
+  const piTimeoutClient = startAdapterSession(
+    path.join(rootDir, "plugins/pi-coding-agent"),
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      PI_CODING_AGENT_DIR: piAgentDir,
+      PI_BINARY: fakePiBin,
+      FAKE_PI_LOG_FILE: piTimeoutLog,
+      PI_PROMPT_TIMEOUT_MS: "750",
+    },
+    {
+      onNotification: (msg) => {
+        if (msg.method === "session/update") piTimeoutUpdates.push(msg.params);
+      },
+    },
+  );
   try {
     const timeoutSess = await piTimeoutClient.rpc("session/new", { cwd: piWorkDir });
     const timeoutResp = await piTimeoutClient.rpcRaw("session/prompt", {
@@ -1155,8 +1086,8 @@ process.stdin.on("data", (chunk) => {
       prompt: [{ text: "after-timeout" }],
     });
     assert.equal(next.stopReason, "end_turn");
-    assert.ok(!JSON.stringify(piTimeoutClient.updates).includes("stale-timeout-output"));
-    assert.ok(JSON.stringify(piTimeoutClient.updates).includes("after-timeout"));
+    assert.ok(!JSON.stringify(piTimeoutUpdates).includes("stale-timeout-output"));
+    assert.ok(JSON.stringify(piTimeoutUpdates).includes("after-timeout"));
     const timeoutLogs = fs
       .readFileSync(piTimeoutLog, "utf8")
       .split("\n")
@@ -1171,7 +1102,7 @@ process.stdin.on("data", (chunk) => {
     await piTimeoutClient.closeGracefully();
   }
 
-  const stalled = createLfAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), {
+  const stalled = startAdapterSession(path.join(rootDir, "plugins/pi-coding-agent"), {
     ...piLiveEnv, FAKE_PI_HANG_STATE: "1", PI_RPC_REQUEST_TIMEOUT_MS: "500",
   });
   try {

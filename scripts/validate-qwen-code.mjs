@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
+import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
   // 4. Qwen Code isolated fake-CLI, streaming, model switching, tool result & ~/.qwen isolation tests
@@ -403,81 +402,48 @@ function handleLine(line) {
 `;
   fs.writeFileSync(fakeQwenPath, fakeQwenScript, { mode: 0o755 });
 
-  // Interactive adapter session with strict UTF-8 \n reader
+  // Interactive adapter session with shared LF-only UTF-8 reader
   const qwenPluginDir = path.join(rootDir, "plugins/qwen-code");
-  const qwenManifest = JSON.parse(fs.readFileSync(path.join(qwenPluginDir, "plugin.json"), "utf8"));
-  const qwenChild = spawn(process.execPath, qwenManifest.runtime.args, {
-    cwd: qwenPluginDir,
-    env: {
-      ...process.env,
+  const qPermissionRequests = [];
+  let onThoughtInFlight = null;
+  const qwenSession = startAdapterSession(
+    qwenPluginDir,
+    {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       GEMINI_CLI_HOME: tmpHome,
       QWEN_BINARY: fakeQwenPath,
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-
-  const qPending = new Map();
-  const qNotifications = [];
-  const qPermissionRequests = [];
-  let qNextId = 1;
-  let onThoughtInFlight = null;
-
-  const qDecoder = new StringDecoder("utf8");
-  let qOutBuf = "";
-  qwenChild.stdout.on("data", (chunk) => {
-    qOutBuf += qDecoder.write(chunk);
-    let nl = qOutBuf.indexOf("\n");
-    while (nl !== -1) {
-      let line = qOutBuf.slice(0, nl);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      qOutBuf = qOutBuf.slice(nl + 1);
-      const t = line.trim();
-      if (t.startsWith("{")) {
-        const msg = JSON.parse(t);
-        if (msg.id !== undefined && msg.method === undefined && qPending.has(msg.id)) {
-          const p = qPending.get(msg.id);
-          qPending.delete(msg.id);
-          p.resolve(msg);
-        } else if (msg.method === "session/request_permission") {
+    {
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
           qPermissionRequests.push(msg);
-          qwenChild.stdin.write(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { outcome: { outcome: "selected", optionId: "allow_once" } },
-            }) + "\n",
-          );
-        } else if (msg.method === "session/update") {
-          qNotifications.push(msg);
-          if (msg.params?.update?.content?.text === "in_flight_for_cancel" && onThoughtInFlight) {
-            const cb = onThoughtInFlight;
-            onThoughtInFlight = null;
-            cb();
-          }
+          qwenSession.respond(msg.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
         }
-      }
-      nl = qOutBuf.indexOf("\n");
-    }
-  });
-
-  const qRpc = (method, params = {}) =>
-    new Promise((resolve) => {
-      const id = qNextId++;
-      qPending.set(id, { resolve });
-      qwenChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
+      },
+      onNotification: (msg) => {
+        if (
+          msg.method === "session/update" &&
+          msg.params?.update?.content?.text === "in_flight_for_cancel" &&
+          onThoughtInFlight
+        ) {
+          const cb = onThoughtInFlight;
+          onThoughtInFlight = null;
+          cb();
+        }
+      },
+    },
+  );
 
   try {
-    const probeRes = await qRpc("agenthub/probe", {});
+    const probeRes = await qwenSession.rpcRaw("agenthub/probe", {});
     assert.equal(probeRes.result?.available, true);
     assert.equal(probeRes.result?.binary_path, fakeQwenPath);
     assert.equal(probeRes.result?.version, "0.32.0");
     assert.equal(probeRes.result?.error, null);
 
     // Session new with _meta.model preserving qwen-route:v1:
-    const newRes = await qRpc("session/new", {
+    const newRes = await qwenSession.rpcRaw("session/new", {
       cwd: "/tmp/qwenproj",
       mcpServers: [],
       _meta: { model: "qwen-route:v1:qwen3-coder-plus" },
@@ -486,7 +452,7 @@ function handleLine(line) {
     assert.equal(newRes.result?.models?.currentModelId, "qwen-route:v1:qwen3-coder-plus");
 
     // Session load with prefix rewriting
-    const loadRes = await qRpc("session/load", {
+    const loadRes = await qwenSession.rpcRaw("session/load", {
       sessionId: "qwen_live_001",
       cwd: "/tmp/qwenproj",
       mcpServers: [],
@@ -495,11 +461,11 @@ function handleLine(line) {
     assert.equal(loadRes.result?.cwd, "/tmp/qwenproj");
 
     // Set mode
-    const modeRes = await qRpc("session/set_mode", { sessionId: "qwen_live_001", modeId: "yolo" });
+    const modeRes = await qwenSession.rpcRaw("session/set_mode", { sessionId: "qwen_live_001", modeId: "yolo" });
     assert.equal(modeRes.result?.modeId, "yolo");
 
     // Turn 1
-    const turn1Res = await qRpc("session/prompt", {
+    const turn1Res = await qwenSession.rpcRaw("session/prompt", {
       sessionId: "qwen_live_001",
       prompt: [{ type: "text", text: "turn1" }],
     });
@@ -508,7 +474,7 @@ function handleLine(line) {
     assert.equal(turn1Res.result?.activeMode, "yolo");
 
     // Turn 2 with _meta.model switch
-    const turn2Res = await qRpc("session/prompt", {
+    const turn2Res = await qwenSession.rpcRaw("session/prompt", {
       sessionId: "qwen_live_001",
       prompt: [{ type: "text", text: "turn2" }],
       _meta: { model: "qwen-route:v1:qwen3-max" },
@@ -517,7 +483,7 @@ function handleLine(line) {
     assert.equal(turn2Res.result?.activeModel, "qwen-route:v1:qwen3-max");
 
     // session/set_model fallback to session/set_config_option (configId: "model")
-    const fallbackModelRes = await qRpc("session/set_model", {
+    const fallbackModelRes = await qwenSession.rpcRaw("session/set_model", {
       sessionId: "qwen_live_001",
       modelId: "qwen-route:v1:fallback-config-model",
     });
@@ -525,23 +491,23 @@ function handleLine(line) {
     assert.equal(fallbackModelRes.result?.value, "qwen-route:v1:fallback-config-model");
 
     // Chinese multi-byte UTF-8 chunk splitting + U+2028 / U+2029 preservation
-    const zhRes = await qRpc("session/prompt", {
+    const zhRes = await qwenSession.rpcRaw("session/prompt", {
       sessionId: "qwen_live_001",
       prompt: [{ type: "text", text: "chinese_split" }],
     });
     assert.equal(zhRes.result?.stopReason, "end_turn");
-    const zhUpdate = qNotifications.find((n) => n.params?.update?.content?.text === chinesePayload);
+    const zhUpdate = qwenSession.notifications.find((n) => n.params?.update?.content?.text === chinesePayload);
     assert.ok(zhUpdate, "Expected intact multi-byte Chinese UTF-8 + U+2028/U+2029 chunk");
     assert.equal(zhUpdate.params.sessionId, "qwen_live_001");
 
     // Tool call & tool_call_update field preservation
-    const toolRes = await qRpc("session/prompt", {
+    const toolRes = await qwenSession.rpcRaw("session/prompt", {
       sessionId: "qwen_live_001",
       prompt: [{ type: "text", text: "tool_flow" }],
     });
     assert.equal(toolRes.result?.stopReason, "end_turn");
-    const tcStart = qNotifications.find((n) => n.params?.update?.sessionUpdate === "tool_call");
-    const tcEnd = qNotifications.find((n) => n.params?.update?.sessionUpdate === "tool_call_update");
+    const tcStart = qwenSession.notifications.find((n) => n.params?.update?.sessionUpdate === "tool_call");
+    const tcEnd = qwenSession.notifications.find((n) => n.params?.update?.sessionUpdate === "tool_call_update");
     assert.equal(tcStart?.params?.sessionId, "qwen_live_001");
     assert.equal(tcStart?.params?.update?.toolCallId, "tc_qwen_1");
     assert.equal(tcStart?.params?.update?.title, "Run unit tests");
@@ -555,7 +521,7 @@ function handleLine(line) {
     assert.deepEqual(tcEnd?.params?.update?.rawOutput, { exitCode: 0, stdout: "All 4 tests passed" });
 
     // Permission prompt bridging
-    const permRes = await qRpc("session/prompt", {
+    const permRes = await qwenSession.rpcRaw("session/prompt", {
       sessionId: "qwen_live_001",
       prompt: [{ type: "text", text: "need_permission" }],
     });
@@ -568,18 +534,16 @@ function handleLine(line) {
     const inFlightReady = new Promise((resolve) => {
       onThoughtInFlight = resolve;
     });
-    const cancelPromptPromise = qRpc("session/prompt", {
+    const cancelPromptPromise = qwenSession.rpcRaw("session/prompt", {
       sessionId: "qwen_live_001",
       prompt: [{ type: "text", text: "slow_cancel" }],
     });
     await inFlightReady;
-    qwenChild.stdin.write(
-      JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "qwen_live_001" } }) + "\n",
-    );
+    qwenSession.notify("session/cancel", { sessionId: "qwen_live_001" });
     const cancelRes = await cancelPromptPromise;
     assert.equal(cancelRes.result?.stopReason, "cancelled");
   } finally {
-    qwenChild.kill();
+    await qwenSession.closeGracefully();
   }
 
   // Concurrent cold-start initialize deduplication & failure retry regression tests
@@ -655,56 +619,17 @@ process.stdin.on("data", (chunk) => {
     return fixturePath;
   };
 
-  const spawnQwenAdapter = (binaryPath) => {
-    const child = spawn(process.execPath, qwenManifest.runtime.args, {
-      cwd: qwenPluginDir,
-      env: {
-        ...process.env,
-        HOME: tmpHome,
-        USERPROFILE: tmpHome,
-        QWEN_BINARY: binaryPath,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const pending = new Map();
-    let nextId = 1;
-    const dec = new StringDecoder("utf8");
-    let outBuf = "";
-    child.stdout.on("data", (chunk) => {
-      outBuf += dec.write(chunk);
-      let nl = outBuf.indexOf("\n");
-      while (nl !== -1) {
-        let line = outBuf.slice(0, nl);
-        if (line.endsWith("\r")) line = line.slice(0, -1);
-        outBuf = outBuf.slice(nl + 1);
-        const t = line.trim();
-        if (t.startsWith("{")) {
-          const msg = JSON.parse(t);
-          if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-            const p = pending.get(msg.id);
-            pending.delete(msg.id);
-            p.resolve(msg);
-          }
-        }
-        nl = outBuf.indexOf("\n");
-      }
-    });
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-    return { child, rpc };
-  };
-
   // 4a. Concurrent cold-start session/new sends initialize only once and returns distinct sessionIds
   const concBin = createConcurrencyFixture("fake-qwen-concurrent.mjs", false);
-  const concHarness = spawnQwenAdapter(concBin);
+  const concSession = startAdapterSession(qwenPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    QWEN_BINARY: concBin,
+  });
   try {
     const [resA, resB] = await Promise.all([
-      concHarness.rpc("session/new", { cwd: "/tmp/qwen-conc-a", mcpServers: [] }),
-      concHarness.rpc("session/new", { cwd: "/tmp/qwen-conc-b", mcpServers: [] }),
+      concSession.rpcRaw("session/new", { cwd: "/tmp/qwen-conc-a", mcpServers: [] }),
+      concSession.rpcRaw("session/new", { cwd: "/tmp/qwen-conc-b", mcpServers: [] }),
     ]);
     assert.equal(resA.error, undefined, `Expected no error on first concurrent session/new: ${JSON.stringify(resA.error)}`);
     assert.equal(resB.error, undefined, `Expected no error on second concurrent session/new: ${JSON.stringify(resB.error)}`);
@@ -714,23 +639,27 @@ process.stdin.on("data", (chunk) => {
     assert.equal(resA.result.initCount, 1);
     assert.equal(resB.result.initCount, 1);
   } finally {
-    concHarness.child.kill();
+    await concSession.closeGracefully();
   }
 
   // 4b. Failed initialize clears cached Promise so subsequent concurrent retry succeeds
   const retryBin = createConcurrencyFixture("fake-qwen-init-retry.mjs", true);
-  const retryHarness = spawnQwenAdapter(retryBin);
+  const retrySession = startAdapterSession(qwenPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    QWEN_BINARY: retryBin,
+  });
   try {
     const [failA, failB] = await Promise.all([
-      retryHarness.rpc("session/new", { cwd: "/tmp/qwen-retry-a", mcpServers: [] }),
-      retryHarness.rpc("session/new", { cwd: "/tmp/qwen-retry-b", mcpServers: [] }),
+      retrySession.rpcRaw("session/new", { cwd: "/tmp/qwen-retry-a", mcpServers: [] }),
+      retrySession.rpcRaw("session/new", { cwd: "/tmp/qwen-retry-b", mcpServers: [] }),
     ]);
     assert.equal(failA.error?.message, "transient_init_failure");
     assert.equal(failB.error?.message, "transient_init_failure");
 
     const [okA, okB] = await Promise.all([
-      retryHarness.rpc("session/new", { cwd: "/tmp/qwen-retry-c", mcpServers: [] }),
-      retryHarness.rpc("session/new", { cwd: "/tmp/qwen-retry-d", mcpServers: [] }),
+      retrySession.rpcRaw("session/new", { cwd: "/tmp/qwen-retry-c", mcpServers: [] }),
+      retrySession.rpcRaw("session/new", { cwd: "/tmp/qwen-retry-d", mcpServers: [] }),
     ]);
     assert.equal(okA.error, undefined, `Expected retry session/new A to succeed: ${JSON.stringify(okA.error)}`);
     assert.equal(okB.error, undefined, `Expected retry session/new B to succeed: ${JSON.stringify(okB.error)}`);
@@ -742,7 +671,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(okA.result.initSuccessCount, 1);
     assert.equal(okB.result.initSuccessCount, 1);
   } finally {
-    retryHarness.child.kill();
+    await retrySession.closeGracefully();
   }
 
   // 4c. Cancel during delayed _meta.model preparation must not dispatch session/prompt and must allow next turn
@@ -827,37 +756,18 @@ process.stdin.on("data", (chunk) => {
 `;
   fs.writeFileSync(prepCancelBin, prepCancelScript, { mode: 0o755 });
 
-  const prepChild = spawn(process.execPath, qwenManifest.runtime.args, {
-    cwd: qwenPluginDir,
-    env: {
-      ...process.env,
+  let onSetModelHeld = null;
+  let onCancelReceived = null;
+  const prepSession = startAdapterSession(
+    qwenPluginDir,
+    {
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       QWEN_BINARY: prepCancelBin,
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  const prepPending = new Map();
-  let prepNextId = 1;
-  let onSetModelHeld = null;
-  let onCancelReceived = null;
-  const prepDec = new StringDecoder("utf8");
-  let prepOutBuf = "";
-  prepChild.stdout.on("data", (chunk) => {
-    prepOutBuf += prepDec.write(chunk);
-    let nl = prepOutBuf.indexOf("\n");
-    while (nl !== -1) {
-      let line = prepOutBuf.slice(0, nl);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      prepOutBuf = prepOutBuf.slice(nl + 1);
-      const t = line.trim();
-      if (t.startsWith("{")) {
-        const msg = JSON.parse(t);
-        if (msg.id !== undefined && msg.method === undefined && prepPending.has(msg.id)) {
-          const p = prepPending.get(msg.id);
-          prepPending.delete(msg.id);
-          p.resolve(msg);
-        } else if (msg.method === "session/update") {
+    {
+      onNotification: (msg) => {
+        if (msg.method === "session/update") {
           const txt = msg.params?.update?.content?.text;
           if (txt === "set_model_held" && onSetModelHeld) {
             const cb = onSetModelHeld;
@@ -869,19 +779,12 @@ process.stdin.on("data", (chunk) => {
             cb();
           }
         }
-      }
-      nl = prepOutBuf.indexOf("\n");
-    }
-  });
-  const prepRpc = (method, params = {}) =>
-    new Promise((resolve) => {
-      const id = prepNextId++;
-      prepPending.set(id, { resolve });
-      prepChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
+      },
+    },
+  );
 
   try {
-    const prepNewRes = await prepRpc("session/new", { cwd: "/tmp/qwen-prep-cancel", mcpServers: [] });
+    const prepNewRes = await prepSession.rpcRaw("session/new", { cwd: "/tmp/qwen-prep-cancel", mcpServers: [] });
     assert.equal(prepNewRes.result?.sessionId, "qwen_prep_cancel_1");
 
     const setModelHeldReady = new Promise((resolve) => {
@@ -891,20 +794,14 @@ process.stdin.on("data", (chunk) => {
       onCancelReceived = resolve;
     });
 
-    const cancelledTurnPromise = prepRpc("session/prompt", {
+    const cancelledTurnPromise = prepSession.rpcRaw("session/prompt", {
       sessionId: "qwen_prep_cancel_1",
       prompt: [{ type: "text", text: "should_not_dispatch" }],
       _meta: { model: "qwen3-max-delayed" },
     });
 
     await setModelHeldReady;
-    prepChild.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { sessionId: "qwen_prep_cancel_1" },
-      }) + "\n",
-    );
+    prepSession.notify("session/cancel", { sessionId: "qwen_prep_cancel_1" });
     await cancelReceivedReady;
 
     const cancelledTurnRes = await cancelledTurnPromise;
@@ -921,7 +818,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(promptsAfterCancel.length, 0, "Expected 0 child session/prompt dispatches after preparation cancel");
 
     // Next turn on the same session should complete normally
-    const nextTurnRes = await prepRpc("session/prompt", {
+    const nextTurnRes = await prepSession.rpcRaw("session/prompt", {
       sessionId: "qwen_prep_cancel_1",
       prompt: [{ type: "text", text: "turn_after_cancel" }],
     });
@@ -930,7 +827,7 @@ process.stdin.on("data", (chunk) => {
     assert.equal(nextTurnRes.result?.promptCount, 1);
     assert.equal(nextTurnRes.result?.text, "turn_after_cancel");
   } finally {
-    prepChild.kill();
+    await prepSession.closeGracefully();
   }
 
   // 4e. Hardened probe validation, sanitized stderr exit categories, and configurable RPC timeouts
@@ -1159,65 +1056,24 @@ if (attempt === 1) {
 `,
     { mode: 0o755 },
   );
-  const spawnQwenAdapterWithEnv = (binaryPath, extraEnv = {}) => {
-    const child = spawn(process.execPath, qwenManifest.runtime.args, {
-      cwd: qwenPluginDir,
-      env: {
-        ...process.env,
-        HOME: tmpHome,
-        USERPROFILE: tmpHome,
-        QWEN_BINARY: binaryPath,
-        ...extraEnv,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const pending = new Map();
-    let nextId = 1;
-    const dec = new StringDecoder("utf8");
-    let outBuf = "";
-    child.stdout.on("data", (chunk) => {
-      outBuf += dec.write(chunk);
-      let nl = outBuf.indexOf("\n");
-      while (nl !== -1) {
-        let line = outBuf.slice(0, nl);
-        if (line.endsWith("\r")) line = line.slice(0, -1);
-        outBuf = outBuf.slice(nl + 1);
-        const t = line.trim();
-        if (t.startsWith("{")) {
-          const msg = JSON.parse(t);
-          if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
-            const p = pending.get(msg.id);
-            pending.delete(msg.id);
-            p.resolve(msg);
-          }
-        }
-        nl = outBuf.indexOf("\n");
-      }
-    });
-    const rpc = (method, params = {}) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, { resolve });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      });
-    return { child, rpc };
-  };
-
-  const initHangHarness = spawnQwenAdapterWithEnv(initHangBin, {
+  const initHangSession = startAdapterSession(qwenPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    QWEN_BINARY: initHangBin,
     QWEN_ACP_REQUEST_TIMEOUT_MS: "750",
   });
   try {
-    const timedOutInitRes = await initHangHarness.rpc("session/new", { cwd: "/tmp/qwen-hang", mcpServers: [] });
+    const timedOutInitRes = await initHangSession.rpcRaw("session/new", { cwd: "/tmp/qwen-hang", mcpServers: [] });
     assert.ok(timedOutInitRes.error, "Expected hung initialize to time out");
     assert.ok(/timed out/i.test(timedOutInitRes.error.message));
     assert.ok(timedOutInitRes.error.message.includes("initialize"));
 
-    const recoveredNewRes = await initHangHarness.rpc("session/new", { cwd: "/tmp/qwen-hang", mcpServers: [] });
+    const recoveredNewRes = await initHangSession.rpcRaw("session/new", { cwd: "/tmp/qwen-hang", mcpServers: [] });
     assert.equal(recoveredNewRes.error, undefined, `Expected clean respawn recovery: ${JSON.stringify(recoveredNewRes.error)}`);
     assert.equal(recoveredNewRes.result?.sessionId, "qwen_recovered_1");
     assert.equal(fs.readFileSync(initHangStatePath, "utf8").trim(), "2");
   } finally {
-    initHangHarness.child.kill();
+    await initHangSession.closeGracefully();
   }
 
   // session/prompt timeout sends session/cancel notification for params.sessionId
@@ -1259,14 +1115,17 @@ process.stdin.on("data", (chunk) => {
 `,
     { mode: 0o755 },
   );
-  const promptTimeoutHarness = spawnQwenAdapterWithEnv(promptTimeoutBin, {
+  const promptTimeoutSession = startAdapterSession(qwenPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    QWEN_BINARY: promptTimeoutBin,
     QWEN_ACP_PROMPT_TIMEOUT_MS: "150",
   });
   try {
-    const ptNewRes = await promptTimeoutHarness.rpc("session/new", { cwd: "/tmp/qwen-pt", mcpServers: [] });
+    const ptNewRes = await promptTimeoutSession.rpcRaw("session/new", { cwd: "/tmp/qwen-pt", mcpServers: [] });
     assert.equal(ptNewRes.result?.sessionId, "qwen_timeout_sess_1");
 
-    const ptPromptRes = await promptTimeoutHarness.rpc("session/prompt", {
+    const ptPromptRes = await promptTimeoutSession.rpcRaw("session/prompt", {
       sessionId: "qwen_timeout_sess_1",
       prompt: [{ type: "text", text: "hang_forever" }],
     });
@@ -1293,7 +1152,7 @@ process.stdin.on("data", (chunk) => {
     }
     assert.ok(cancelRecorded, "Expected session/cancel notification to be sent on session/prompt timeout");
   } finally {
-    promptTimeoutHarness.child.kill();
+    await promptTimeoutSession.closeGracefully();
   }
 
   // 4f. Async discovery, stat-keyed summary cache, sidecar invalidation, QWEN_RUNTIME_DIR switch & symlink rejection
