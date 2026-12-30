@@ -40,6 +40,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `fast_agent` | [Fast Agent](plugins/fast-agent) | `agent` | `fastagent_` | discover, launch, resume, history, approvals |
 | `gitleaks` | [Gitleaks Secret Scanner](plugins/gitleaks) | `tool` | `gitleaks_` | discover, history |
 | `scc` | [SCC Code Metrics](plugins/scc) | `tool` | `scc_` | discover, history |
+| `shellcheck` | [ShellCheck Script Linter](plugins/shellcheck) | `tool` | `shellcheck_` | discover, history |
 
 ### Pi Coding Agent (`pi_coding_agent`) Usage Notes
 

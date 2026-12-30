@@ -1781,6 +1781,68 @@
       ]
     },
     {
+      "id": "shellcheck",
+      "name": "ShellCheck",
+      "display_name": "ShellCheck Script Linter",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only ShellCheck tool plugin providing full and warnings-only static analysis reports for shell scripts in allowlisted local directories",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/shellcheck",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "shellcheck_",
+      "icon": "icon.svg",
+      "aliases": [
+        "shellcheck-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "shellcheck"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/shellcheck/adapter.mjs",
+          "sha256": "adda963730c5811394f6113459e0734a3578b23d388b5a7c11ed85f36efbe156",
+          "size": 12055
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/shellcheck/icon.svg",
+          "sha256": "02bf429b77a7923ccd2bc59eeac50bdd69e177fe477624a7159f2db22d63eee5",
+          "size": 572
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/shellcheck/plugin.json",
+          "sha256": "2864cfc92cba30c8c10be0998f444deb79d0ae2b3ce49a466717c3f19f5ec44f",
+          "size": 910
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/shellcheck/support.mjs",
+          "sha256": "8ed7dafb71014b1ad6ac5ea8312a1313bc80c86324a5a49847adbe98a9ebf431",
+          "size": 29744
+        }
+      ]
+    },
+    {
       "id": "zcode",
       "name": "ZCode",
       "display_name": "ZCode Agent",
