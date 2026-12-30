@@ -1387,6 +1387,18 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
       return;
     }
 
+    if (urlPath === "/v1/drop-before-headers") {
+      req.socket.destroy();
+      return;
+    }
+
+    if (urlPath === "/v1/drop-mid-body") {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "1024" });
+      res.write('{"rows":[');
+      req.socket.destroy();
+      return;
+    }
+
     res.writeHead(404);
     res.end();
   });
@@ -1555,6 +1567,74 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
     });
     assert.equal(insecureRes.status, "degraded");
     assert.equal(insecureRes.error_code, "INVALID_SOURCE");
+
+    // 10i. Local fake-server disconnect degradation (closed port, pre-header destroy, mid-body destroy)
+    const closedServer = http.createServer((_req, res) => {
+      res.writeHead(200);
+      res.end();
+    });
+    await new Promise((resolve) => closedServer.listen(0, "127.0.0.1", resolve));
+    const closedPort = closedServer.address().port;
+    const closedOrigin = `http://127.0.0.1:${closedPort}`;
+    await new Promise((resolve) => closedServer.close(resolve));
+
+    const assertSanitizedDegradedDisconnect = (res, expectedCode, forbiddenPort, label) => {
+      assert.equal(res.status, "degraded", `${label}: expected degraded status`);
+      assert.equal(res.degraded, true, `${label}: expected degraded=true`);
+      assert.equal(res.availability, "unknown", `${label}: expected unknown availability`);
+      assert.equal(res.error_code, expectedCode, `${label}: expected error_code=${expectedCode}`);
+      assert.equal(
+        res.reason,
+        magpie.ALLOWED_SOURCE_ERROR_SUMMARIES[expectedCode],
+        `${label}: expected allowlisted reason`,
+      );
+      assert.deepEqual(res.records, []);
+      assert.equal(res.quota.status, "degraded");
+      assert.equal(res.quota.reason, magpie.ALLOWED_SOURCE_ERROR_SUMMARIES[expectedCode]);
+      const serialized = JSON.stringify(res);
+      assert.equal(serialized.includes("127.0.0.1"), false, `${label}: must not leak loopback IP`);
+      assert.equal(serialized.includes(String(forbiddenPort)), false, `${label}: must not leak port`);
+      assert.equal(serialized.includes(syntheticSecret), false, `${label}: must not leak secret`);
+    };
+
+    const connRefusedRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${closedOrigin}/v1/usage`,
+      credentialOrigin: closedOrigin,
+      authToken: syntheticSecret,
+      account: "acct_connrefused",
+    });
+    assertSanitizedDegradedDisconnect(
+      connRefusedRes,
+      "ECONNREFUSED",
+      closedPort,
+      "closed-port usage",
+    );
+
+    const preHeaderDropRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/drop-before-headers`,
+      credentialOrigin: baseOrigin,
+      authToken: syntheticSecret,
+      account: "acct_drop_pre_header",
+    });
+    assertSanitizedDegradedDisconnect(
+      preHeaderDropRes,
+      "ECONNRESET",
+      port,
+      "pre-header drop usage",
+    );
+
+    const midBodyDropRes = await httpUsage.readMagpieHttpUsageSource({
+      usageUrl: `${baseOrigin}/v1/drop-mid-body`,
+      credentialOrigin: baseOrigin,
+      authToken: syntheticSecret,
+      account: "acct_drop_mid_body",
+    });
+    assertSanitizedDegradedDisconnect(
+      midBodyDropRes,
+      "ECONNRESET",
+      port,
+      "mid-body drop usage",
+    );
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
