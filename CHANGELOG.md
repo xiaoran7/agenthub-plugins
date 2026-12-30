@@ -5,6 +5,7 @@
 ### Added & Changed
 
 - 适配器测试客户端按 LF 解析增量 UTF-8，兼容 CRLF 和末尾无换行的完整消息。验证脚本共用读帧与退出逻辑；临时目录清理在有限重试后仍失败时，测试保留失败状态。
+- `magpie`: sanitize HTTP client network errors into fixed allowlisted summaries (including `AggregateError` child code extraction) while exposing `networkCode`, preserve allowlisted degraded network error codes (`ECONNREFUSED`, `ECONNRESET`, `EHOSTUNREACH`, `ENETUNREACH`, `ENOTFOUND`, `EAI_AGAIN`) in `http-usage-source.mjs`, and add isolated local fake-server disconnect tests (closed port, pre-header drop, mid-body drop) to `scripts/validate-plugins.mjs` and `scripts/validate-magpie-usage.mjs`.
 - `pi_coding_agent`：将会话扫描、路径边界校验、记录解析与查找改为有界并发异步 I/O，按 `(mtimeMs, size, ctimeMs, ino)` 缓存解析结果并建立 `nativeId` 索引；补齐热缓存、等长原子替换失效、重名取新、目录切换清理、瞬时读错重试与符号链接逃逸拦截回归。
 - `openhands`：会话发现和历史读取改为有界异步处理，未变的事件与元数据复用缓存，读失败的摘要不缓存，下次发现重试。
 - `scripts`：补齐运行时环境变量与 Node 参数禁用清单，拒绝选项式入口和指向插件目录外的入口。统一审计与构建对工具、网关六项能力的校验，拦截重复别名及跨插件 ID、别名、默认前缀和旧前缀冲突。贡献指南同步更新。
@@ -67,6 +68,7 @@
 
 ### Fixed & Improved
 
+- **`magpie` (`plugins/magpie/usage.mjs`)**: Restored safe slug-shaped `clean.err` fallback (`SAFE_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]{0,47}$/`, checking `err_type` before `err` and normalizing unsafe/prose values to `"http_error"`) and exported zero-dependency A5 host ingestion serializers (`HOST_PLUGIN_USAGE_SCHEMA_VERSION`, `toHostPluginUsageRecord`, `buildSanitizedPluginUsageBatch`) that strip internal `retried`/`recovered` keys, emit only the 17 allowed `SanitizedPluginUsageRecord` fields, and enforce `plugin_id: "magpie"`; added A5 contract and error-slug regression tests in `scripts/validate-magpie-usage.mjs` and refreshed `registry.json`.
 - **`qoder_cli` (`1.0.1`)**：离线版本只认 Qoder 包，探测与退出诊断不回显私有输出。校验 ACP v1，控制超时后重建进程，提示词超时取消对应会话，结束后丢弃过期审批。
 - **`openclaw` (`1.0.1`)**：探测失败不返回命令路径，版本字段不回显诊断。校验 ACP v1；控制请求超时、握手不兼容或关闭时回收子进程。提示词超时仅取消对应会话，丢弃过期审批。补并发恢复、超时与脱敏回归。
 - **`copilot_cli` (`1.0.1`)**：检查命令路径及 ACP 版本，拒绝不兼容的初始化；探测回收子进程后再返回，避免泄露版本、登录与探测错误中的私有数据。补齐超时、重试、审批清理与协议回归。
