@@ -1659,6 +1659,16 @@ try {
       res.end();
       return;
     }
+    if (reqUrl.pathname === "/drop-before-headers") {
+      req.socket.destroy();
+      return;
+    }
+    if (reqUrl.pathname === "/drop-mid-body") {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "1024" });
+      res.write('{"status":"partial"');
+      req.socket.destroy();
+      return;
+    }
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "not_found" }));
   });
@@ -2065,6 +2075,170 @@ try {
     assert.equal(ipv6Probe.version, "2.1.0-ipv6");
     assert.equal(ipv6Probe.route?.origin, ipv6LoopbackServer.origin);
     assert.equal(ipv6Probe.route?.locality, "loopback");
+
+    // 5k. Local disconnect tests: closed loopback port (ECONNREFUSED), pre-header destroy, mid-body destroy
+    const {
+      ALLOWED_NETWORK_ERROR_SUMMARIES,
+      classifyNetworkError,
+    } = await import(pathToFileURL(path.join(magpieDir, "http-client.mjs")).href);
+
+    const ephemeralServer = await startLocalServer((_req, res) => {
+      res.writeHead(200);
+      res.end();
+    });
+    const closedOrigin = ephemeralServer.origin;
+    const closedPort = String(ephemeralServer.server.address().port);
+    await ephemeralServer.close();
+
+    const primaryPort = String(primaryServer.server.address().port);
+    const assertSanitizedNetworkError = (errMsg, expectedSummary, forbiddenPort, label) => {
+      assert.equal(errMsg, expectedSummary, `${label}: expected sanitized summary`);
+      assert.equal(errMsg.includes("127.0.0.1"), false, `${label}: error must not leak loopback IP`);
+      assert.equal(errMsg.includes(forbiddenPort), false, `${label}: error must not leak port`);
+    };
+
+    const [refusedProbe, refusedModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: closedOrigin,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(refusedProbe.available, false);
+    assert.equal(refusedProbe.code, "network_error");
+    assertSanitizedNetworkError(
+      refusedProbe.error,
+      ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNREFUSED,
+      closedPort,
+      "closed-port probe",
+    );
+    assert.deepEqual(refusedModels.models, []);
+    assert.equal(refusedModels.code, "network_error");
+    assertSanitizedNetworkError(
+      refusedModels.error,
+      ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNREFUSED,
+      closedPort,
+      "closed-port models",
+    );
+
+    const directRefused = await createReadOnlyHttpClient().getJson(`${closedOrigin}/health`);
+    assert.equal(directRefused.ok, false);
+    assert.equal(directRefused.code, "network_error");
+    assert.equal(directRefused.networkCode, "ECONNREFUSED");
+    assertSanitizedNetworkError(
+      directRefused.error,
+      ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNREFUSED,
+      closedPort,
+      "closed-port direct client",
+    );
+
+    const [preHeaderProbe, preHeaderModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/drop-before-headers`,
+        MAGPIE_MODELS_URL: `${primaryServer.origin}/drop-before-headers`,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(preHeaderProbe.available, false);
+    assert.equal(preHeaderProbe.code, "network_error");
+    assertSanitizedNetworkError(
+      preHeaderProbe.error,
+      ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNRESET,
+      primaryPort,
+      "pre-header drop probe",
+    );
+    assert.deepEqual(preHeaderModels.models, []);
+    assert.equal(preHeaderModels.code, "network_error");
+    assertSanitizedNetworkError(
+      preHeaderModels.error,
+      ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNRESET,
+      primaryPort,
+      "pre-header drop models",
+    );
+
+    const directPreHeader = await createReadOnlyHttpClient().getJson(
+      `${primaryServer.origin}/drop-before-headers`,
+    );
+    assert.equal(directPreHeader.ok, false);
+    assert.equal(directPreHeader.code, "network_error");
+    assert.equal(directPreHeader.networkCode, "ECONNRESET");
+    assertSanitizedNetworkError(
+      directPreHeader.error,
+      ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNRESET,
+      primaryPort,
+      "pre-header drop direct client",
+    );
+
+    const [midBodyProbe, midBodyModels] = await callAdapter(
+      magpieDir,
+      {
+        ...cleanMagpieEnv,
+        MAGPIE_BASE_URL: primaryServer.origin,
+        MAGPIE_HEALTH_URL: `${primaryServer.origin}/drop-mid-body`,
+        MAGPIE_MODELS_URL: `${primaryServer.origin}/drop-mid-body`,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/models", {}],
+      ],
+    );
+    assert.equal(midBodyProbe.available, false);
+    assert.equal(midBodyProbe.code, "network_error");
+    assertSanitizedNetworkError(
+      midBodyProbe.error,
+      ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNRESET,
+      primaryPort,
+      "mid-body drop probe",
+    );
+    assert.deepEqual(midBodyModels.models, []);
+    assert.equal(midBodyModels.code, "network_error");
+    assertSanitizedNetworkError(
+      midBodyModels.error,
+      ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNRESET,
+      primaryPort,
+      "mid-body drop models",
+    );
+
+    const directMidBody = await createReadOnlyHttpClient().getJson(
+      `${primaryServer.origin}/drop-mid-body`,
+    );
+    assert.equal(directMidBody.ok, false);
+    assert.equal(directMidBody.code, "network_error");
+    assert.equal(directMidBody.networkCode, "ECONNRESET");
+    assertSanitizedNetworkError(
+      directMidBody.error,
+      ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNRESET,
+      primaryPort,
+      "mid-body drop direct client",
+    );
+
+    // AggregateError child extraction and unknown-code fallback
+    const aggErr = new AggregateError(
+      [
+        Object.assign(new Error("connect ECONNREFUSED ::1:9999"), { code: "ECONNREFUSED" }),
+        Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:9999"), { code: "ECONNREFUSED" }),
+      ],
+      "dual-stack connect failure",
+    );
+    assert.deepEqual(classifyNetworkError(aggErr), {
+      networkCode: "ECONNREFUSED",
+      error: ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNREFUSED,
+    });
+    const unknownErr = Object.assign(new Error("raw socket leak 10.0.0.8:443"), { code: "EPIPE" });
+    const unknownClassified = classifyNetworkError(unknownErr);
+    assert.equal(unknownClassified.networkCode, null);
+    assert.equal(unknownClassified.error.includes("10.0.0.8"), false);
+    assert.equal(unknownClassified.error.includes("443"), false);
 
     console.log("PASS: magpie gateway plugin & local HTTP security harness tests");
   } finally {

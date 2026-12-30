@@ -121,6 +121,8 @@ function scanPluginDirFiles(pluginDir, displayDir, errors) {
         }
         if (!isInsideDir(realPluginDir, resolved)) {
           addError(errors, displayPath, "<symlink>", `Symlink "${relPosix}" escapes the plugin directory`, "Replace the external symlink with a regular file contained inside the plugin directory");
+        } else {
+          addError(errors, displayPath, "<symlink>", `Symlink "${relPosix}" is not allowed inside plugin directory`, "Replace the symlink with a regular file inside the plugin directory");
         }
         continue;
       }
@@ -234,6 +236,10 @@ function checkContainedFile(pluginDir, realPluginDir, relPosix, manifestDisplay,
     lstat = fs.lstatSync(abs);
   } catch {
     addError(errors, manifestDisplay, field, `Declared ${label} file "${relPosix}" does not exist`, `Add "${relPosix}" inside the plugin directory or update ${field}`);
+    return false;
+  }
+  if (lstat.isSymbolicLink()) {
+    addError(errors, manifestDisplay, field, `Declared ${label} file "${relPosix}" cannot be a symlink`, `Replace "${relPosix}" with a regular file inside the plugin directory`);
     return false;
   }
   if (realPluginDir) {
@@ -504,6 +510,7 @@ function buildIsolatedAuditEnv(tmpHome, manifestEnv) {
   env.TMP = tmpDir;
   env.TEMP = tmpDir;
   if (process.platform === "win32") {
+    env.PATH = "";
     env.APPDATA = path.join(tmpHome, "AppData", "Roaming");
     env.LOCALAPPDATA = path.join(tmpHome, "AppData", "Local");
   }
@@ -513,6 +520,7 @@ function buildIsolatedAuditEnv(tmpHome, manifestEnv) {
 async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-audit-home-"));
   let session = null;
+  let childClosed;
 
   try {
     const isolatedEnv = buildIsolatedAuditEnv(tmpHome, manifest.runtime?.env);
@@ -522,6 +530,7 @@ async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
       defaultTimeoutMs: RPC_TIMEOUT_MS,
       suppressStderrInError: true,
     });
+    childClosed = new Promise((resolve) => session.child.once("close", resolve));
     const callRpc = (method, params = {}) => session.rpcRaw(method, params, RPC_TIMEOUT_MS);
 
     let initResp;
@@ -597,7 +606,10 @@ async function probePluginRpc(pluginDir, manifest, manifestDisplay, errors) {
       }
     }
   } finally {
-    if (session) session.close();
+    if (session) {
+      session.close();
+      await childClosed;
+    }
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 }
@@ -825,6 +837,7 @@ function makeMinimalAdapter(overrides = {}) {
     overrides.probeError !== undefined
       ? overrides.probeError
       : "alpha CLI not found in ALPHA_BINARY or PATH. Install with 'npm install -g alpha-cli' or set ALPHA_BINARY.";
+  const protocolVersion = overrides.protocolVersion !== undefined ? overrides.protocolVersion : "1.0";
   return [
     'import readline from "node:readline";',
     "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
@@ -832,7 +845,7 @@ function makeMinimalAdapter(overrides = {}) {
     'rl.on("line", (line) => {',
     "  const t = line.trim(); if (!t) return;",
     "  const { id, method } = JSON.parse(t);",
-    `  if (method === "initialize") send({ jsonrpc: "2.0", id, result: { protocolVersion: "1.0", capabilities: ${JSON.stringify(caps)} } });`,
+    `  if (method === "initialize") send({ jsonrpc: "2.0", id, result: { protocolVersion: ${JSON.stringify(protocolVersion)}, capabilities: ${JSON.stringify(caps)} } });`,
     `  else if (method === "agenthub/probe") send({ jsonrpc: "2.0", id, result: { available: false, binary_path: null, version: null, error: ${JSON.stringify(probeError)} } });`,
     '  else if (method === "agenthub/discover") send({ jsonrpc: "2.0", id, result: { sessions: [] } });',
     '  else if (method === "agenthub/models") send({ jsonrpc: "2.0", id, result: { models: [] } });',
@@ -1117,7 +1130,7 @@ async function runSelfTest() {
         "  const t = line.trim(); if (!t) return;",
         "  const { id, method } = JSON.parse(t);",
         '  if (method === "initialize") {',
-        '    const leaked = Object.prototype.hasOwnProperty.call(process.env, "REVIEW_FIXTURE_MARKER");',
+        '    const leaked = Object.hasOwn(process.env, "REVIEW_FIXTURE_MARKER") || Boolean(process.env.PATH);',
         '    const allowedOk = process.env.ALLOWED_AUDIT_FLAG === "present";',
         "    const tmpOk = typeof process.env.HOME === 'string' && typeof process.env.TMPDIR === 'string' && process.env.TMPDIR.startsWith(process.env.HOME);",
         "    if (leaked || !allowedOk || !tmpOk) {",
@@ -1150,6 +1163,74 @@ async function runSelfTest() {
     expect("stderr-crash-detected", hasDiag(stderrRes.errors, "plugin.json:runtime.rpc.initialize"), stderrRes.errors.join("; "));
     expect("stderr-raw-suppressed", !stderrRes.errors.some((e) => e.includes("RAW_STDERR_SENTINEL_DO_NOT_LOG")), stderrRes.errors.join("; "));
     expect("stderr-suppressed-note", stderrRes.errors.some((e) => e.includes("suppressed")), stderrRes.errors.join("; "));
+
+    // 5d. Internal symlinks (entrypoint & icon) must be rejected
+    const internalEntrySymDir = path.join(tmpRoot, "internal-entry-symlink-plugin");
+    writeFixturePlugin(internalEntrySymDir, baseManifest({ id: "sym_entry", session_prefix: "symentry_" }), null, true);
+    fs.writeFileSync(path.join(internalEntrySymDir, "real-adapter.mjs"), makeMinimalAdapter(), "utf8");
+    let entrySymlinkTested = false;
+    try {
+      fs.symlinkSync("real-adapter.mjs", path.join(internalEntrySymDir, "adapter.mjs"));
+      entrySymlinkTested = true;
+    } catch {
+      // Symlinks may be restricted on some Windows setups
+    }
+    if (entrySymlinkTested) {
+      const symEntryRes = await auditSinglePluginDir(internalEntrySymDir, tmpRoot);
+      expect("internal-entrypoint-symlink-field", hasDiag(symEntryRes.errors, "plugin.json:runtime.args[0]"), symEntryRes.errors.join("; "));
+      expect("internal-entrypoint-symlink-scan", hasDiag(symEntryRes.errors, "adapter.mjs:<symlink>"), symEntryRes.errors.join("; "));
+    }
+
+    const internalIconSymDir = path.join(tmpRoot, "internal-icon-symlink-plugin");
+    writeFixturePlugin(internalIconSymDir, baseManifest({ id: "sym_icon", session_prefix: "symicon_" }), makeMinimalAdapter(), false);
+    fs.writeFileSync(path.join(internalIconSymDir, "real-icon.svg"), "<svg></svg>\n", "utf8");
+    let iconSymlinkTested = false;
+    try {
+      fs.symlinkSync("real-icon.svg", path.join(internalIconSymDir, "icon.svg"));
+      iconSymlinkTested = true;
+    } catch {
+      // Symlinks may be restricted on some Windows setups
+    }
+    if (iconSymlinkTested) {
+      const symIconRes = await auditSinglePluginDir(internalIconSymDir, tmpRoot);
+      expect("internal-icon-symlink-field", hasDiag(symIconRes.errors, "plugin.json:icon"), symIconRes.errors.join("; "));
+      expect("internal-icon-symlink-scan", hasDiag(symIconRes.errors, "icon.svg:<symlink>"), symIconRes.errors.join("; "));
+    }
+
+    // 5e. protocolVersion acceptance (positive integer) and rejection (0, negative, float, empty/whitespace, null, boolean)
+    const pvIntDir = path.join(tmpRoot, "pv-int-ok-plugin");
+    writeFixturePlugin(
+      pvIntDir,
+      baseManifest({ id: "pv_int_ok", session_prefix: "pvintok_" }),
+      makeMinimalAdapter({ protocolVersion: 1 }),
+      true,
+    );
+    const pvIntRes = await auditSinglePluginDir(pvIntDir, tmpRoot);
+    expect("protocol-version-positive-int-ok", pvIntRes.errors.length === 0, pvIntRes.errors.join("; "));
+
+    for (const [label, badVersion] of [
+      ["zero", 0],
+      ["negative", -1],
+      ["float", 1.5],
+      ["empty-string", ""],
+      ["whitespace-string", "   "],
+      ["null", null],
+      ["boolean", true],
+    ]) {
+      const pvBadDir = path.join(tmpRoot, `pv-bad-${label}-plugin`);
+      writeFixturePlugin(
+        pvBadDir,
+        baseManifest({ id: `pv_bad_${label.replace(/-/g, "_")}`, session_prefix: `pvbad_${label.slice(0, 6)}_` }),
+        makeMinimalAdapter({ protocolVersion: badVersion }),
+        true,
+      );
+      const pvBadRes = await auditSinglePluginDir(pvBadDir, tmpRoot);
+      expect(
+        `protocol-version-reject-${label}`,
+        hasDiag(pvBadRes.errors, "plugin.json:runtime.rpc.initialize.protocolVersion"),
+        pvBadRes.errors.join("; "),
+      );
+    }
 
     // 6. Defect Class 6: Single-pass collection confirmed across multiple simultaneous faults
     expect("defect-6-single-pass-count", secRes.errors.length >= 9, `expected >=9 errors, got ${secRes.errors.length}`);

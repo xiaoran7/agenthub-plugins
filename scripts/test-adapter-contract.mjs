@@ -6,14 +6,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { startAdapterSession } from "./adapter-rpc-client.mjs";
 import {
   CAPABILITY_KEYS,
-  validateCapabilities,
-  validateCategory,
   validateIdentifierToken,
-  validatePluginId,
+  validatePluginManifest,
   validateProbeUnavailableError,
   validateRelativePath,
-  validateRuntimeSpec,
-  validateSemver,
 } from "./registry-contract.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -104,58 +100,56 @@ function validateManifest(pluginDir) {
   }
   assert.ok(isPlainObject(manifest), "plugin.json must contain a JSON object");
 
-  // Schema version & core metadata
-  assert.equal(manifest.schema_version, 1, "manifest.schema_version must be 1");
-  const id = validatePluginId(manifest.id, "manifest");
-  assert.ok(
-    typeof manifest.name === "string" && manifest.name.trim().length > 0,
-    "manifest.name must be a non-empty string",
-  );
-  validateSemver(manifest.version, "version", "manifest");
-  const category = validateCategory(manifest.category, "manifest");
-  if (manifest.min_runner_version !== undefined) {
-    validateSemver(manifest.min_runner_version, "min_runner_version", "manifest");
-  }
+  validatePluginManifest(manifest, { pluginDir, manifestPath });
 
-  // Identifiers: session_prefix, session_prefixes, aliases
+  // Identifiers: effective session_prefix and session_prefixes
   const effectiveSessionPrefix =
     typeof manifest.session_prefix === "string" && manifest.session_prefix.trim().length > 0
       ? manifest.session_prefix.trim()
-      : `${id}_`;
+      : `${manifest.id}_`;
   validateIdentifierToken(effectiveSessionPrefix, "session_prefix", "manifest");
 
   const effectiveSessionPrefixes = [effectiveSessionPrefix];
   if (manifest.session_prefixes !== undefined) {
-    assert.ok(Array.isArray(manifest.session_prefixes), "manifest.session_prefixes must be an array");
     for (const prefix of manifest.session_prefixes) {
-      const trimmed = validateIdentifierToken(prefix, "session_prefixes", "manifest");
+      const trimmed = prefix.trim();
       if (!effectiveSessionPrefixes.includes(trimmed)) {
         effectiveSessionPrefixes.push(trimmed);
       }
     }
   }
 
-  if (manifest.aliases !== undefined) {
-    assert.ok(Array.isArray(manifest.aliases), "manifest.aliases must be an array");
-    for (const alias of manifest.aliases) {
-      validateIdentifierToken(alias, "aliases", "manifest");
-    }
-  }
-
-  // Icon file
+  // Icon file (must be a regular non-symlink file contained within pluginDir)
   const iconRel = toPlatformRelativePath(manifest.icon, "icon");
-  const iconAbs = path.join(pluginDir, iconRel);
+  const resolvedPluginDir = path.resolve(pluginDir);
+  const iconAbs = path.resolve(resolvedPluginDir, iconRel);
+  const iconRelCheck = path.relative(resolvedPluginDir, iconAbs);
   assert.ok(
-    fs.existsSync(iconAbs) && fs.statSync(iconAbs).isFile(),
-    `manifest.icon file does not exist: ${iconAbs}`,
+    !iconRelCheck.startsWith("..") && !path.isAbsolute(iconRelCheck),
+    `manifest.icon "${manifest.icon}" escapes plugin directory`,
+  );
+  let iconStat;
+  try {
+    iconStat = fs.lstatSync(iconAbs);
+  } catch {
+    throw new Error(`manifest.icon file does not exist: ${iconAbs}`);
+  }
+  assert.ok(
+    !iconStat.isSymbolicLink() && iconStat.isFile(),
+    `manifest.icon "${manifest.icon}" must be a regular file (not a directory or symlink)`,
+  );
+  const realPluginDir = fs.realpathSync(resolvedPluginDir);
+  const realIconPath = fs.realpathSync(iconAbs);
+  const realIconRel = path.relative(realPluginDir, realIconPath);
+  assert.ok(
+    !realIconRel.startsWith("..") && !path.isAbsolute(realIconRel),
+    `manifest.icon "${manifest.icon}" resolves outside plugin directory`,
   );
 
-  validateRuntimeSpec(manifest.runtime, { pluginDir, context: "manifest" });
   const entryAbs = path.join(pluginDir, toPlatformRelativePath(manifest.runtime.args[0], "runtime.args[0]"));
 
   // Capabilities
   assert.ok(isPlainObject(manifest.capabilities), "manifest.capabilities must be an object");
-  validateCapabilities(manifest.capabilities, category, "manifest");
   const capabilities = {};
   for (const cap of CAPABILITY_KEYS) {
     if (manifest.capabilities[cap] !== undefined) {
@@ -325,9 +319,13 @@ async function runScenarioA(ctx, fakeCliPath, cliEnvName, tmpDir) {
   );
   try {
     const init = await session.request("initialize", { protocolVersion: "1.0" });
+    const pv = init?.protocolVersion;
+    const validProtocolVersion =
+      (typeof pv === "string" && pv.trim().length > 0) ||
+      (typeof pv === "number" && Number.isInteger(pv) && pv > 0);
     assert.ok(
-      typeof init?.protocolVersion === "string" && init.protocolVersion.length > 0,
-      "initialize must return a non-empty protocolVersion",
+      validProtocolVersion,
+      "initialize must return a non-empty string or positive integer protocolVersion",
     );
 
     if (isPlainObject(init.capabilities)) {
