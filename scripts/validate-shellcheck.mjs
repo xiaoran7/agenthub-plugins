@@ -777,6 +777,10 @@ process.exit(filtered.length > 0 ? 1 : 0);
   assert.deepEqual(batSpec.args, ["--version"]);
   assert.equal(batSpec.options.shell, true);
   assert.equal(batSpec.options.windowsHide, true);
+  const spacedBat = path.join(winShimDir, "shellcheck tool.bat");
+  const spacedSpec = shellcheckAdapter.resolveSpawnSpec(spacedBat, ["--", "my scripts/one.sh"], "win32");
+  assert.equal(spacedSpec.command, `"${spacedBat}"`);
+  assert.deepEqual(spacedSpec.args, ["--", '"my scripts/one.sh"']);
 
   assert.throws(
     () => shellcheckAdapter.resolveSpawnSpec(rawBatShim, ["--format=json1", "& calc"], "win32"),

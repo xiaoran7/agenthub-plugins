@@ -1775,8 +1775,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/shellcheck/support.mjs",
-          "sha256": "c9aa539466792180c0311952eda1ad2b6f12e8fa1c2936fc1be5ab0f025c8238",
-          "size": 29634
+          "sha256": "8ed7dafb71014b1ad6ac5ea8312a1313bc80c86324a5a49847adbe98a9ebf431",
+          "size": 29744
         }
       ]
     },

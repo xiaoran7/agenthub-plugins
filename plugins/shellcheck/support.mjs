@@ -97,9 +97,10 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
         throw new Error("Unsafe shell metacharacter in Windows command argument");
       }
     }
+    const quote = (value) => (!value || /[\s()]/.test(value) ? `"${value}"` : value);
     return {
-      command: bin,
-      args,
+      command: quote(bin),
+      args: args.map(quote),
       options: { shell: true, windowsHide: true },
     };
   }
