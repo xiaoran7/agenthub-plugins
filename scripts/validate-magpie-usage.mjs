@@ -1559,5 +1559,198 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
     await new Promise((resolve) => server.close(resolve));
   }
 
+  // 11. Safe error-slug fallback & A5 host plugin usage serializers
+  assert.equal(magpie.HOST_PLUGIN_USAGE_SCHEMA_VERSION, 1);
+
+  const errSlugRow = magpie.parseUsageRow({
+    t: "2026-10-15T10:09:00.000Z",
+    agent: "codex",
+    status: 503,
+    err: "upstream_unavailable",
+    in: 0,
+    out: 0,
+    session: "sess-err-1",
+  });
+  assert.equal(errSlugRow.error, "upstream_unavailable", "safe slug clean.err must be preserved");
+  assert.equal(errSlugRow.retried, false, "parseUsageRow must still emit retried: false");
+  assert.equal(errSlugRow.recovered, false, "parseUsageRow must still emit recovered: false");
+
+  const errTypePrecedenceRow = magpie.parseUsageRow({
+    t: "2026-10-15T10:08:00.000Z",
+    agent: "claude-code",
+    status: 429,
+    err_type: "rate_limit",
+    err: "upstream_unavailable",
+    in: 0,
+    out: 0,
+    session: "sess-err-precedence",
+  });
+  assert.equal(errTypePrecedenceRow.error, "rate_limit", "valid err_type must take precedence over err");
+
+  const errFallbackFromBadErrType = magpie.parseUsageRow({
+    t: "2026-10-15T10:08:30.000Z",
+    agent: "claude-code",
+    status: 503,
+    err_type: "Invalid Error Type",
+    err: "upstream_unavailable",
+    in: 0,
+    out: 0,
+    session: "sess-err-fallback",
+  });
+  assert.equal(
+    errFallbackFromBadErrType.error,
+    "upstream_unavailable",
+    "invalid err_type must fall back to safe slug err",
+  );
+
+  const maxLenSlug = "a".repeat(48);
+  const maxLenSlugRow = magpie.parseUsageRow({
+    t: "2026-10-15T10:09:05.000Z",
+    agent: "codex",
+    status: 503,
+    err: maxLenSlug,
+    in: 0,
+    out: 0,
+  });
+  assert.equal(maxLenSlugRow.error, maxLenSlug, "48-char safe slug must be accepted");
+
+  for (const unsafeErr of [
+    "private-canary from upstream",
+    "UPSTREAM_UNAVAILABLE",
+    " rate_limit",
+    "rate_limit ",
+    "rate limit",
+    "a".repeat(49),
+    "1starts_with_digit",
+    "has-hyphen",
+  ]) {
+    const unsafeRow = magpie.parseUsageRow({
+      t: "2026-10-15T10:09:10.000Z",
+      agent: "codex",
+      status: 503,
+      err: unsafeErr,
+      in: 0,
+      out: 0,
+    });
+    assert.equal(
+      unsafeRow.error,
+      "http_error",
+      `unsafe err "${unsafeErr}" must normalize to "http_error"`,
+    );
+  }
+
+  const allowedA5Fields = new Set([
+    "t",
+    "asked",
+    "account",
+    "agent",
+    "provider",
+    "model",
+    "session",
+    "cwd",
+    "input",
+    "output",
+    "cache_read",
+    "cache_write",
+    "duration_ms",
+    "ttft_ms",
+    "error",
+    "cost",
+    "cache_hit_ratio",
+  ]);
+
+  const syntheticA5Jsonl = [
+    '{"t":"2026-10-15T10:00:00.000Z","agent":"claude","status":200,"served":"cloud/claude-sonnet-5[1m]","model":"ignored-model","req":"ignored-req","in":1000,"out":200,"cache_read":500,"cache_write":100,"ms":1500,"ttft_ms":250,"session":"sess-claude-1","provider":"Anthropic"}',
+    '{"t":"2026-10-15T10:00:00.000Z","agent":"claude_code","status":200,"served":"cloud/claude-sonnet-5[1m]","in":1000,"out":200,"cache_read":500,"cache_write":100,"ms":1500,"ttft_ms":250,"session":"sess-claude-1","provider":"Anthropic"}',
+    '{"t":"2026-10-15T10:01:00.000Z","agent":"claude-desktop","status":200,"model":"models/claude-opus-4-6[1M]","in":400,"out":100,"cache_read":0,"cache_write":0,"ms":900,"native_session":"sess-desktop-1","provider":"session-unknown"}',
+    '{"t":"2026-10-15T10:02:00.000Z","agent":"codex","status":200,"req":"gpt-5","in":300,"out":50,"ms":400,"ttft_ms":80}',
+    '{"t":"2026-10-15T10:03:00.000Z","agent":"gemini-cli","status":200,"served":"gemini-3.5-flash","in":250,"out":75,"session":"sess-gemini-1"}',
+    '{"t":"2026-10-15T10:04:00.000Z","agent":"agy","status":200,"served":"gemini-3.5-pro","in":200,"out":60,"session":"sess-agy-1"}',
+    '{"t":"2026-10-15T10:05:00.000Z","agent":"grok","status":200,"served":"grok-4","in":150,"out":40,"session":"sess-grok-1"}',
+    '{"t":"2026-10-15T10:06:00.000Z","agent":"opencode","status":200,"served":"glm-5","in":120,"out":30,"session":"sess-zcode-1"}',
+    '{"t":"2026-10-15T10:07:00.000Z","agent":"unknown-client","status":200,"served":"claude-haiku-4-5","in":80,"out":20,"session":"sess-fallback-1"}',
+    '{"t":"2026-10-15T10:08:00.000Z","agent":"claude-code","status":429,"err_type":"rate_limit","err":"too many requests","served":"claude-sonnet-5","in":0,"out":0,"session":"sess-retry-1"}',
+    '{"t":"2026-10-15T10:08:05.000Z","agent":"claude-code","status":200,"served":"claude-sonnet-5","in":500,"out":125,"ms":1100,"ttft_ms":180,"session":"sess-retry-1"}',
+    '{"t":"2026-10-15T10:09:00.000Z","agent":"codex","status":503,"err":"upstream_unavailable","in":0,"out":0,"session":"sess-err-1"}',
+    '{"t":"2026-10-15T10:10:00.000Z","agent":"gemini","status":500,"session":"sess-err-2"}',
+    '{"t":"2026-10-15T10:11:00.000Z","agent":"claude","status":200,"served":"claude-sonnet-5","in":999,"out":999,"rejected":true,"session":"sess-rejected"}',
+    '{"t":"2026-10-15T10:12:00.000Z","agent":"claude","status":200,"served":"claude-sonnet-5","in":999,"out":999,"handed_on":true,"session":"sess-handed-on"}',
+  ].join("\n");
+
+  const parsedA5Rows = magpie.parseUsageJsonl(syntheticA5Jsonl);
+  assert.equal(parsedA5Rows.length, 13, "synthetic A5 JSONL must parse 13 rows");
+  assert.equal(parsedA5Rows[11].error, "upstream_unavailable");
+  assert.equal(parsedA5Rows[12].error, "http_error");
+
+  const a5Batch = magpie.buildSanitizedPluginUsageBatch(parsedA5Rows);
+  assert.equal(a5Batch.schema_version, 1);
+  assert.equal(a5Batch.plugin_id, "magpie");
+  assert.equal(a5Batch.records.length, 13);
+  for (const rec of a5Batch.records) {
+    assert.equal("retried" in rec, false, "A5 record must omit internal retried key");
+    assert.equal("recovered" in rec, false, "A5 record must omit internal recovered key");
+    assert.equal("cwd" in rec, false, "A5 record must omit cwd when absent");
+    for (const key of Object.keys(rec)) {
+      assert.ok(allowedA5Fields.has(key), `unexpected key "${key}" in A5 host record`);
+    }
+  }
+  assert.equal(a5Batch.records[11].error, "upstream_unavailable");
+  assert.equal(a5Batch.records[12].error, "http_error");
+
+  const hostRecWithCwd = magpie.toHostPluginUsageRecord({
+    ...parsedA5Rows[0],
+    cwd: "  /workspace/demo  ",
+    retried: true,
+    recovered: true,
+    extra_internal_field: "drop-me",
+  });
+  assert.equal(hostRecWithCwd.cwd, "/workspace/demo");
+  assert.equal("retried" in hostRecWithCwd, false);
+  assert.equal("recovered" in hostRecWithCwd, false);
+  assert.equal("extra_internal_field" in hostRecWithCwd, false);
+
+  const hostRecEmptyCwd = magpie.toHostPluginUsageRecord({
+    ...parsedA5Rows[0],
+    cwd: "   ",
+  });
+  assert.equal("cwd" in hostRecEmptyCwd, false, "empty/whitespace cwd must be omitted");
+
+  assert.throws(
+    () => magpie.toHostPluginUsageRecord({ ...parsedA5Rows[0], prompt: "secret-prompt" }),
+    (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes("prompt"),
+    "toHostPluginUsageRecord must reject forbidden fields",
+  );
+  assert.throws(
+    () => magpie.toHostPluginUsageRecord({ ...parsedA5Rows[0], api_key: "sk-secret" }),
+    (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes("api_key"),
+    "toHostPluginUsageRecord must reject api_key",
+  );
+  for (const invalidRec of [null, undefined, "not-an-object", 42, []]) {
+    assert.throws(
+      () => magpie.toHostPluginUsageRecord(invalidRec),
+      (err) => err instanceof magpie.SanitizationError,
+      `toHostPluginUsageRecord must reject non-object input: ${String(invalidRec)}`,
+    );
+  }
+
+  for (const invalidRecords of [null, undefined, "not-an-array", {}, 123]) {
+    assert.throws(
+      () => magpie.buildSanitizedPluginUsageBatch(invalidRecords),
+      TypeError,
+      `buildSanitizedPluginUsageBatch must reject non-array records: ${String(invalidRecords)}`,
+    );
+  }
+  for (const invalidPluginId of ["other", "", null, 123, "Magpie"]) {
+    assert.throws(
+      () => magpie.buildSanitizedPluginUsageBatch(parsedA5Rows, { plugin_id: invalidPluginId }),
+      RangeError,
+      `buildSanitizedPluginUsageBatch must reject invalid plugin_id: ${String(invalidPluginId)}`,
+    );
+  }
+  assert.equal(
+    magpie.buildSanitizedPluginUsageBatch(parsedA5Rows, { plugin_id: "magpie" }).plugin_id,
+    "magpie",
+  );
+
   console.log("PASS: magpie standalone usage module, A5 parity & read-only HTTP usage reader suite");
 }
