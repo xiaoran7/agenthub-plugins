@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "shellcheck",
+  "name": "ShellCheck",
+  "display_name": "ShellCheck Script Linter",
+  "version": "1.0.0",
+  "category": "tool",
+  "description": "Read-only ShellCheck tool plugin providing full and warnings-only static analysis reports for shell scripts in allowlisted local directories",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/shellcheck",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "shellcheck_",
+  "icon": "icon.svg",
+  "aliases": [
+    "shellcheck-cli"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "shellcheck"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": false,
+    "resume": false,
+    "models": false,
+    "history": true,
+    "approvals": false
+  }
+}
