@@ -8,6 +8,7 @@ import {
   CAPABILITY_KEYS,
   validateIdentifierToken,
   validatePluginManifest,
+  validateProbeUnavailableError,
   validateRelativePath,
 } from "./registry-contract.mjs";
 
@@ -475,6 +476,12 @@ async function runScenarioB(ctx, cliEnvName, tmpDir) {
     assert.ok(
       typeof probe.error === "string" && probe.error.trim().length > 0,
       "Scenario B: agenthub/probe must include an actionable non-empty error string",
+    );
+    const probeErrorIssue = validateProbeUnavailableError(probe.error);
+    assert.equal(
+      probeErrorIssue,
+      null,
+      `Scenario B: agenthub/probe error must be actionable English (${probeErrorIssue})`,
     );
 
     const created = await session.request("session/new", { cwd: tmpWork, mcpServers: [] });

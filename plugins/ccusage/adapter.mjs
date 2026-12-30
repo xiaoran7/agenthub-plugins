@@ -948,7 +948,8 @@ async function handleProbe() {
       available: false,
       binary_path: null,
       version: null,
-      error: "ccusage CLI not found in CCUSAGE_BINARY, standard user paths, or PATH",
+      error:
+        "ccusage CLI not found in CCUSAGE_BINARY, standard user paths, or PATH. Install with 'npm install -g ccusage' or set CCUSAGE_BINARY to its executable path.",
     };
   }
   const out = await runCcusageCommand(bin, ["--version"], {

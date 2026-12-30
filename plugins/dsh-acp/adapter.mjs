@@ -296,7 +296,8 @@ export function inspectDshBinary(env = process.env, platform = process.platform)
   }
   return {
     binary: null,
-    error: "dsh CLI 未找到，请安装 @deepseek-ai/dsh 或设置 DSH_BINARY",
+    error:
+      "dsh CLI not found in DSH_BINARY, standard install paths, or PATH. Install with 'npm install -g @deepseek-ai/dsh' or set DSH_BINARY to its executable path.",
   };
 }
 

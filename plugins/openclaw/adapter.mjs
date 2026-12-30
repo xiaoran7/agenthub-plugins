@@ -166,7 +166,8 @@ export function inspectOpenClawBinary(env = process.env, platform = process.plat
   }
   return {
     binary: null,
-    error: "openclaw CLI not found in OPENCLAW_BINARY, standard user bin directories, or PATH",
+    error:
+      "openclaw CLI not found in OPENCLAW_BINARY, standard user bin directories, or PATH. Install OpenClaw (https://github.com/openclaw/openclaw) or set OPENCLAW_BINARY to its executable path.",
   };
 }
 

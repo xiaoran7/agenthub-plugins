@@ -578,3 +578,28 @@ export function validateRegistryEntry(entry, options = {}) {
   validateRuntimeSpec(entry.runtime, { pluginDir, filePaths, context });
   return entry;
 }
+
+const NON_ENGLISH_SCRIPT_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Arabic}]/u;
+const ACTIONABLE_URL_RE = /https?:\/\/\S+/i;
+const ACTIONABLE_INSTALL_CMD_RE =
+  /\b(?:npm\s+(?:i|install)|pnpm\s+(?:add|i|install)|yarn\s+global\s+add|uv\s+tool\s+install|pip3?\s+install|brew\s+install|cargo\s+install|go\s+install|winget\s+install|choco\s+install|apt(?:-get)?\s+install)\b/i;
+const ACTIONABLE_ENV_VAR_RE = /\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/;
+
+export function validateProbeUnavailableError(errorText) {
+  if (typeof errorText !== "string" || errorText.trim().length === 0) {
+    return "missing or empty error string";
+  }
+  const trimmed = errorText.trim();
+  if (NON_ENGLISH_SCRIPT_RE.test(trimmed) || !/[A-Za-z]/.test(trimmed)) {
+    return `non-English error message: ${JSON.stringify(trimmed)}`;
+  }
+  const hasRemediationCue =
+    ACTIONABLE_URL_RE.test(trimmed) ||
+    ACTIONABLE_INSTALL_CMD_RE.test(trimmed) ||
+    ACTIONABLE_ENV_VAR_RE.test(trimmed);
+  if (!hasRemediationCue) {
+    return `missing actionable remediation cue (install command, URL, or uppercase ENV_VAR): ${JSON.stringify(trimmed)}`;
+  }
+  return null;
+}

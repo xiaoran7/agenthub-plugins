@@ -511,7 +511,10 @@ async function ensureSessionClient(nativeId) {
 
   const { binary, error } = inspectPiBinary();
   if (!binary) {
-    throw new Error(error || "pi CLI 未找到，请先安装 earendil-works/pi 并配置在 PATH 或 ~/.local/bin");
+    throw new Error(
+      error ||
+        "pi CLI not found in PATH or ~/.local/bin. Install earendil-works/pi (https://github.com/earendil-works/pi) or set PI_BINARY to its executable path.",
+    );
   }
 
   const cwd = st?.cwd || ".";
@@ -800,7 +803,12 @@ async function handleRequest(msg) {
       case "session/new": {
         const { binary, error } = inspectPiBinary();
         if (!binary) {
-          sendError(id, -32000, error || "pi CLI 未找到，请先安装 earendil-works/pi 并配置在 PATH 或 ~/.local/bin");
+          sendError(
+            id,
+            -32000,
+            error ||
+              "pi CLI not found in PATH or ~/.local/bin. Install earendil-works/pi (https://github.com/earendil-works/pi) or set PI_BINARY to its executable path.",
+          );
           break;
         }
         const cwd = String(params?.cwd || ".");

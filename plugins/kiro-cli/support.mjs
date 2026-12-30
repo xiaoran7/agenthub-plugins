@@ -183,7 +183,8 @@ export function inspectKiroBinary(env = process.env, platform = process.platform
   }
   return {
     binary: null,
-    error: "kiro-cli binary not found in KIRO_BINARY, KIRO_CLI_BINARY, PATH, or ~/.local/bin",
+    error:
+      "kiro-cli binary not found in KIRO_BINARY, KIRO_CLI_BINARY, PATH, or ~/.local/bin. Install Kiro CLI from https://kiro.dev/docs/cli/ or set KIRO_BINARY / KIRO_CLI_BINARY.",
   };
 }
 

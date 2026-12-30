@@ -902,6 +902,8 @@ if (args.includes("--version")) {
   );
   assert.equal(ccMissingResps[0].result?.available, false);
   assert.equal(ccMissingResps[0].result?.binary_path, null);
+  assert.match(ccMissingResps[0].result?.error || "", /npm install -g ccusage/);
+  assert.match(ccMissingResps[0].result?.error || "", /CCUSAGE_BINARY/);
   assert.match(ccMissingResps[1].result?.items?.[0]?.text || "", /not installed|could not be found/i);
   for (const idx of [2, 3, 4]) {
     assert.ok(ccMissingResps[idx].error, `Expected JSON-RPC error for read-only request index ${idx}`);
