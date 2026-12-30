@@ -10,6 +10,48 @@ export const DEFAULT_MAX_BODY_BYTES = 512 * 1024;
 export const MIN_MAX_BODY_BYTES = 1024;
 export const MAX_MAX_BODY_BYTES = 4 * 1024 * 1024;
 
+export const ALLOWED_NETWORK_ERROR_SUMMARIES = Object.freeze({
+  ECONNREFUSED: "Gateway connection refused",
+  ECONNRESET: "Gateway connection reset",
+  EHOSTUNREACH: "Gateway host unreachable",
+  ENETUNREACH: "Gateway network unreachable",
+  ENOTFOUND: "Gateway host not found",
+  EAI_AGAIN: "Gateway host lookup failed",
+});
+
+const DEFAULT_NETWORK_ERROR_SUMMARY = "Gateway network request failed";
+
+function extractAllowlistedNetworkCode(err, depth = 0) {
+  if (!err || typeof err !== "object" || depth > 4) return null;
+  if (
+    typeof err.code === "string" &&
+    Object.prototype.hasOwnProperty.call(ALLOWED_NETWORK_ERROR_SUMMARIES, err.code)
+  ) {
+    return err.code;
+  }
+  if (Array.isArray(err.errors)) {
+    for (const child of err.errors) {
+      const childCode = extractAllowlistedNetworkCode(child, depth + 1);
+      if (childCode) return childCode;
+    }
+  }
+  if (err.cause && typeof err.cause === "object") {
+    const causeCode = extractAllowlistedNetworkCode(err.cause, depth + 1);
+    if (causeCode) return causeCode;
+  }
+  return null;
+}
+
+export function classifyNetworkError(err) {
+  const networkCode = extractAllowlistedNetworkCode(err);
+  return {
+    networkCode,
+    error: networkCode
+      ? ALLOWED_NETWORK_ERROR_SUMMARIES[networkCode]
+      : DEFAULT_NETWORK_ERROR_SUMMARY,
+  };
+}
+
 export function parseHttpUrl(rawUrl) {
   if (typeof rawUrl !== "string") return null;
   const trimmed = rawUrl.trim();
@@ -304,11 +346,26 @@ export function createReadOnlyHttpClient(defaults = {}) {
           });
 
           res.on("error", (err) => {
+            const { networkCode, error } = classifyNetworkError(err);
             finish({
               ok: false,
               code: "network_error",
+              networkCode,
               status,
-              error: err instanceof Error ? err.message : String(err),
+              error,
+              credentialsStripped,
+              data: null,
+            });
+          });
+
+          res.on("close", () => {
+            if (settled || res.complete) return;
+            finish({
+              ok: false,
+              code: "network_error",
+              networkCode: "ECONNRESET",
+              status,
+              error: ALLOWED_NETWORK_ERROR_SUMMARIES.ECONNRESET,
               credentialsStripped,
               data: null,
             });
@@ -329,11 +386,13 @@ export function createReadOnlyHttpClient(defaults = {}) {
       }, timeoutMs);
 
       req.on("error", (err) => {
+        const { networkCode, error } = classifyNetworkError(err);
         finish({
           ok: false,
           code: "network_error",
+          networkCode,
           status: null,
-          error: err instanceof Error ? err.message : String(err),
+          error,
           credentialsStripped,
           data: null,
         });

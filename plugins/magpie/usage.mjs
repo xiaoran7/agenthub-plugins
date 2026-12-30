@@ -23,6 +23,10 @@ export const CROSS_SOURCE_WINDOW_MS = 15_000;
 export const RETRY_WINDOW_MS = 600_000;
 export const DAY_MS = 86_400_000;
 export const HOUR_MS = 3_600_000;
+export const HOST_PLUGIN_USAGE_SCHEMA_VERSION = 1;
+export const SAFE_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]{0,47}$/;
+
+const HOST_MAGPIE_PLUGIN_ID = "magpie";
 
 export const ALLOWED_USAGE_FIELDS = Object.freeze(
   new Set([
@@ -221,6 +225,16 @@ function nonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+function resolveSafeErrorCode(clean) {
+  if (typeof clean.err_type === "string" && SAFE_ERROR_CODE_PATTERN.test(clean.err_type)) {
+    return clean.err_type;
+  }
+  if (typeof clean.err === "string" && SAFE_ERROR_CODE_PATTERN.test(clean.err)) {
+    return clean.err;
+  }
+  return "http_error";
+}
+
 export function parseUsageRow(raw, options = {}) {
   const sanitizationMode = options.sanitizationMode ?? "reject";
   const modelPrices = options.modelPrices ?? null;
@@ -269,9 +283,7 @@ export function parseUsageRow(raw, options = {}) {
     rawProvider && rawProvider !== "session-unknown" ? rawProvider : QUOTA_UNKNOWN;
 
   const account = normalizeAccountId(clean.account_id ?? clean.account ?? defaultAccount);
-  const error = failed
-    ? (typeof clean.err_type === "string" && /^[a-z][a-z0-9_]{0,47}$/.test(clean.err_type) ? clean.err_type : "http_error")
-    : null;
+  const error = failed ? resolveSafeErrorCode(clean) : null;
   const cost = failed
     ? 0.0
     : calcCostSplit(normalizedModel, input, output, cacheRead, cacheWrite, modelPrices);
@@ -319,6 +331,100 @@ export function parseUsageJsonl(text, options = {}) {
     if (record !== null) records.push(record);
   }
   return records;
+}
+
+export function toHostPluginUsageRecord(record) {
+  assertSanitizedPayload(record, "host plugin usage record");
+
+  const t = parseTimestampMs(record.t);
+  if (t === null) {
+    throw new TypeError("host plugin usage record requires a valid timestamp 't'");
+  }
+
+  const durationMs =
+    typeof record.duration_ms === "number" &&
+    Number.isFinite(record.duration_ms) &&
+    record.duration_ms > 0
+      ? Math.trunc(record.duration_ms)
+      : null;
+  const ttftMs =
+    typeof record.ttft_ms === "number" && Number.isFinite(record.ttft_ms) && record.ttft_ms > 0
+      ? Math.trunc(record.ttft_ms)
+      : null;
+  const asked =
+    parseTimestampMs(record.asked) ?? (durationMs !== null ? Math.max(0, t - durationMs) : t);
+
+  const rawProvider = nonEmptyString(record.provider);
+  const provider =
+    rawProvider && rawProvider !== "session-unknown" ? rawProvider : QUOTA_UNKNOWN;
+
+  const rawError = nonEmptyString(record.error);
+  const error =
+    rawError === null
+      ? null
+      : typeof record.error === "string" && SAFE_ERROR_CODE_PATTERN.test(record.error)
+        ? record.error
+        : "http_error";
+
+  const cost =
+    record.cost === null || record.cost === undefined ? null : finiteNonNegative(record.cost);
+  const cacheHitRatio =
+    typeof record.cache_hit_ratio === "number" &&
+    Number.isFinite(record.cache_hit_ratio) &&
+    record.cache_hit_ratio >= 0 &&
+    record.cache_hit_ratio <= 1
+      ? record.cache_hit_ratio
+      : null;
+
+  const hostRecord = {
+    t,
+    asked,
+    account: normalizeAccountId(record.account),
+    agent: normalizeAgentId(record.agent),
+    provider,
+    model: typeof record.model === "string" ? record.model : "",
+    session: nonEmptyString(record.session) ?? "gateway",
+    input: toNonNegativeInt(record.input ?? 0),
+    output: toNonNegativeInt(record.output ?? 0),
+    cache_read: toNonNegativeInt(record.cache_read ?? 0),
+    cache_write: toNonNegativeInt(record.cache_write ?? 0),
+    duration_ms: durationMs,
+    ttft_ms: ttftMs,
+    error,
+    cost,
+    cache_hit_ratio: cacheHitRatio,
+  };
+
+  const cwd = nonEmptyString(record.cwd);
+  if (cwd !== null) {
+    hostRecord.cwd = cwd;
+  }
+
+  return hostRecord;
+}
+
+export function buildSanitizedPluginUsageBatch(records, options = {}) {
+  if (!Array.isArray(records)) {
+    throw new TypeError("buildSanitizedPluginUsageBatch expects an array of usage records");
+  }
+  if (options !== undefined && !isPlainObject(options)) {
+    throw new TypeError("buildSanitizedPluginUsageBatch options must be a plain object");
+  }
+  const rawPluginId =
+    options.plugin_id !== undefined
+      ? options.plugin_id
+      : options.pluginId !== undefined
+        ? options.pluginId
+        : HOST_MAGPIE_PLUGIN_ID;
+  if (rawPluginId !== HOST_MAGPIE_PLUGIN_ID) {
+    throw new RangeError(`Unsupported Magpie usage plugin_id: expected "${HOST_MAGPIE_PLUGIN_ID}"`);
+  }
+
+  return {
+    schema_version: HOST_PLUGIN_USAGE_SCHEMA_VERSION,
+    plugin_id: HOST_MAGPIE_PLUGIN_ID,
+    records: records.map((record) => toHostPluginUsageRecord(record)),
+  };
 }
 
 function buildQuotaSummary(rawQuota, allowlist, options = {}) {

@@ -1,4 +1,5 @@
 import {
+  ALLOWED_NETWORK_ERROR_SUMMARIES,
   DEFAULT_MAX_BODY_BYTES,
   DEFAULT_TIMEOUT_MS,
   MAX_MAX_BODY_BYTES,
@@ -46,6 +47,13 @@ function makeSourceError(code) {
 }
 
 function mapHttpFailureToSourceError(res) {
+  if (
+    res?.code === "network_error" &&
+    typeof res?.networkCode === "string" &&
+    Object.prototype.hasOwnProperty.call(ALLOWED_NETWORK_ERROR_SUMMARIES, res.networkCode)
+  ) {
+    return makeSourceError(res.networkCode);
+  }
   const mappedCode = HTTP_CLIENT_ERROR_CODE_MAP[res?.code] ?? "SOURCE_UNAVAILABLE";
   return makeSourceError(mappedCode);
 }
