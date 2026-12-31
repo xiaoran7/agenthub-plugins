@@ -8,6 +8,9 @@ export const MAX_TIMEOUT_MS = 5_000;
 export const DEFAULT_TIMEOUT_MS = 4_500;
 export const DEFAULT_PROBE_TIMEOUT_MS = 2_500;
 export const STDERR_CAPTURE_LIMIT = 4_096;
+export const ALLOWLIST_SETUP_HINT =
+  "Configure GITLEAKS_ALLOWED_DIRS or ~/.agenthub/gitleaks-dirs.json with one or more canonical absolute directory paths.";
+const MAX_REJECTED_DIAGNOSTIC_ENTRIES = 20;
 
 export const FORBIDDEN_CLI_FLAGS = Object.freeze([
   "--follow-symlinks",
@@ -226,84 +229,217 @@ export function directoryScanIds(realPath) {
   };
 }
 
+function sanitizeDiagnosticEntry(value) {
+  if (typeof value !== "string") return "(non-string)";
+  return redactSecrets(stripAnsi(value))
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+}
+
 function parseRawAllowlistEntries() {
   if (process.env.GITLEAKS_ALLOWED_DIRS !== undefined) {
     const raw = process.env.GITLEAKS_ALLOWED_DIRS.trim();
-    if (!raw) return [];
-    if (raw.startsWith("[")) {
+    if (!raw) {
+      return { source: "none", entries: [], parseError: null };
+    }
+    if (raw.startsWith("[") || raw.startsWith("{")) {
       try {
         const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed.filter((v) => typeof v === "string") : [];
+        if (Array.isArray(parsed)) {
+          return { source: "env", entries: parsed, parseError: null };
+        }
+        if (parsed && typeof parsed === "object") {
+          const list = parsed.allowed_dirs ?? parsed.dirs ?? parsed.directories;
+          if (Array.isArray(list)) {
+            return { source: "env", entries: list, parseError: null };
+          }
+        }
+        return {
+          source: "env",
+          entries: [],
+          parseError: "Invalid JSON structure in GITLEAKS_ALLOWED_DIRS: expected a JSON array of absolute directory paths.",
+        };
       } catch {
-        return [];
+        return {
+          source: "env",
+          entries: [],
+          parseError: "Malformed JSON in GITLEAKS_ALLOWED_DIRS: expected a JSON array of absolute directory paths.",
+        };
       }
     }
-    return raw
+    const entries = raw
       .split(path.delimiter)
       .map((item) => item.trim())
       .filter(Boolean);
+    return {
+      source: entries.length > 0 ? "env" : "none",
+      entries,
+      parseError: null,
+    };
   }
 
   const filePath = defaultAllowlistFile();
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (Array.isArray(parsed)) {
-      return parsed.filter((v) => typeof v === "string");
-    }
-    if (parsed && typeof parsed === "object") {
-      const list = parsed.allowed_dirs || parsed.dirs || parsed.directories;
-      if (Array.isArray(list)) {
-        return list.filter((v) => typeof v === "string");
-      }
-    }
-  } catch {
-    return [];
+  if (!fs.existsSync(filePath)) {
+    return { source: "none", entries: [], parseError: null };
   }
-  return [];
+  let rawText;
+  try {
+    rawText = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return {
+      source: "file",
+      entries: [],
+      parseError: "Unable to read allowlist file.",
+    };
+  }
+  if (!rawText.trim()) {
+    return {
+      source: "file",
+      entries: [],
+      parseError: "Allowlist file is empty: expected a JSON array or an object with an allowed_dirs array.",
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return {
+      source: "file",
+      entries: [],
+      parseError: "Malformed JSON in allowlist file: expected a JSON array or an object with an allowed_dirs array.",
+    };
+  }
+  if (Array.isArray(parsed)) {
+    return { source: "file", entries: parsed, parseError: null };
+  }
+  if (parsed && typeof parsed === "object") {
+    const list = parsed.allowed_dirs ?? parsed.dirs ?? parsed.directories;
+    if (Array.isArray(list)) {
+      return { source: "file", entries: list, parseError: null };
+    }
+  }
+  return {
+    source: "file",
+    entries: [],
+    parseError: "Invalid JSON structure in allowlist file: expected a JSON array or an object with an allowed_dirs array.",
+  };
 }
 
-export function loadAllowlistedDirectories() {
-  const rawEntries = parseRawAllowlistEntries();
+export function inspectAllowlist() {
+  const { source, entries: rawEntries, parseError } = parseRawAllowlistEntries();
   const seen = new Set();
-  const out = [];
+  const directories = [];
+  const rejectedEntries = [];
+  const pushRejected = (entry, reason, message) => {
+    if (rejectedEntries.length < MAX_REJECTED_DIAGNOSTIC_ENTRIES) {
+      rejectedEntries.push({
+        entry: sanitizeDiagnosticEntry(entry),
+        reason,
+        message,
+      });
+    }
+  };
 
   for (const rawEntry of rawEntries) {
-    const trimmed = String(rawEntry || "").trim();
-    if (!trimmed || isRemoteOrFlagInput(trimmed) || hasPathTraversal(trimmed) || !isAbsoluteLocalPath(trimmed)) {
+    if (typeof rawEntry !== "string") {
+      pushRejected("(non-string)", "invalid_entry", "Allowlist entry must be a string path.");
+      continue;
+    }
+    const trimmed = rawEntry.trim();
+    if (!trimmed) {
+      pushRejected("", "empty_path", "Allowlist entry is empty.");
+      continue;
+    }
+    if (isRemoteOrFlagInput(trimmed)) {
+      pushRejected(trimmed, "remote_or_flag", "Remote URLs, CLI flags, UNC paths, and NUL bytes are rejected.");
+      continue;
+    }
+    if (hasPathTraversal(trimmed)) {
+      pushRejected(trimmed, "path_traversal", "Path traversal segments ('..') are rejected.");
+      continue;
+    }
+    if (!isAbsoluteLocalPath(trimmed)) {
+      pushRejected(trimmed, "relative_path", "Relative paths are rejected; specify a canonical absolute directory path.");
       continue;
     }
     const resolved = path.resolve(trimmed);
     let lstat;
-    let realPath;
     try {
       lstat = fs.lstatSync(resolved);
-      if (lstat.isSymbolicLink()) continue;
-      realPath = fs.realpathSync(resolved);
-      const stat = fs.statSync(realPath);
-      if (!stat.isDirectory()) continue;
-      if (seen.has(realPath)) continue;
-      seen.add(realPath);
-      const { dirId, stagedId } = directoryScanIds(realPath);
-      out.push({
-        dirId,
-        stagedId,
-        realPath,
-        name: path.basename(realPath) || realPath,
-        mtimeMs: Math.floor(stat.mtimeMs || 0),
-        hasGit: hasGitMetadata(realPath),
-      });
-    } catch {
+    } catch (err) {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        pushRejected(trimmed, "missing_path", "Allowlisted directory does not exist.");
+      } else {
+        pushRejected(trimmed, "unreadable_path", "Unable to inspect allowlisted path.");
+      }
       continue;
     }
+    if (lstat.isSymbolicLink()) {
+      pushRejected(trimmed, "symlink", "Symlinked directories are rejected; specify the canonical absolute directory path.");
+      continue;
+    }
+    if (!lstat.isDirectory()) {
+      pushRejected(trimmed, "not_a_directory", "Allowlisted path must be a directory, not a file.");
+      continue;
+    }
+    let realPath;
+    let stat;
+    try {
+      realPath = fs.realpathSync(resolved);
+      stat = fs.statSync(realPath);
+    } catch {
+      pushRejected(trimmed, "unreadable_path", "Unable to canonicalize allowlisted directory.");
+      continue;
+    }
+    if (!stat.isDirectory()) {
+      pushRejected(trimmed, "not_a_directory", "Allowlisted path must be a directory, not a file.");
+      continue;
+    }
+    if (seen.has(realPath)) continue;
+    seen.add(realPath);
+    const { dirId, stagedId } = directoryScanIds(realPath);
+    directories.push({
+      dirId,
+      stagedId,
+      realPath,
+      name: path.basename(realPath) || realPath,
+      mtimeMs: Math.floor(stat.mtimeMs || 0),
+      hasGit: hasGitMetadata(realPath),
+    });
   }
 
-  return out;
+  let status = "unconfigured";
+  if (parseError) {
+    status = "invalid";
+  } else if (directories.length > 0) {
+    status = "configured";
+  } else if (rejectedEntries.length > 0) {
+    status = "invalid";
+  }
+
+  return {
+    directories,
+    diagnostic: {
+      status,
+      source,
+      configured_count: directories.length,
+      parse_error: parseError ? redactSecrets(parseError) : null,
+      rejected_entries: rejectedEntries,
+      setup_hint: ALLOWLIST_SETUP_HINT,
+    },
+  };
 }
 
-export function discoverEntries() {
+export function loadAllowlistedDirectories() {
+  return inspectAllowlist().directories;
+}
+
+function buildDiscoverSessions(directories) {
   const sessions = [];
-  for (const entry of loadAllowlistedDirectories()) {
+  for (const entry of directories) {
     sessions.push({
       id: entry.dirId,
       cwd: entry.realPath,
@@ -326,6 +462,18 @@ export function discoverEntries() {
     }
   }
   return sessions;
+}
+
+export function discoverWithDiagnostics() {
+  const { directories, diagnostic } = inspectAllowlist();
+  return {
+    sessions: buildDiscoverSessions(directories),
+    allowlist: diagnostic,
+  };
+}
+
+export function discoverEntries() {
+  return discoverWithDiagnostics().sessions;
 }
 
 export function resolveTargetScan(params) {
@@ -359,7 +507,7 @@ export function resolveTargetScan(params) {
   if (allowed.length === 0) {
     throw {
       code: -32602,
-      message: "No local directories are allowlisted. Configure GITLEAKS_ALLOWED_DIRS or ~/.agenthub/gitleaks-dirs.json.",
+      message: `No local directories are allowlisted. ${ALLOWLIST_SETUP_HINT}`,
     };
   }
 

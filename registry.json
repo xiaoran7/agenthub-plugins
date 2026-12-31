@@ -699,8 +699,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/gitleaks/adapter.mjs",
-          "sha256": "a5ded81cb3a264628ec42973494ca8ac40137e31a1c1834633754ad82ec8d1f3",
-          "size": 11300
+          "sha256": "ce4238eb31c50f7df2e1d6f498f52c2ddf4a1bffe040c00c7a42d7bc5d733a78",
+          "size": 11476
         },
         {
           "path": "icon.svg",
@@ -717,8 +717,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/gitleaks/support.mjs",
-          "sha256": "58c24a763277f5c111fa2e12513336cd2d10f176b3e9ba0a0afa16a022243b33",
-          "size": 24932
+          "sha256": "25bb43a3206a9748f92b970d6ce6082d32b2fa6f64a460953f96ec96280148e6",
+          "size": 29637
         }
       ]
     },
@@ -1695,8 +1695,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/repomix/adapter.mjs",
-          "sha256": "e49cbfa2541bebc923a168467bcbb6f5753af0b98934e9bd0778f17333f98506",
-          "size": 13102
+          "sha256": "45db91834ab5c5b38cc1f4538c286f1ee45ee17f429f4bd76f2f96d577ed344e",
+          "size": 13307
         },
         {
           "path": "icon.svg",
@@ -1713,8 +1713,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/repomix/support.mjs",
-          "sha256": "b6a6989840121caadfbd64eedd0f89b0aaf45091ef839c01091f456f89e724dc",
-          "size": 24802
+          "sha256": "9d01a2e14876f60d9be2a6daf95817beca6cc370274b7cdaf0cdcfe1fc3c615f",
+          "size": 30078
         }
       ]
     },
@@ -1757,8 +1757,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/scc/adapter.mjs",
-          "sha256": "e624711986b38ece16d42a56e5eecb6a62f38b61fb950a32df5b35092db15891",
-          "size": 11060
+          "sha256": "dcce26c152b007063bc7952c5c0e84a5d5aced60e1f1151ba8fce8709edaedfe",
+          "size": 11236
         },
         {
           "path": "icon.svg",
@@ -1775,8 +1775,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/scc/support.mjs",
-          "sha256": "21036037f68c7c34e8a72924da059b55ba30541b6a374a53b198d86188305373",
-          "size": 30997
+          "sha256": "fd212ab21526d0ec843234f455ae352bee90013cbbc73337b8ee0df9c1032cf0",
+          "size": 35694
         }
       ]
     },
@@ -1819,8 +1819,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/shellcheck/adapter.mjs",
-          "sha256": "adda963730c5811394f6113459e0734a3578b23d388b5a7c11ed85f36efbe156",
-          "size": 12055
+          "sha256": "f2898110860cbd9262e0b2b9370ff99225290066e8f72b0854a0b641c6a35433",
+          "size": 12231
         },
         {
           "path": "icon.svg",
@@ -1837,8 +1837,8 @@
         {
           "path": "support.mjs",
           "url": "plugins/shellcheck/support.mjs",
-          "sha256": "8ed7dafb71014b1ad6ac5ea8312a1313bc80c86324a5a49847adbe98a9ebf431",
-          "size": 29744
+          "sha256": "738819ffb03ea40d98a4a5a9258bb93d51a096daa3d20b68b70a0f60a3cd1adf",
+          "size": 34455
         }
       ]
     },
