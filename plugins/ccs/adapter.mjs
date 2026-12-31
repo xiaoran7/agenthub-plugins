@@ -7,7 +7,7 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-ccs-acp";
-const PLUGIN_VERSION = "1.0.1";
+const PLUGIN_VERSION = "1.0.2";
 const SESSION_PREFIX = "ccs_";
 const PROFILE_SEPARATOR = "__";
 const DEFAULT_PROBE_TIMEOUT_MS = 2500;
@@ -112,9 +112,10 @@ function parseNpmCmdTarget(cmdPath) {
   try {
     const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
     const patterns = [
-      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"(?:%dp0%|%~dp0%?)[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
       /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
-      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+      /(?:%dp0%|%~dp0%?)[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+      /%_basedir%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
     ];
     for (const re of patterns) {
       const match = re.exec(content);
@@ -142,6 +143,9 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
       };
     }
     const unsafe = /[\r\n&|<>^%!"']/;
+    if (unsafe.test(String(bin))) {
+      throw new Error("Unsafe shell metacharacter in Windows command path");
+    }
     for (const arg of args) {
       if (unsafe.test(String(arg))) {
         throw new Error("Unsafe shell metacharacter in Windows command argument");
@@ -163,6 +167,18 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
 function isRegularFile(filePath) {
   try {
     return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExecutableFile(filePath, platform = process.platform) {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
@@ -193,6 +209,17 @@ function inspectCcsBinary() {
           error: `CCS_BINARY must point to a file, not a directory: ${override}. Update or unset CCS_BINARY to use default CCS CLI discovery.`,
         };
       }
+      if (process.platform !== "win32") {
+        try {
+          fs.accessSync(override, fs.constants.X_OK);
+        } catch (err) {
+          const code = err && typeof err === "object" && err.code ? err.code : "EACCES";
+          return {
+            binary: null,
+            error: `CCS_BINARY is not executable (permission error: ${code}): ${override}. Ensure the binary is executable (for example, chmod +x) or update CCS_BINARY.`,
+          };
+        }
+      }
       return { binary: override, error: null };
     } catch (err) {
       return {
@@ -207,7 +234,7 @@ function inspectCcsBinary() {
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `ccs${ext}`);
-      if (isRegularFile(full)) return { binary: full, error: null };
+      if (isExecutableFile(full)) return { binary: full, error: null };
     }
   }
 
@@ -219,7 +246,7 @@ function inspectCcsBinary() {
     path.join(home, "AppData", "Roaming", "npm", "ccs.cmd"),
   ];
   for (const c of candidates) {
-    if (isRegularFile(c)) return { binary: c, error: null };
+    if (isExecutableFile(c)) return { binary: c, error: null };
   }
 
   return {
@@ -578,15 +605,83 @@ function sendUpdate(sessionId, update) {
 }
 
 const sessionState = new Map();
+const activeChildren = new Set();
+
+function isChildRunning(child) {
+  return Boolean(child) && child.exitCode === null && child.signalCode === null;
+}
+
+function terminateChild(child, { keepAlive = false } = {}) {
+  if (!isChildRunning(child)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    let killTimer = null;
+    let postKillTimer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (killTimer) clearTimeout(killTimer);
+      if (postKillTimer) clearTimeout(postKillTimer);
+      resolve();
+    };
+    child.once("exit", finish);
+    child.once("close", finish);
+    child.once("error", finish);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      finish();
+      return;
+    }
+    killTimer = setTimeout(() => {
+      if (!isChildRunning(child)) {
+        finish();
+        return;
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        finish();
+        return;
+      }
+      postKillTimer = setTimeout(finish, 250);
+      if (!keepAlive) postKillTimer.unref();
+    }, KILL_GRACE_MS);
+    if (!keepAlive) killTimer.unref();
+  });
+}
 
 function stopChild(child) {
-  if (child.killed || child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const timer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-  }, KILL_GRACE_MS);
-  timer.unref();
-  child.once("close", () => clearTimeout(timer));
+  if (!isChildRunning(child) || child.killed) return;
+  void terminateChild(child, { keepAlive: false });
+}
+
+let shutdownPromise = null;
+
+function shutdownAllChildren() {
+  if (shutdownPromise) return shutdownPromise;
+  const targets = new Set();
+  for (const st of sessionState.values()) {
+    if (st?.child) {
+      st.cancelled = true;
+      if (isChildRunning(st.child)) {
+        targets.add(st.child);
+      }
+    }
+  }
+  for (const child of activeChildren) {
+    if (isChildRunning(child)) {
+      targets.add(child);
+    }
+  }
+  if (targets.size === 0) {
+    shutdownPromise = Promise.resolve();
+    return shutdownPromise;
+  }
+  shutdownPromise = Promise.all(
+    Array.from(targets, (child) => terminateChild(child, { keepAlive: true })),
+  ).then(() => {});
+  return shutdownPromise;
 }
 
 function cancelSession(sessionId) {
@@ -726,6 +821,12 @@ function classifyCcsProbeSpawnError(err, timeoutMs) {
   return `CCS CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that CCS CLI is installed and CCS_BINARY points to a valid executable.`;
 }
 
+function extractCcsVersion(stdout) {
+  const text = String(stdout || "").slice(0, 4096);
+  const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b/.exec(text);
+  return match ? match[1].slice(0, 64) : null;
+}
+
 function probeCcsBinary(binary) {
   const probeTimeoutMs = resolveTimeoutMs("CCS_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
   let probeSpec;
@@ -734,7 +835,7 @@ function probeCcsBinary(binary) {
   } catch {
     return {
       available: false,
-      binary_path: binary,
+      binary_path: null,
       version: null,
       error: "CCS CLI version probe failed (invalid executable specification). Verify CCS_BINARY points to a valid executable.",
     };
@@ -757,7 +858,7 @@ function probeCcsBinary(binary) {
   } catch (err) {
     return {
       available: false,
-      binary_path: binary,
+      binary_path: null,
       version: null,
       error: classifyCcsProbeSpawnError(err, probeTimeoutMs),
     };
@@ -774,7 +875,7 @@ function probeCcsBinary(binary) {
   if (out.error) {
     return {
       available: false,
-      binary_path: binary,
+      binary_path: null,
       version: null,
       error: classifyCcsProbeSpawnError(out.error, probeTimeoutMs),
     };
@@ -784,7 +885,7 @@ function probeCcsBinary(binary) {
     const { category, hint } = classifyCcsExitDiagnostics(out.status, out.signal, stderrText);
     return {
       available: false,
-      binary_path: binary,
+      binary_path: null,
       version: null,
       error: `CCS CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
     };
@@ -794,7 +895,7 @@ function probeCcsBinary(binary) {
     const { category, hint } = classifyCcsExitDiagnostics(out.status, null, stderrText);
     return {
       available: false,
-      binary_path: binary,
+      binary_path: null,
       version: null,
       error: `CCS CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
     };
@@ -802,7 +903,7 @@ function probeCcsBinary(binary) {
   return {
     available: true,
     binary_path: binary,
-    version: (out.stdout || "").trim().slice(0, 80) || null,
+    version: extractCcsVersion(out.stdout),
     error: null,
   };
 }
@@ -875,6 +976,11 @@ function runCcsPrompt(parsedSession, text) {
 
     st.child = child;
     st.cancelled = false;
+    activeChildren.add(child);
+    const untrackChild = () => activeChildren.delete(child);
+    child.once("exit", untrackChild);
+    child.once("close", untrackChild);
+    child.once("error", untrackChild);
     let settled = false;
 
     const stderrCollector = createStderrCollector();
@@ -1195,6 +1301,15 @@ const isMain =
   import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
 
 if (isMain) {
+  let shuttingDown = false;
+  const shutdownAndExit = (exitCode = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void shutdownAllChildren().finally(() => {
+      process.exit(exitCode);
+    });
+  };
+
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -1212,5 +1327,14 @@ if (isMain) {
     if (msg.id !== undefined && msg.method) {
       void handleRequest(msg);
     }
+  });
+  rl.on("close", () => {
+    shutdownAndExit(0);
+  });
+  process.on("SIGTERM", () => {
+    shutdownAndExit(0);
+  });
+  process.on("SIGINT", () => {
+    shutdownAndExit(0);
   });
 }

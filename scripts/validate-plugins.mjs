@@ -10229,7 +10229,7 @@ setInterval(() => {}, 60_000);
     ],
   );
   assert.equal(ccsEmptyProbe.result?.available, true);
-  assert.equal(ccsEmptyProbe.result?.version, "ccs 8.11.1-fake");
+  assert.equal(ccsEmptyProbe.result?.version, "8.11.1-fake");
   assert.deepEqual(ccsEmptyDisc.result?.profiles, []);
   assert.equal(ccsEmptyNewRaw.error?.code, -32602);
   assert.equal(fs.existsSync(path.join(ccsEmptyHome, ".ccs")), false);
@@ -10553,7 +10553,7 @@ setInterval(() => {}, 60_000);
   try {
     const diagProbe = await ccsDiagClient.rpcRaw("agenthub/probe", {});
     assert.equal(diagProbe.result?.available, true);
-    assert.equal(diagProbe.result?.version, "ccs 8.11.1-diag");
+    assert.equal(diagProbe.result?.version, "8.11.1-diag");
 
     const diagNew = await ccsDiagClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
     assert.ok(diagNew.result?.sessionId?.startsWith("ccs_work__"));
@@ -10635,7 +10635,7 @@ setInterval(() => {}, 60_000);
     [["agenthub/probe", {}]],
   );
   assert.equal(ccsProbeInvalidTimeoutFallback.available, true);
-  assert.equal(ccsProbeInvalidTimeoutFallback.version, "ccs 8.11.1-fake");
+  assert.equal(ccsProbeInvalidTimeoutFallback.version, "8.11.1-fake");
 
   const assertNoCcsCanaries = (payload) => {
     const serialized = JSON.stringify(payload);
@@ -10655,9 +10655,30 @@ setInterval(() => {}, 60_000);
       [["agenthub/probe", {}]],
     );
     assert.equal(ccsProbeEacces.available, false);
-    assert.equal(ccsProbeEacces.binary_path, ccsNonExecFile);
+    assert.equal(ccsProbeEacces.binary_path, null);
     assert.equal(ccsProbeEacces.version, null);
+    assert.ok((ccsProbeEacces.error || "").includes("CCS_BINARY"));
     assert.match(ccsProbeEacces.error || "", /permission error.*EACCES/i);
+
+    // 0644 file earlier in PATH must not shadow executable 0755 ccs later in PATH
+    const ccsShadowDir = path.join(tmpHome, "ccs-shadow-path-dir");
+    fs.mkdirSync(ccsShadowDir, { recursive: true });
+    const ccsShadowFile = path.join(ccsShadowDir, "ccs");
+    fs.writeFileSync(ccsShadowFile, "#!/bin/sh\necho ccs 0.0.0-shadow\n", "utf8");
+    fs.chmodSync(ccsShadowFile, 0o644);
+    const [ccsProbeUnshadowed] = await callAdapter(
+      ccsPluginDir,
+      {
+        HOME: ccsEmptyHome,
+        USERPROFILE: ccsEmptyHome,
+        PATH: `${ccsShadowDir}${path.delimiter}${ccsPathEnv}`,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ccsProbeUnshadowed.available, true);
+    assert.equal(ccsProbeUnshadowed.binary_path, fakeCcsScript);
+    assert.equal(ccsProbeUnshadowed.version, "8.11.1-fake");
+    assert.equal(ccsProbeUnshadowed.error, null);
 
     // Non-zero exit on --version with stderr canaries
     const ccsProbeFailScript = path.join(ccsDiagBinDir, "ccs-probe-exit2");
@@ -10673,7 +10694,7 @@ setInterval(() => {}, 60_000);
       [["agenthub/probe", {}]],
     );
     assert.equal(ccsProbeExit2.available, false);
-    assert.equal(ccsProbeExit2.binary_path, ccsProbeFailScript);
+    assert.equal(ccsProbeExit2.binary_path, null);
     assert.equal(ccsProbeExit2.version, null);
     assert.ok((ccsProbeExit2.error || "").includes("code 2"));
     assert.ok((ccsProbeExit2.error || "").includes("process exit error"));
@@ -10693,7 +10714,7 @@ setInterval(() => {}, 60_000);
       [["agenthub/probe", {}]],
     );
     assert.equal(ccsProbeSignal.available, false);
-    assert.equal(ccsProbeSignal.binary_path, ccsProbeSignalScript);
+    assert.equal(ccsProbeSignal.binary_path, null);
     assert.equal(ccsProbeSignal.version, null);
     assert.ok((ccsProbeSignal.error || "").includes("SIGTERM"));
     assert.ok((ccsProbeSignal.error || "").includes("signal termination"));
@@ -10721,7 +10742,7 @@ setInterval(() => {}, 60_000);
       [["agenthub/probe", {}]],
     );
     assert.equal(ccsProbeTimeout.available, false);
-    assert.equal(ccsProbeTimeout.binary_path, ccsProbeHangScript);
+    assert.equal(ccsProbeTimeout.binary_path, null);
     assert.equal(ccsProbeTimeout.version, null);
     assert.match(ccsProbeTimeout.error || "", /probe timeout|timed out/i);
     assertNoCcsCanaries(ccsProbeTimeout);
@@ -10731,7 +10752,66 @@ setInterval(() => {}, 60_000);
         assert.equal(fs.existsSync(timedOutTempDir), false, "Temporary probe CCS_DIR must be cleaned up after timeout");
       }
     }
+
+    // Semver-only version extraction: strip banners/warnings and return null when no semver is present
+    const ccsBannerNoSemverScript = path.join(ccsDiagBinDir, "ccs-banner-no-semver");
+    fs.writeFileSync(
+      ccsBannerNoSemverScript,
+      `#!${process.execPath}\nprocess.stdout.write("WARNING: token=sk-secret-banner-leak\\nNo semver here\\n");\nprocess.exit(0);\n`,
+      "utf8",
+    );
+    fs.chmodSync(ccsBannerNoSemverScript, 0o755);
+    const [ccsProbeNoSemver] = await callAdapter(
+      ccsPluginDir,
+      { HOME: ccsHome, USERPROFILE: ccsHome, PATH: "", CCS_BINARY: ccsBannerNoSemverScript },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ccsProbeNoSemver.available, true);
+    assert.equal(ccsProbeNoSemver.binary_path, ccsBannerNoSemverScript);
+    assert.equal(ccsProbeNoSemver.version, null);
+    assert.equal(ccsProbeNoSemver.error, null);
+    assert.equal(JSON.stringify(ccsProbeNoSemver).includes("sk-secret-banner-leak"), false);
+
+    const ccsBannerWithSemverScript = path.join(ccsDiagBinDir, "ccs-banner-with-semver");
+    fs.writeFileSync(
+      ccsBannerWithSemverScript,
+      `#!${process.execPath}\nprocess.stdout.write("WARNING: token=sk-secret-banner-leak\\n@kaitranntt/ccs v8.12.3-rc.1+build.42\\n");\nprocess.exit(0);\n`,
+      "utf8",
+    );
+    fs.chmodSync(ccsBannerWithSemverScript, 0o755);
+    const [ccsProbeBannerSemver] = await callAdapter(
+      ccsPluginDir,
+      { HOME: ccsHome, USERPROFILE: ccsHome, PATH: "", CCS_BINARY: ccsBannerWithSemverScript },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ccsProbeBannerSemver.available, true);
+    assert.equal(ccsProbeBannerSemver.binary_path, ccsBannerWithSemverScript);
+    assert.equal(ccsProbeBannerSemver.version, "8.12.3-rc.1+build.42");
+    assert.equal(ccsProbeBannerSemver.error, null);
+    assert.equal(JSON.stringify(ccsProbeBannerSemver).includes("sk-secret-banner-leak"), false);
   }
+
+  // 5e2. Windows %~dp0 npm .cmd shim resolution and unsafe bin metacharacter rejection
+  const ccsWinShimDir = path.join(tmpHome, "ccs-win-shim");
+  const ccsWinDistDir = path.join(ccsWinShimDir, "node_modules", "@kaitranntt", "ccs", "dist");
+  fs.mkdirSync(ccsWinDistDir, { recursive: true });
+  const ccsWinJsTarget = path.join(ccsWinDistDir, "ccs.js");
+  fs.writeFileSync(ccsWinJsTarget, "console.log('8.11.1');\n", "utf8");
+  const ccsWinCmdShim = path.join(ccsWinShimDir, "ccs.cmd");
+  fs.writeFileSync(
+    ccsWinCmdShim,
+    '@ECHO off\r\n"%~dp0\\node.exe" "%~dp0\\node_modules\\@kaitranntt\\ccs\\dist\\ccs.js" %*\r\n',
+    "utf8",
+  );
+  const ccsWinResolved = resolveCcsSpawn(ccsWinCmdShim, ["--version"], "win32");
+  assert.equal(ccsWinResolved.command, process.execPath);
+  assert.deepEqual(ccsWinResolved.args, [ccsWinJsTarget, "--version"]);
+  assert.equal(ccsWinResolved.options.shell, undefined);
+  assert.equal(ccsWinResolved.options.windowsHide, true);
+  assert.throws(
+    () => resolveCcsSpawn(path.join(ccsWinShimDir, "ccs&calc.cmd"), ["--version"], "win32"),
+    /metacharacter/i,
+  );
 
   // 5f. Config directory precedence: CCS_DIR (direct) > CCS_HOME (parent + .ccs) > ~/.ccs (read-only, non-secret)
   const ccsHomeParent = path.join(tmpHome, "ccs-home-parent");
@@ -10861,6 +10941,53 @@ setInterval(() => {}, 60_000);
   );
   assert.ok(ccsFallbackNew.sessionId?.startsWith("ccs_work__"));
   assert.equal(ccsFallbackPrompt.stopReason, "end_turn");
+
+  // 5h. Host stdin EOF reaps an active SIGTERM-ignoring child process before adapter exits
+  if (process.platform !== "win32") {
+    const ccsEofPidFile = path.join(tmpHome, "ccs-eof-reap.pid");
+    const ccsEofClient = startAdapterSession(ccsPluginDir, {
+      HOME: ccsHome,
+      USERPROFILE: ccsHome,
+      PATH: ccsPathEnv,
+      CCS_PID_FILE: ccsEofPidFile,
+    });
+    try {
+      const eofNew = await ccsEofClient.rpcRaw("session/new", { cwd: ccsHome, _meta: { profile: "work" } });
+      assert.ok(eofNew.result?.sessionId?.startsWith("ccs_work__"));
+      const inFlightPrompt = ccsEofClient
+        .rpcRaw("session/prompt", {
+          sessionId: eofNew.result.sessionId,
+          prompt: [{ text: "IGNORE_TERM" }],
+        })
+        .catch(() => null);
+      const pidDeadline = Date.now() + 3000;
+      while (!fs.existsSync(ccsEofPidFile) && Date.now() < pidDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(fs.existsSync(ccsEofPidFile), true, "Expected IGNORE_TERM child to write PID file");
+      const eofChildPid = Number(fs.readFileSync(ccsEofPidFile, "utf8").trim());
+      assert.ok(Number.isInteger(eofChildPid) && eofChildPid > 0);
+      process.kill(eofChildPid, 0);
+
+      const adapterExitCode = await ccsEofClient.closeGracefully(5000);
+      await inFlightPrompt;
+      assert.equal(adapterExitCode, 0, "Expected CCS adapter to exit cleanly after reaping child on stdin EOF");
+
+      const reapDeadline = Date.now() + 2000;
+      while (Date.now() < reapDeadline) {
+        try {
+          process.kill(eofChildPid, 0);
+        } catch (err) {
+          if (err.code === "ESRCH") break;
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.throws(() => process.kill(eofChildPid, 0), { code: "ESRCH" });
+    } finally {
+      ccsEofClient.close();
+    }
+  }
 
   console.log("PASS: ccs ACP plugin isolated fake-CLI tests");
   await (await import("./validate-cc-switch.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });

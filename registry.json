@@ -184,7 +184,7 @@
       "id": "ccs",
       "name": "CCS",
       "display_name": "CCS (Claude Code Switch)",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "category": "agent",
       "description": "CCS (kaitranntt/ccs) account-profile ACP stdio adapter with non-secret profile discovery, CCS_NO_PRE_DISPATCH=1 isolation, and profile-bound session resume",
       "author": "Tanner",
@@ -219,14 +219,14 @@
         {
           "path": "CHANGELOG.md",
           "url": "plugins/ccs/CHANGELOG.md",
-          "sha256": "3b1cc4b682cfc382e1821afbaa985995a9714aa1041659b69719b5806f4b70b5",
-          "size": 1772
+          "sha256": "9b96ca53c2c886bdebe4aef9a7df488e3fbe8f4b0535a6241558bc197bdede23",
+          "size": 2797
         },
         {
           "path": "adapter.mjs",
           "url": "plugins/ccs/adapter.mjs",
-          "sha256": "db6c94f18203a4f4670c3db4abe80cb38bce2e34cd488d5ec7e1ac16ebf80105",
-          "size": 39522
+          "sha256": "b0982abcb152919189fd6761000706e066e342f02e026ad5e0b2f38aa37596f6",
+          "size": 42908
         },
         {
           "path": "icon.svg",
@@ -237,7 +237,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/ccs/plugin.json",
-          "sha256": "107107037fb9ef6db248449a5e40e95761ea933f3935d10022822bbf22580cda",
+          "sha256": "47e8b5dd78d3332363f19fbbf5bdb7e3ea8b7a6b384138f3ed5d8c27e3b64861",
           "size": 887
         }
       ]
