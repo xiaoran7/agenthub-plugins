@@ -25,6 +25,28 @@ export const DAY_MS = 86_400_000;
 export const HOUR_MS = 3_600_000;
 export const HOST_PLUGIN_USAGE_SCHEMA_VERSION = 1;
 export const SAFE_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]{0,47}$/;
+export const MAX_META_FIELD_LEN = 256;
+export const MAX_CWD_FIELD_LEN = 1024;
+export const FORBIDDEN_VALUE_SUBSTRINGS = Object.freeze([
+  "bearer ",
+  "sk-",
+  "ghp_",
+  "gho_",
+  "github_pat_",
+  "xoxb-",
+  "xoxp-",
+  "-----begin ",
+  "api_key=",
+  "apikey=",
+  "authorization:",
+  "cookie:",
+  "password=",
+  "secret=",
+  "access_token=",
+  "refresh_token=",
+]);
+
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F-\u009F]/;
 
 const HOST_MAGPIE_PLUGIN_ID = "magpie";
 
@@ -333,12 +355,37 @@ export function parseUsageJsonl(text, options = {}) {
   return records;
 }
 
+function assertSafeHostText(value, maxBytes, field) {
+  if (Buffer.byteLength(value, "utf8") > maxBytes) {
+    throw new SanitizationError(
+      `Host plugin usage record field "${field}" exceeds maximum length of ${maxBytes} UTF-8 bytes`,
+      [field],
+    );
+  }
+  if (CONTROL_CHAR_PATTERN.test(value)) {
+    throw new SanitizationError(
+      `Host plugin usage record field "${field}" contains forbidden control characters`,
+      [field],
+    );
+  }
+  const lower = value.toLowerCase();
+  if (FORBIDDEN_VALUE_SUBSTRINGS.some((pattern) => lower.includes(pattern))) {
+    throw new SanitizationError(
+      `Host plugin usage record field "${field}" contains a forbidden secret substring`,
+      [field],
+    );
+  }
+}
+
 export function toHostPluginUsageRecord(record) {
   assertSanitizedPayload(record, "host plugin usage record");
 
   const t = parseTimestampMs(record.t);
   if (t === null) {
     throw new TypeError("host plugin usage record requires a valid timestamp 't'");
+  }
+  if (t <= 0) {
+    throw new RangeError("host plugin usage record requires a positive timestamp 't' (> 0)");
   }
 
   const durationMs =
@@ -351,8 +398,39 @@ export function toHostPluginUsageRecord(record) {
     typeof record.ttft_ms === "number" && Number.isFinite(record.ttft_ms) && record.ttft_ms > 0
       ? Math.trunc(record.ttft_ms)
       : null;
-  const asked =
-    parseTimestampMs(record.asked) ?? (durationMs !== null ? Math.max(0, t - durationMs) : t);
+
+  let asked;
+  if (record.asked !== null && record.asked !== undefined) {
+    const explicitAsked = parseTimestampMs(record.asked);
+    if (explicitAsked === null || explicitAsked < 0 || explicitAsked > t) {
+      throw new RangeError("host plugin usage record requires 0 <= asked <= t");
+    }
+    asked = explicitAsked;
+  } else {
+    asked = durationMs !== null ? Math.max(0, t - durationMs) : t;
+  }
+
+  if (typeof record.account === "string") {
+    assertSafeHostText(record.account, MAX_META_FIELD_LEN, "account");
+  }
+  if (typeof record.agent === "string") {
+    assertSafeHostText(record.agent, MAX_META_FIELD_LEN, "agent");
+  }
+  if (typeof record.agent !== "string" || record.agent.trim().length === 0) {
+    throw new RangeError("host plugin usage record requires a non-empty 'agent'");
+  }
+  if (typeof record.provider === "string") {
+    assertSafeHostText(record.provider, MAX_META_FIELD_LEN, "provider");
+  }
+  if (typeof record.model === "string") {
+    assertSafeHostText(record.model, MAX_META_FIELD_LEN, "model");
+  }
+  if (typeof record.session === "string") {
+    assertSafeHostText(record.session, MAX_META_FIELD_LEN, "session");
+  }
+  if (typeof record.cwd === "string") {
+    assertSafeHostText(record.cwd, MAX_CWD_FIELD_LEN, "cwd");
+  }
 
   const rawProvider = nonEmptyString(record.provider);
   const provider =
@@ -365,6 +443,28 @@ export function toHostPluginUsageRecord(record) {
       : typeof record.error === "string" && SAFE_ERROR_CODE_PATTERN.test(record.error)
         ? record.error
         : "http_error";
+  if (error !== null) {
+    assertSafeHostText(error, MAX_META_FIELD_LEN, "error");
+  }
+
+  const model = typeof record.model === "string" ? record.model : "";
+  const input = toNonNegativeInt(record.input ?? 0);
+  const output = toNonNegativeInt(record.output ?? 0);
+  const cacheRead = toNonNegativeInt(record.cache_read ?? 0);
+  const cacheWrite = toNonNegativeInt(record.cache_write ?? 0);
+
+  if (error === null) {
+    if (normalizeUsageModelName(model).length === 0) {
+      throw new RangeError(
+        "host plugin usage record requires a non-empty 'model' on non-error records",
+      );
+    }
+    if (input + output + cacheRead + cacheWrite === 0) {
+      throw new RangeError(
+        "host plugin usage record requires non-zero token counts on non-error records",
+      );
+    }
+  }
 
   const cost =
     record.cost === null || record.cost === undefined ? null : finiteNonNegative(record.cost);
@@ -382,12 +482,12 @@ export function toHostPluginUsageRecord(record) {
     account: normalizeAccountId(record.account),
     agent: normalizeAgentId(record.agent),
     provider,
-    model: typeof record.model === "string" ? record.model : "",
+    model,
     session: nonEmptyString(record.session) ?? "gateway",
-    input: toNonNegativeInt(record.input ?? 0),
-    output: toNonNegativeInt(record.output ?? 0),
-    cache_read: toNonNegativeInt(record.cache_read ?? 0),
-    cache_write: toNonNegativeInt(record.cache_write ?? 0),
+    input,
+    output,
+    cache_read: cacheRead,
+    cache_write: cacheWrite,
     duration_ms: durationMs,
     ttft_ms: ttftMs,
     error,

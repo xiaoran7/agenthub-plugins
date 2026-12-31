@@ -1832,5 +1832,235 @@ export async function validateMagpieUsageParity({ rootDir, tmpHome, registry }) 
     "magpie",
   );
 
+  // 11b. A5 value-level text sanitization and timestamp/agent/non-error invariants
+  assert.equal(magpie.MAX_META_FIELD_LEN, 256);
+  assert.equal(magpie.MAX_CWD_FIELD_LEN, 1024);
+  assert.equal(magpie.FORBIDDEN_VALUE_SUBSTRINGS.length, 16);
+
+  const validA5Base = { ...parsedA5Rows[0] };
+
+  // Forbidden secret substrings in account, provider, session, cwd (and mixed case)
+  const secretSamples = [
+    ["account", "acct-Bearer token123"],
+    ["provider", "prov-SK-synthetic999"],
+    ["session", "sess-ghp_synthetic123"],
+    ["cwd", "/workspace/gho_synthetic123"],
+    ["account", "github_pat_synthetic"],
+    ["provider", "xoxb-synthetic"],
+    ["session", "xoxp-synthetic"],
+    ["cwd", "/tmp/-----BEGIN PRIVATE KEY-----"],
+    ["account", "api_key=synthetic"],
+    ["provider", "APIKEY=synthetic"],
+    ["session", "Authorization: synthetic"],
+    ["cwd", "/tmp/cookie:synthetic"],
+    ["account", "password=synthetic"],
+    ["provider", "SECRET=synthetic"],
+    ["session", "access_token=synthetic"],
+    ["cwd", "/tmp/refresh_token=synthetic"],
+    ["agent", "sk-agent"],
+    ["model", "claude-secret=1"],
+  ];
+  for (const [field, value] of secretSamples) {
+    assert.throws(
+      () => magpie.toHostPluginUsageRecord({ ...validA5Base, [field]: value }),
+      (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes(field),
+      `toHostPluginUsageRecord must reject forbidden secret substring in ${field}: ${value}`,
+    );
+  }
+  assert.throws(
+    () => magpie.buildSanitizedPluginUsageBatch([validA5Base, { ...validA5Base, session: "sk-batch-leak" }]),
+    (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes("session"),
+    "buildSanitizedPluginUsageBatch must reject batch containing a forbidden secret substring",
+  );
+
+  // Raw HTTP error prose falls back safely to "http_error", while slug-shaped error matching forbidden substring is rejected
+  const normalizedProseErrRec = magpie.toHostPluginUsageRecord({
+    ...validA5Base,
+    model: "",
+    input: 0,
+    output: 0,
+    cache_read: 0,
+    cache_write: 0,
+    error: "Upstream failed: Bearer sk-synthetic\n",
+  });
+  assert.equal(
+    normalizedProseErrRec.error,
+    "http_error",
+    "raw HTTP error message with unsafe text must normalize safely to 'http_error'",
+  );
+  assert.throws(
+    () =>
+      magpie.toHostPluginUsageRecord({
+        ...validA5Base,
+        model: "",
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        error: "ghp_rate_limit",
+      }),
+    (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes("error"),
+    "slug-shaped error containing forbidden secret substring must be rejected after normalization",
+  );
+
+  // Control characters (\n, \r, \0, DEL, C1) in metadata fields and cwd
+  for (const [field, value] of [
+    ["account", "acct\nline2"],
+    ["provider", "anthropic\r"],
+    ["session", "sess\0null"],
+    ["cwd", "/workspace/dir\nnext"],
+    ["cwd", "/workspace/dir\r"],
+    ["cwd", "/workspace/dir\0"],
+    ["agent", "claude\u007f"],
+    ["model", "claude-sonnet-5\u0085"],
+  ]) {
+    assert.throws(
+      () => magpie.toHostPluginUsageRecord({ ...validA5Base, [field]: value }),
+      (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes(field),
+      `toHostPluginUsageRecord must reject control character in ${field}`,
+    );
+  }
+
+  // UTF-8 byte length limits: 256 bytes for metadata, 1024 bytes for cwd (ASCII & multi-byte UTF-8)
+  const exact256Ascii = "a".repeat(256);
+  const over256Ascii = "a".repeat(257);
+  // 85 * 3 = 255 UTF-8 bytes (accepted), 86 * 3 = 258 UTF-8 bytes with .length === 86 (rejected)
+  const under256MultiByte = "中".repeat(85);
+  const over256MultiByte = "中".repeat(86);
+  assert.equal(magpie.toHostPluginUsageRecord({ ...validA5Base, session: exact256Ascii }).session, exact256Ascii);
+  assert.equal(
+    magpie.toHostPluginUsageRecord({ ...validA5Base, account: under256MultiByte }).account,
+    under256MultiByte,
+  );
+  for (const [field, value] of [
+    ["account", over256Ascii],
+    ["provider", over256Ascii],
+    ["model", over256Ascii],
+    ["session", over256Ascii],
+    ["agent", over256Ascii],
+    ["account", over256MultiByte],
+    ["session", over256MultiByte],
+  ]) {
+    assert.throws(
+      () => magpie.toHostPluginUsageRecord({ ...validA5Base, [field]: value }),
+      (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes(field),
+      `toHostPluginUsageRecord must reject >256 UTF-8 byte value in ${field}`,
+    );
+  }
+
+  const exact1024Cwd = "/" + "p".repeat(1023);
+  const over1024Cwd = "/" + "p".repeat(1024);
+  // "/" (1 byte) + 341 * 3 = 1024 UTF-8 bytes (accepted); 342 * 3 = 1026 UTF-8 bytes with .length === 342 (rejected)
+  const exact1024MultiByteCwd = "/" + "文".repeat(341);
+  const over1024MultiByteCwd = "文".repeat(342);
+  assert.equal(magpie.toHostPluginUsageRecord({ ...validA5Base, cwd: exact1024Cwd }).cwd, exact1024Cwd);
+  assert.equal(
+    magpie.toHostPluginUsageRecord({ ...validA5Base, cwd: exact1024MultiByteCwd }).cwd,
+    exact1024MultiByteCwd,
+  );
+  for (const badCwd of [over1024Cwd, over1024MultiByteCwd]) {
+    assert.throws(
+      () => magpie.toHostPluginUsageRecord({ ...validA5Base, cwd: badCwd }),
+      (err) => err instanceof magpie.SanitizationError && err.forbiddenFields.includes("cwd"),
+      "toHostPluginUsageRecord must reject >1024 UTF-8 byte cwd",
+    );
+  }
+
+  // Timestamp invariants: t > 0 and 0 <= asked <= t
+  for (const badT of [0, -1, -1000, "1970-01-01T00:00:00.000Z"]) {
+    assert.throws(
+      () => magpie.toHostPluginUsageRecord({ ...validA5Base, t: badT }),
+      RangeError,
+      `toHostPluginUsageRecord must reject non-positive t: ${String(badT)}`,
+    );
+  }
+  for (const nonFiniteT of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null, undefined]) {
+    assert.throws(
+      () => magpie.toHostPluginUsageRecord({ ...validA5Base, t: nonFiniteT }),
+      TypeError,
+      `toHostPluginUsageRecord must reject non-finite/missing t: ${String(nonFiniteT)}`,
+    );
+  }
+  assert.throws(
+    () => magpie.toHostPluginUsageRecord({ ...validA5Base, asked: validA5Base.t + 1 }),
+    RangeError,
+    "toHostPluginUsageRecord must reject asked > t",
+  );
+  assert.throws(
+    () => magpie.toHostPluginUsageRecord({ ...validA5Base, asked: -1 }),
+    RangeError,
+    "toHostPluginUsageRecord must reject asked < 0",
+  );
+  assert.throws(
+    () => magpie.toHostPluginUsageRecord({ ...validA5Base, asked: Number.NaN }),
+    RangeError,
+    "toHostPluginUsageRecord must reject non-finite explicit asked",
+  );
+  assert.equal(magpie.toHostPluginUsageRecord({ ...validA5Base, asked: 0 }).asked, 0);
+  assert.equal(magpie.toHostPluginUsageRecord({ ...validA5Base, asked: validA5Base.t }).asked, validA5Base.t);
+
+  // Agent invariant: non-empty trimmed agent required
+  for (const badAgent of ["", "   ", null, undefined, 123]) {
+    assert.throws(
+      () => magpie.toHostPluginUsageRecord({ ...validA5Base, agent: badAgent }),
+      RangeError,
+      `toHostPluginUsageRecord must reject empty/missing agent: ${String(badAgent)}`,
+    );
+  }
+
+  // Non-error invariants: non-empty model and non-zero tokens required
+  for (const emptyModel of ["", "   ", null, undefined]) {
+    assert.throws(
+      () => magpie.toHostPluginUsageRecord({ ...validA5Base, model: emptyModel, error: null }),
+      RangeError,
+      `toHostPluginUsageRecord must reject non-error record with empty model: ${String(emptyModel)}`,
+    );
+  }
+  assert.throws(
+    () =>
+      magpie.toHostPluginUsageRecord({
+        ...validA5Base,
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        error: null,
+      }),
+    RangeError,
+    "toHostPluginUsageRecord must reject non-error record with all-zero tokens",
+  );
+
+  // Error records with empty model and/or zero tokens remain accepted
+  const errEmptyModelZeroTokens = magpie.toHostPluginUsageRecord({
+    ...validA5Base,
+    model: "",
+    input: 0,
+    output: 0,
+    cache_read: 0,
+    cache_write: 0,
+    error: "rate_limit",
+  });
+  assert.equal(errEmptyModelZeroTokens.error, "rate_limit");
+  assert.equal(errEmptyModelZeroTokens.model, "");
+  assert.equal(errEmptyModelZeroTokens.input, 0);
+
+  const errWithModelZeroTokens = magpie.toHostPluginUsageRecord({
+    ...validA5Base,
+    input: 0,
+    output: 0,
+    cache_read: 0,
+    cache_write: 0,
+    error: "upstream_unavailable",
+  });
+  assert.equal(errWithModelZeroTokens.error, "upstream_unavailable");
+
+  const errEmptyModelWithTokens = magpie.toHostPluginUsageRecord({
+    ...validA5Base,
+    model: "",
+    error: "timeout",
+  });
+  assert.equal(errEmptyModelWithTokens.error, "timeout");
+  assert.equal(errEmptyModelWithTokens.model, "");
+
   console.log("PASS: magpie standalone usage module, A5 parity & read-only HTTP usage reader suite");
 }
