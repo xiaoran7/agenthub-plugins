@@ -41,6 +41,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `gitleaks` | [Gitleaks Secret Scanner](plugins/gitleaks) | `tool` | `gitleaks_` | discover, history |
 | `scc` | [SCC Code Metrics](plugins/scc) | `tool` | `scc_` | discover, history |
 | `shellcheck` | [ShellCheck Script Linter](plugins/shellcheck) | `tool` | `shellcheck_` | discover, history |
+| `hadolint` | [Hadolint Dockerfile Linter](plugins/hadolint) | `tool` | `hadolint_` | discover, history |
 
 ### Pi Coding Agent (`pi_coding_agent`) Usage Notes
 
