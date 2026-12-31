@@ -172,9 +172,9 @@ function parseNpmCmdTarget(cmdPath) {
   try {
     const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
     const patterns = [
-      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"(?:%dp0%|%~dp0%?)[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
       /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
-      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+      /(?:%dp0%|%~dp0%?)[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
     ];
     for (const re of patterns) {
       const match = re.exec(content);
@@ -220,16 +220,20 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-function isRegularFile(filePath) {
+function isRegularFile(filePath, platform = process.platform) {
   try {
-    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
 }
 
-function inspectQwenBinary() {
-  const override = (process.env.QWEN_BINARY || "").trim();
+function inspectQwenBinary(env = process.env, platform = process.platform) {
+  const override = String(env?.QWEN_BINARY || "").trim();
   if (override) {
     try {
       if (!fs.existsSync(override)) {
@@ -244,6 +248,17 @@ function inspectQwenBinary() {
           error: `QWEN_BINARY must point to a file, not a directory: ${override}. Update or unset QWEN_BINARY to use default Qwen Code CLI discovery.`,
         };
       }
+      if (platform !== "win32") {
+        try {
+          fs.accessSync(override, fs.constants.X_OK);
+        } catch (err) {
+          const code = err && typeof err === "object" && err.code ? err.code : "EACCES";
+          return {
+            binary: null,
+            error: `QWEN_BINARY is not executable (permission error: ${code}, permission denied): ${override}. Ensure the binary is executable (for example, chmod +x) or update QWEN_BINARY.`,
+          };
+        }
+      }
       return { binary: override, error: null };
     } catch (err) {
       return {
@@ -252,7 +267,7 @@ function inspectQwenBinary() {
       };
     }
   }
-  const home = homeDir();
+  const home = env?.USERPROFILE || env?.HOME || os.homedir();
   const candidates = [
     path.join(home, ".local", "bin", "qwen"),
     path.join(home, ".local", "bin", "qwen.exe"),
@@ -260,14 +275,14 @@ function inspectQwenBinary() {
     path.join(home, "AppData", "Roaming", "npm", "qwen.cmd"),
   ];
   for (const c of candidates) {
-    if (isRegularFile(c)) return { binary: c, error: null };
+    if (isRegularFile(c, platform)) return { binary: c, error: null };
   }
-  const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  const pathEnv = String(env?.PATH || "").split(path.delimiter).filter(Boolean);
+  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `qwen${ext}`);
-      if (isRegularFile(full)) return { binary: full, error: null };
+      if (isRegularFile(full, platform)) return { binary: full, error: null };
     }
   }
   return {
