@@ -35,7 +35,7 @@ This adapter is designed around four verified behaviors in `kaitranntt/ccs` `v8.
    - Resuming a session ID under a different account profile fails across separate `CLAUDE_CONFIG_DIR` lanes.
    - Every ACP session ID uses the strict composite format `ccs_<profile>__<nativeId>`. Both `session/load` and `session/prompt` validate profile and native ID characters strictly and reject any request whose profile mismatches the bound profile.
 5. **Windows `.cmd` npm shim safety**:
-   - Exported `resolveSpawnSpec` resolves npm `.cmd`/`.bat` shims directly to `node <jsTarget>` when possible and rejects unsafe shell metacharacters on shell fallback.
+   - Exported `resolveSpawnSpec` resolves npm `.cmd`/`.bat` shims (`%~dp0`, `%dp0%`, `%_basedir%`) directly to `node <jsTarget>` when possible and rejects unsafe shell metacharacters in both `bin` and `args` on shell fallback.
 
 ## External Setup & Usage
 
@@ -49,11 +49,11 @@ ccs auth create personal
 
 Then in AgentHub:
 
-- `agenthub/probe` checks whether `ccs` is available via `CCS_BINARY` (reporting explicit diagnostics if the override path is missing, a directory, or inaccessible), `PATH`, or `~/.local/bin/ccs`, and verifies `ccs --version` inside an isolated temporary `CCS_DIR` (with `CCS_NO_PRE_DISPATCH` removed) within `CCS_PROBE_TIMEOUT_MS` (default `2500` ms). Spawn errors, non-zero exit codes, signals, and timeouts return `available: false`, `version: null`, and a sanitized diagnostic `error`.
+- `agenthub/probe` checks whether `ccs` is available via `CCS_BINARY` (reporting explicit diagnostics if the override path is missing, a directory, or non-executable/inaccessible), `PATH` (skipping non-executable files on POSIX), or `~/.local/bin/ccs`, and verifies `ccs --version` inside an isolated temporary `CCS_DIR` (with `CCS_NO_PRE_DISPATCH` removed) within `CCS_PROBE_TIMEOUT_MS` (default `2500` ms). Successful probes extract a semver string into `version` (or `null` when absent); spawn errors, non-zero exit codes, signals, and timeouts return `available: false`, `binary_path: null`, `version: null`, and a sanitized diagnostic `error`.
 - `agenthub/discover` lists discovered non-secret `account` profiles from `CCS_DIR` (direct), `CCS_HOME/.ccs` (parent), or `~/.ccs` (`config.yaml` and `profiles.json`) without spawning `ccs`.
 - `session/new` accepts `_meta.profile` (or falls back to the configured default/sole account profile) and returns `ccs_<profile>__<nativeId>`.
 - `session/load` and `session/prompt` keep every turn strictly bound to `<profile>`, with `CCS_NO_PRE_DISPATCH=1` and a bounded `CCS_PROMPT_TIMEOUT_MS` (default `120000` ms) that sends `SIGTERM` followed by a `SIGKILL` fallback and returns a sanitized `-32000` timeout error on hung turns.
-- `session/cancel` cleanly terminates any in-flight `ccs` child process and returns `{ stopReason: "cancelled" }`.
+- `session/cancel` cleanly terminates any in-flight `ccs` child process and returns `{ stopReason: "cancelled" }`. Host `stdin` EOF, `SIGTERM`, and `SIGINT` also reap active child processes (`SIGTERM` -> `SIGKILL` escalation) before exiting.
 
 ### Environment Variables
 

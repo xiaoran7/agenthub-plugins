@@ -3,7 +3,7 @@
   "id": "ccs",
   "name": "CCS",
   "display_name": "CCS (Claude Code Switch)",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "category": "agent",
   "description": "CCS (kaitranntt/ccs) account-profile ACP stdio adapter with non-secret profile discovery, CCS_NO_PRE_DISPATCH=1 isolation, and profile-bound session resume",
   "author": "Tanner",
