@@ -20,11 +20,12 @@ export { isValidNativeSessionId, attachUtf8LineReader, resolveSpawnSpec } from "
 
 
 const PLUGIN_NAME = "agenthub-qwen-code-acp";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 const STDERR_CAPTURE_LIMIT = 4096;
 const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+const DEFAULT_SHUTDOWN_GRACE_MS = 500;
 
 function resolveTimeoutMs(envName, fallbackMs) {
   const raw = (process.env[envName] || "").trim();
@@ -74,11 +75,122 @@ function sendError(id, code, message, data) {
 let childProc = null;
 let childNextId = 1;
 let permSeq = 0;
+let shuttingDown = false;
 const childPending = new Map();
 const childInitPromises = new WeakMap();
 const initializedProcs = new WeakSet();
 const hostPermissions = new Map();
 const sessionModels = new Map();
+
+function isChildRunning(proc) {
+  return Boolean(proc && proc.exitCode === null && proc.signalCode === null);
+}
+
+function isChildWritable(proc) {
+  return Boolean(
+    proc &&
+      !proc.killed &&
+      proc.exitCode === null &&
+      proc.signalCode === null &&
+      proc.stdin &&
+      !proc.stdin.destroyed &&
+      proc.stdin.writable,
+  );
+}
+
+function forceKillChild(proc) {
+  if (!isChildRunning(proc)) return;
+  try {
+    if (process.platform === "win32" && proc.pid) {
+      const result = spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 2000,
+      });
+      if (result.status === 0) return;
+    }
+    proc.kill("SIGKILL");
+  } catch {
+    // ignore
+  }
+}
+
+function terminateChild(
+  proc,
+  { graceMs = resolveTimeoutMs("QWEN_SHUTDOWN_GRACE_MS", DEFAULT_SHUTDOWN_GRACE_MS), keepAlive = false } = {},
+) {
+  if (!isChildRunning(proc)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    let killTimer = null;
+    let postKillTimer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (postKillTimer) {
+        clearTimeout(postKillTimer);
+        postKillTimer = null;
+      }
+      proc.removeListener("exit", finish);
+      proc.removeListener("close", finish);
+      resolve();
+    };
+    proc.once("exit", finish);
+    proc.once("close", finish);
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    if (!isChildRunning(proc)) {
+      finish();
+      return;
+    }
+    const delay = Math.max(0, Number.isFinite(graceMs) ? Math.floor(graceMs) : DEFAULT_SHUTDOWN_GRACE_MS);
+    if (delay === 0) {
+      forceKillChild(proc);
+      postKillTimer = setTimeout(finish, 100);
+      if (!keepAlive) postKillTimer.unref?.();
+      return;
+    }
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      forceKillChild(proc);
+      postKillTimer = setTimeout(finish, 200);
+      if (!keepAlive) postKillTimer.unref?.();
+    }, delay);
+    if (!keepAlive) killTimer.unref?.();
+  });
+}
+
+function buildPermissionDeclineReply(perm) {
+  const options = Array.isArray(perm?.options) ? perm.options : [];
+  const rejectOpt =
+    options.find((opt) => opt && opt.kind === "reject_once" && opt.optionId !== undefined) ||
+    options.find((opt) => opt && opt.kind === "reject_always" && opt.optionId !== undefined) ||
+    options.find(
+      (opt) => opt && typeof opt.optionId === "string" && /^reject(?:[_-](?:once|always))?$/i.test(opt.optionId),
+    ) ||
+    options.find(
+      (opt) => opt && typeof opt.kind === "string" && /reject/i.test(opt.kind) && opt.optionId !== undefined,
+    );
+  if (rejectOpt) {
+    return {
+      jsonrpc: "2.0",
+      id: perm.childReqId,
+      result: { outcome: { outcome: "selected", optionId: String(rejectOpt.optionId) } },
+    };
+  }
+  return {
+    jsonrpc: "2.0",
+    id: perm.childReqId,
+    error: { code: -32000, message: "Permission request cancelled" },
+  };
+}
 
 function cancelSession(nativeId, params = {}) {
   const turns = activePrompts.get(nativeId);
@@ -87,7 +199,18 @@ function cancelSession(nativeId, params = {}) {
       turn.cancelled = true;
     }
   }
-  if (childProc && !childProc.killed && childProc.exitCode === null && childProc.signalCode === null) {
+  for (const [hostReqId, perm] of hostPermissions.entries()) {
+    if (perm.sessionId !== nativeId) continue;
+    hostPermissions.delete(hostReqId);
+    if (isChildWritable(childProc)) {
+      try {
+        childProc.stdin.write(JSON.stringify(buildPermissionDeclineReply(perm)) + "\n");
+      } catch {
+        // ignore write errors if child pipe closed concurrently
+      }
+    }
+  }
+  if (isChildWritable(childProc)) {
     try {
       childProc.stdin.write(
         JSON.stringify({
@@ -199,6 +322,25 @@ function classifyQwenProbeSpawnError(err, timeoutMs) {
   return `Qwen Code CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Qwen Code CLI is installed and QWEN_BINARY points to a valid executable.`;
 }
 
+function extractQwenVersion(stdout) {
+  const text = String(stdout || "").slice(0, 4096);
+  const semverMatch = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b/.exec(text);
+  if (semverMatch) {
+    return semverMatch[1].slice(0, 64);
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tokenMatch = /^(?:qwen(?:-code)?\s+)?v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/i.exec(
+      line,
+    );
+    if (tokenMatch) {
+      return tokenMatch[1].slice(0, 64);
+    }
+  }
+  return null;
+}
+
 function probeQwenBinary(bin) {
   const probeTimeoutMs = resolveTimeoutMs("QWEN_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
   let probeSpec;
@@ -207,7 +349,7 @@ function probeQwenBinary(bin) {
   } catch {
     return {
       available: false,
-      binary_path: bin,
+      binary_path: null,
       version: null,
       error:
         "Qwen Code CLI version probe failed (invalid executable specification). Verify QWEN_BINARY points to a valid executable.",
@@ -223,7 +365,7 @@ function probeQwenBinary(bin) {
   if (out.error) {
     return {
       available: false,
-      binary_path: bin,
+      binary_path: null,
       version: null,
       error: classifyQwenProbeSpawnError(out.error, probeTimeoutMs),
     };
@@ -233,7 +375,7 @@ function probeQwenBinary(bin) {
     const { category, hint } = classifyQwenExitDiagnostics(out.status, out.signal, stderrText);
     return {
       available: false,
-      binary_path: bin,
+      binary_path: null,
       version: null,
       error: `Qwen Code CLI version probe terminated by signal ${out.signal} (${category}). ${hint}`,
     };
@@ -243,7 +385,7 @@ function probeQwenBinary(bin) {
     const { category, hint } = classifyQwenExitDiagnostics(out.status, null, stderrText);
     return {
       available: false,
-      binary_path: bin,
+      binary_path: null,
       version: null,
       error: `Qwen Code CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
     };
@@ -251,7 +393,7 @@ function probeQwenBinary(bin) {
   return {
     available: true,
     binary_path: bin,
-    version: (out.stdout || "").trim().slice(0, 80) || null,
+    version: extractQwenVersion(out.stdout),
     error: null,
   };
 }
@@ -298,6 +440,7 @@ function ensureQwenChild() {
   };
 
   attachUtf8LineReader(proc.stdout, (line) => {
+    if (childProc !== proc || proc.killed) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -336,7 +479,13 @@ function ensureQwenChild() {
     if (msg.method === "session/request_permission") {
       permSeq += 1;
       const hostReqId = `qwenperm_${permSeq}_${Date.now()}`;
-      hostPermissions.set(hostReqId, msg.id);
+      const nativeSessionId = msg.params?.sessionId ? toNativeId(String(msg.params.sessionId)) : "";
+      const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
+      hostPermissions.set(hostReqId, {
+        childReqId: msg.id,
+        sessionId: nativeSessionId,
+        options,
+      });
       if (msg.params?.sessionId) {
         msg.params.sessionId = toPrefixedId(String(msg.params.sessionId));
       }
@@ -369,7 +518,7 @@ function childRequestForProc(proc, method, params) {
       const pending = childPending.get(String(id));
       if (!pending) return;
       childPending.delete(String(id));
-      if (method === "session/prompt" && params?.sessionId && !proc.killed) {
+      if (method === "session/prompt" && params?.sessionId && isChildWritable(proc)) {
         try {
           proc.stdin.write(
             JSON.stringify({
@@ -381,16 +530,21 @@ function childRequestForProc(proc, method, params) {
         } catch {
           // ignore
         }
-      } else if (!initializedProcs.has(proc) && childProc === proc && !proc.killed) {
+      } else if (method !== "session/prompt" && childProc === proc) {
         childInitPromises.delete(proc);
+        initializedProcs.delete(proc);
         childProc = null;
         hostPermissions.clear();
         sessionModels.clear();
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // ignore
+        for (const [reqId, p] of childPending.entries()) {
+          if (p.proc !== proc) continue;
+          childPending.delete(reqId);
+          clearTimeout(p.timer);
+          p.reject(
+            new Error(`Qwen Code CLI ACP process was restarted after '${method}' timed out.`),
+          );
         }
+        void terminateChild(proc);
       }
       reject(
         new Error(
@@ -625,6 +779,19 @@ async function handleRequest(msg) {
   }
 }
 
+async function shutdownAdapter(exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const proc = childProc;
+  childProc = null;
+  hostPermissions.clear();
+  sessionModels.clear();
+  if (proc && isChildRunning(proc)) {
+    await terminateChild(proc, { keepAlive: true });
+  }
+  process.exit(exitCode);
+}
+
 const isMain =
   Boolean(process.argv[1]) &&
   import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
@@ -642,14 +809,18 @@ if (isMain) {
         return;
       }
 
-      if (msg.id !== undefined && msg.method === undefined) {
-        const childReqId = hostPermissions.get(String(msg.id));
-        if (childReqId !== undefined && childProc && !childProc.killed) {
+      if (msg.id !== undefined && msg.id !== null && msg.method === undefined) {
+        const perm = hostPermissions.get(String(msg.id));
+        if (perm !== undefined && isChildWritable(childProc)) {
           hostPermissions.delete(String(msg.id));
-          const reply = { jsonrpc: "2.0", id: childReqId };
-          if (msg.error) reply.error = msg.error;
-          else reply.result = msg.result;
-          childProc.stdin.write(JSON.stringify(reply) + "\n");
+          const reply = { jsonrpc: "2.0", id: perm.childReqId };
+          if (msg.error !== undefined && msg.error !== null) reply.error = msg.error;
+          else reply.result = msg.result ?? null;
+          try {
+            childProc.stdin.write(JSON.stringify(reply) + "\n");
+          } catch {
+            // ignore write errors if child pipe closed concurrently
+          }
         }
         return;
       }
@@ -667,14 +838,15 @@ if (isMain) {
       }
     },
     () => {
-      if (childProc && !childProc.killed) {
-        try {
-          childProc.kill();
-        } catch {
-          // ignore
-        }
-      }
-      process.exit(0);
+      void shutdownAdapter(0);
     },
   );
+
+  process.on("SIGTERM", () => {
+    void shutdownAdapter(0);
+  });
+
+  process.on("SIGINT", () => {
+    void shutdownAdapter(0);
+  });
 }

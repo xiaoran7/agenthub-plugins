@@ -1720,7 +1720,7 @@
       "id": "qwen_code",
       "name": "Qwen Code",
       "display_name": "Qwen Code",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "Qwen Code ACP 适配插件，支持 ~/.qwen 隔离会话发现与历史回放、模型切换、中文 UTF-8 流式输出、工具结果透传与官方 qwen --acp 协议代理",
       "author": "Tanner",
@@ -1757,8 +1757,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/qwen-code/adapter.mjs",
-          "sha256": "c21cf39870c61086fbd7c0ac71a0a1676d83429e509b0c31591c4948788c643b",
-          "size": 22292
+          "sha256": "c2e0e97268eec3e65818d22e61214d746ea4278fa283709f530e98a8dae35806",
+          "size": 27429
         },
         {
           "path": "icon.svg",
@@ -1769,14 +1769,14 @@
         {
           "path": "plugin.json",
           "url": "plugins/qwen-code/plugin.json",
-          "sha256": "5d54bcfb8b4dcbc8d76890cbca4788e1e196f3ebef53997d8ba4443de3fd7eea",
+          "sha256": "5b7a973c6d7fb8f38dc70fbade39147dda7ac3c568e9514d5f6158fd1ba15f24",
           "size": 947
         },
         {
           "path": "support.mjs",
           "url": "plugins/qwen-code/support.mjs",
-          "sha256": "d26c7099feea5536ceb7d6c3d4e400734c99c41c0bde5fb1c2a883df7bcc97fe",
-          "size": 31153
+          "sha256": "d79801bf01333931fea2d84d96c8bf436fd47fe2edc47946d504f5fd16b25c5a",
+          "size": 31881
         }
       ]
     },

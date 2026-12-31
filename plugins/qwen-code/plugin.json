@@ -3,7 +3,7 @@
   "id": "qwen_code",
   "name": "Qwen Code",
   "display_name": "Qwen Code",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "Qwen Code ACP 适配插件，支持 ~/.qwen 隔离会话发现与历史回放、模型切换、中文 UTF-8 流式输出、工具结果透传与官方 qwen --acp 协议代理",
   "author": "Tanner",

@@ -865,7 +865,7 @@ process.stdin.on("data", (chunk) => {
       ],
     );
     assert.equal(nonExecProbeResp.result?.available, false);
-    assert.equal(nonExecProbeResp.result?.binary_path, nonExecBin);
+    assert.equal(nonExecProbeResp.result?.binary_path, null);
     assert.equal(nonExecProbeResp.result?.version, null);
     assert.ok(/permission error/i.test(nonExecProbeResp.result?.error || ""));
     assert.ok((nonExecProbeResp.result?.error || "").includes("EACCES"));
@@ -889,7 +889,7 @@ process.exit(2);
     [["agenthub/probe", {}]],
   );
   assert.equal(failProbeResp.result?.available, false);
-  assert.equal(failProbeResp.result?.binary_path, failingProbeBin);
+  assert.equal(failProbeResp.result?.binary_path, null);
   assert.equal(failProbeResp.result?.version, null);
   assert.ok((failProbeResp.result?.error || "").includes("exited with code 2"));
   assert.ok((failProbeResp.result?.error || "").includes("authentication error"));
@@ -920,7 +920,7 @@ setTimeout(() => {
     [["agenthub/probe", {}]],
   );
   assert.equal(timeoutProbeResp.result?.available, false);
-  assert.equal(timeoutProbeResp.result?.binary_path, slowProbeBin);
+  assert.equal(timeoutProbeResp.result?.binary_path, null);
   assert.equal(timeoutProbeResp.result?.version, null);
   assert.ok(/timed out/i.test(timeoutProbeResp.result?.error || ""));
   assert.ok((timeoutProbeResp.result?.error || "").includes("probe timeout"));
@@ -1434,6 +1434,489 @@ process.stdin.on("data", (chunk) => {
     else process.env.QWEN_BINARY = prevQwenBinary;
     if (prevPathEnv === undefined) delete process.env.PATH;
     else process.env.PATH = prevPathEnv;
+  }
+
+  // 4g. Hardening regressions (1.0.1):
+  //     1) 0644 non-executable PATH shadowing, 2) binary_path: null on probe failure,
+  //     3) noisy stdout version sanitization, 4) Windows %~dp0 .cmd shim resolution,
+  //     5) SIGTERM-ignoring child reaping on stdin EOF & SIGTERM,
+  //     6) session-scoped permission decline on session/cancel & post-init control timeout kill+respawn
+  const isPidAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code !== "ESRCH";
+    }
+  };
+  const waitForPidDead = async (pid, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isPidAlive(pid)) return true;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    return !isPidAlive(pid);
+  };
+
+  // (1) 0644 non-executable file in earlier PATH dir must not shadow later 0755 executable
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    const shadowDir1 = path.join(tmpHome, "qwen-path-shadow-1");
+    const shadowDir2 = path.join(tmpHome, "qwen-path-shadow-2");
+    fs.mkdirSync(shadowDir1, { recursive: true });
+    fs.mkdirSync(shadowDir2, { recursive: true });
+    const shadowNonExec = path.join(shadowDir1, "qwen");
+    const shadowValidExec = path.join(shadowDir2, "qwen");
+    fs.writeFileSync(shadowNonExec, "#!/bin/sh\necho 9.9.9\n", { mode: 0o644 });
+    fs.writeFileSync(
+      shadowValidExec,
+      `#!${process.execPath}\nprocess.stdout.write("0.32.4\\n");\n`,
+      { mode: 0o755 },
+    );
+
+    const [shadowProbeResp] = await callAdapterRaw(
+      qwenPluginDir,
+      {
+        HOME: path.join(tmpHome, "empty-home-for-shadow"),
+        USERPROFILE: path.join(tmpHome, "empty-home-for-shadow"),
+        PATH: `${shadowDir1}${path.delimiter}${shadowDir2}`,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(shadowProbeResp.result?.available, true);
+    assert.equal(shadowProbeResp.result?.binary_path, shadowValidExec);
+    assert.equal(shadowProbeResp.result?.version, "0.32.4");
+
+    // Only 0644 in PATH -> unavailable with binary_path: null and discoverSessions resumable: false
+    const [onlyShadowProbeResp, onlyShadowDiscResp] = await callAdapterRaw(
+      qwenPluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        QWEN_RUNTIME_DIR: runtimeDir,
+        PATH: shadowDir1,
+      },
+      [
+        ["agenthub/probe", {}],
+        ["agenthub/discover", {}],
+      ],
+    );
+    assert.equal(onlyShadowProbeResp.result?.available, false);
+    assert.equal(onlyShadowProbeResp.result?.binary_path, null);
+    assert.equal(onlyShadowDiscResp.result?.sessions?.[0]?.resumable, false);
+  }
+
+  // (3) Noisy stdout (WARNING / banner) version sanitization
+  const bannerOnlyProbeBin = path.join(tmpHome, "qwen-probe-banner-only.mjs");
+  fs.writeFileSync(
+    bannerOnlyProbeBin,
+    `#!${process.execPath}
+process.stdout.write("WARNING: telemetry disabled\\nWelcome to Qwen Code! secret=BANNER_CANARY\\n");
+`,
+    { mode: 0o755 },
+  );
+  const [bannerOnlyProbeResp] = await callAdapterRaw(
+    qwenPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, QWEN_BINARY: bannerOnlyProbeBin, PATH: "" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(bannerOnlyProbeResp.result?.available, true);
+  assert.equal(bannerOnlyProbeResp.result?.binary_path, bannerOnlyProbeBin);
+  assert.equal(
+    bannerOnlyProbeResp.result?.version,
+    null,
+    `Expected banner-only stdout to yield null version, got: ${bannerOnlyProbeResp.result?.version}`,
+  );
+
+  const noisySemverProbeBin = path.join(tmpHome, "qwen-probe-noisy-semver.mjs");
+  fs.writeFileSync(
+    noisySemverProbeBin,
+    `#!${process.execPath}
+process.stdout.write("WARNING: telemetry disabled\\nqwen-code v0.32.5-rc.1\\n");
+`,
+    { mode: 0o755 },
+  );
+  const [noisySemverProbeResp] = await callAdapterRaw(
+    qwenPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, QWEN_BINARY: noisySemverProbeBin, PATH: "" },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(noisySemverProbeResp.result?.available, true);
+  assert.equal(noisySemverProbeResp.result?.version, "0.32.5-rc.1");
+
+  // (4) Windows %~dp0 .cmd shim resolution (without trailing %) & shell metacharacter guard
+  const { resolveSpawnSpec: resolveQwenSpawn } = qwenSupport;
+  const winShimDir = path.join(tmpHome, "qwen-win-shim");
+  const winShimTarget = path.join(winShimDir, "node_modules", "@qwen-code", "qwen-code", "dist", "index.js");
+  fs.mkdirSync(path.dirname(winShimTarget), { recursive: true });
+  fs.writeFileSync(winShimTarget, "console.log('ok');\n", "utf8");
+
+  const tildeDp0Cmd = path.join(winShimDir, "qwen.cmd");
+  fs.writeFileSync(
+    tildeDp0Cmd,
+    `@ECHO off\r\n"node.exe" "%~dp0\\node_modules\\@qwen-code\\qwen-code\\dist\\index.js" %*\r\n`,
+    "utf8",
+  );
+  const resolvedTildeDp0 = resolveQwenSpawn(tildeDp0Cmd, ["--acp"], "win32");
+  assert.equal(resolvedTildeDp0.command, process.execPath);
+  assert.deepEqual(resolvedTildeDp0.args, [winShimTarget, "--acp"]);
+  assert.equal(resolvedTildeDp0.options?.shell, undefined);
+  assert.equal(resolvedTildeDp0.options?.windowsHide, true);
+
+  const dp0PercentCmd = path.join(winShimDir, "qwen-dp0.cmd");
+  fs.writeFileSync(
+    dp0PercentCmd,
+    `@ECHO off\r\n"node.exe" "%dp0%\\node_modules\\@qwen-code\\qwen-code\\dist\\index.js" %*\r\n`,
+    "utf8",
+  );
+  const resolvedDp0 = resolveQwenSpawn(dp0PercentCmd, ["--acp"], "win32");
+  assert.equal(resolvedDp0.command, process.execPath);
+  assert.deepEqual(resolvedDp0.args, [winShimTarget, "--acp"]);
+  assert.equal(resolvedDp0.options?.shell, undefined);
+
+  const basedirCmd = path.join(winShimDir, "qwen-basedir.cmd");
+  fs.writeFileSync(
+    basedirCmd,
+    `@ECHO off\r\n"node.exe" "%_basedir%\\node_modules\\@qwen-code\\qwen-code\\dist\\index.js" %*\r\n`,
+    "utf8",
+  );
+  const resolvedBasedir = resolveQwenSpawn(basedirCmd, ["--acp"], "win32");
+  assert.equal(resolvedBasedir.command, process.execPath);
+  assert.deepEqual(resolvedBasedir.args, [winShimTarget, "--acp"]);
+  assert.equal(resolvedBasedir.options?.shell, undefined);
+
+  const opaqueCmd = path.join(winShimDir, "qwen-opaque.cmd");
+  fs.writeFileSync(opaqueCmd, "@ECHO off\r\necho opaque\r\n", "utf8");
+  assert.throws(
+    () => resolveQwenSpawn(opaqueCmd, ["--acp", "&calc"], "win32"),
+    /Unsafe shell metacharacter/,
+  );
+  assert.throws(
+    () => resolveQwenSpawn(path.join(winShimDir, "bad&name.cmd"), ["--acp"], "win32"),
+    /Unsafe shell metacharacter/,
+  );
+
+  // (5) SIGTERM-ignoring child reaping on host stdin EOF and SIGTERM signal
+  if (process.platform !== "win32") {
+    const createStubbornChild = (fileName, pidFile) => {
+      const binPath = path.join(tmpHome, fileName);
+      fs.writeFileSync(
+        binPath,
+        `#!${process.execPath}
+import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+
+process.on("SIGTERM", () => {});
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), "utf8");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const decoder = new StringDecoder("utf8");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += decoder.write(chunk);
+  let idx = buf.indexOf("\\n");
+  while (idx !== -1) {
+    let line = buf.slice(0, idx);
+    if (line.endsWith("\\r")) line = line.slice(0, -1);
+    buf = buf.slice(idx + 1);
+    const t = line.trim();
+    if (t.startsWith("{")) {
+      const msg = JSON.parse(t);
+      if (msg.method === "initialize") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0", agentInfo: { name: "stubborn-qwen", version: "0.32.0" } } });
+      } else if (msg.method === "session/new") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "stubborn_1" } });
+      }
+    }
+    idx = buf.indexOf("\\n");
+  }
+});
+setInterval(() => {}, 1000);
+`,
+        { mode: 0o755 },
+      );
+      return binPath;
+    };
+
+    // 5a. Host stdin EOF reaps SIGTERM-ignoring child via SIGKILL escalation
+    const eofPidFile = path.join(tmpHome, "qwen-eof-child.pid");
+    const eofBin = createStubbornChild("qwen-stubborn-eof.mjs", eofPidFile);
+    const eofSession = startAdapterSession(qwenPluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      QWEN_BINARY: eofBin,
+      QWEN_SHUTDOWN_GRACE_MS: "150",
+    });
+    const eofNew = await eofSession.rpcRaw("session/new", { cwd: "/tmp/qwen-eof", mcpServers: [] });
+    assert.equal(eofNew.result?.sessionId, "qwen_stubborn_1");
+    const eofChildPid = Number(fs.readFileSync(eofPidFile, "utf8").trim());
+    assert.ok(Number.isInteger(eofChildPid) && eofChildPid > 0);
+    assert.equal(isPidAlive(eofChildPid), true);
+    await eofSession.closeGracefully();
+    const eofDead = await waitForPidDead(eofChildPid, 2000);
+    assert.equal(eofDead, true, `Expected SIGTERM-ignoring child PID ${eofChildPid} to be reaped on stdin EOF`);
+
+    // 5b. SIGTERM to adapter reaps SIGTERM-ignoring child via SIGKILL escalation
+    const sigPidFile = path.join(tmpHome, "qwen-sigterm-child.pid");
+    const sigBin = createStubbornChild("qwen-stubborn-sigterm.mjs", sigPidFile);
+    const sigSession = startAdapterSession(qwenPluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      QWEN_BINARY: sigBin,
+      QWEN_SHUTDOWN_GRACE_MS: "150",
+    });
+    try {
+      const sigNew = await sigSession.rpcRaw("session/new", { cwd: "/tmp/qwen-sig", mcpServers: [] });
+      assert.equal(sigNew.result?.sessionId, "qwen_stubborn_1");
+      const sigChildPid = Number(fs.readFileSync(sigPidFile, "utf8").trim());
+      assert.ok(Number.isInteger(sigChildPid) && sigChildPid > 0);
+      assert.equal(isPidAlive(sigChildPid), true);
+      const adapterExited = new Promise((resolve) => {
+        sigSession.child.once("exit", resolve);
+      });
+      sigSession.child.kill("SIGTERM");
+      await adapterExited;
+      const sigDead = await waitForPidDead(sigChildPid, 2000);
+      assert.equal(sigDead, true, `Expected SIGTERM-ignoring child PID ${sigChildPid} to be reaped on adapter SIGTERM`);
+    } finally {
+      await sigSession.closeGracefully();
+    }
+  }
+
+  // (6a) Session-scoped permission decline on session/cancel without affecting other sessions
+  const permCancelLogPath = path.join(tmpHome, "qwen-perm-cancel.log");
+  const permCancelBin = path.join(tmpHome, "qwen-perm-cancel.mjs");
+  fs.writeFileSync(
+    permCancelBin,
+    `#!${process.execPath}
+import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+
+const logPath = ${JSON.stringify(permCancelLogPath)};
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const record = (entry) => fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n", "utf8");
+let sessionSeq = 0;
+const pendingPerms = new Map();
+
+const decoder = new StringDecoder("utf8");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += decoder.write(chunk);
+  let idx = buf.indexOf("\\n");
+  while (idx !== -1) {
+    let line = buf.slice(0, idx);
+    if (line.endsWith("\\r")) line = line.slice(0, -1);
+    buf = buf.slice(idx + 1);
+    const t = line.trim();
+    if (t.startsWith("{")) {
+      const msg = JSON.parse(t);
+      if (msg.id !== undefined && msg.method === undefined) {
+        record({ type: "perm_reply", id: msg.id, result: msg.result ?? null, error: msg.error ?? null });
+        const cb = pendingPerms.get(String(msg.id));
+        if (cb) {
+          pendingPerms.delete(String(msg.id));
+          cb(msg);
+        }
+      } else if (msg.method === "initialize") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0", agentInfo: { name: "perm-cancel-qwen", version: "0.32.0" } } });
+      } else if (msg.method === "session/new") {
+        sessionSeq += 1;
+        send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "psess_" + sessionSeq } });
+      } else if (msg.method === "session/cancel") {
+        record({ type: "cancel", sessionId: msg.params?.sessionId || null });
+      } else if (msg.method === "session/prompt") {
+        const sid = String(msg.params?.sessionId || "");
+        const text = String(msg.params?.prompt?.[0]?.text || "");
+        const permId = text === "ask_a_reject_opt" ? 77 : text === "ask_a_no_reject_opt" ? 78 : 88;
+        const options =
+          text === "ask_a_no_reject_opt"
+            ? [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }]
+            : [
+                { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+                { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+              ];
+        pendingPerms.set(String(permId), (reply) => {
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              stopReason: reply.error ? "cancelled" : "end_turn",
+              permReply: reply.result ?? null,
+              permError: reply.error ?? null,
+            },
+          });
+        });
+        send({
+          jsonrpc: "2.0",
+          id: permId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "tc_" + permId, title: "Run tool " + permId },
+            options,
+          },
+        });
+      }
+    }
+    idx = buf.indexOf("\\n");
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const pendingHostPerms = [];
+  let onHostPermCount = null;
+  const permCancelSession = startAdapterSession(
+    qwenPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, QWEN_BINARY: permCancelBin },
+    {
+      onRequest: (msg) => {
+        if (msg.method === "session/request_permission") {
+          pendingHostPerms.push(msg);
+          if (onHostPermCount) onHostPermCount();
+        }
+      },
+    },
+  );
+  try {
+    const newA = await permCancelSession.rpcRaw("session/new", { cwd: "/tmp/qwen-pa", mcpServers: [] });
+    const newB = await permCancelSession.rpcRaw("session/new", { cwd: "/tmp/qwen-pb", mcpServers: [] });
+    assert.equal(newA.result?.sessionId, "qwen_psess_1");
+    assert.equal(newB.result?.sessionId, "qwen_psess_2");
+
+    const waitForHostPerms = (count) =>
+      new Promise((resolve) => {
+        const check = () => {
+          if (pendingHostPerms.length >= count) {
+            onHostPermCount = null;
+            resolve();
+          }
+        };
+        onHostPermCount = check;
+        check();
+      });
+
+    const promptA = permCancelSession.rpcRaw("session/prompt", {
+      sessionId: "qwen_psess_1",
+      prompt: [{ type: "text", text: "ask_a_reject_opt" }],
+    });
+    const promptB = permCancelSession.rpcRaw("session/prompt", {
+      sessionId: "qwen_psess_2",
+      prompt: [{ type: "text", text: "ask_b" }],
+    });
+    await waitForHostPerms(2);
+
+    // Cancel session A -> must decline perm 77 with reject_once without touching session B's perm 88
+    const cancelAResp = await permCancelSession.rpcRaw("session/cancel", { sessionId: "qwen_psess_1" });
+    assert.equal(cancelAResp.result?.cancelled, true);
+
+    const resA = await promptA;
+    assert.deepEqual(resA.result?.permReply, { outcome: { outcome: "selected", optionId: "reject_once" } });
+
+    // Session B's pending permission must still be active and approvable by host
+    const permB = pendingHostPerms.find((p) => p.params?.sessionId === "qwen_psess_2");
+    assert.ok(permB, "Expected pending permission for session B");
+    permCancelSession.respond(permB.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
+    const resB = await promptB;
+    assert.deepEqual(resB.result?.permReply, { outcome: { outcome: "selected", optionId: "allow_once" } });
+
+    // Also verify fail-closed JSON-RPC error when no reject option is advertised
+    const promptANoReject = permCancelSession.rpcRaw("session/prompt", {
+      sessionId: "qwen_psess_1",
+      prompt: [{ type: "text", text: "ask_a_no_reject_opt" }],
+    });
+    await waitForHostPerms(3);
+    permCancelSession.notify("session/cancel", { sessionId: "qwen_psess_1" });
+    const resANoReject = await promptANoReject;
+    assert.equal(resANoReject.result?.stopReason, "cancelled");
+    assert.equal(resANoReject.result?.permError?.code, -32000);
+  } finally {
+    await permCancelSession.closeGracefully();
+  }
+
+  // (6b) Post-init control RPC timeout kills wedged child (even if ignoring SIGTERM) and respawns cleanly
+  const postInitStatePath = path.join(tmpHome, "qwen-post-init-state.txt");
+  const postInitPidPath = path.join(tmpHome, "qwen-post-init-child1.pid");
+  const postInitBin = path.join(tmpHome, "qwen-post-init-timeout.mjs");
+  fs.writeFileSync(
+    postInitBin,
+    `#!${process.execPath}
+import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+
+process.on("SIGTERM", () => {});
+const statePath = ${JSON.stringify(postInitStatePath)};
+const pidPath = ${JSON.stringify(postInitPidPath)};
+const prev = fs.existsSync(statePath) ? Number(fs.readFileSync(statePath, "utf8").trim() || "0") : 0;
+const attempt = prev + 1;
+fs.writeFileSync(statePath, String(attempt), "utf8");
+if (attempt === 1) {
+  fs.writeFileSync(pidPath, String(process.pid), "utf8");
+}
+
+let newCount = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const decoder = new StringDecoder("utf8");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += decoder.write(chunk);
+  let idx = buf.indexOf("\\n");
+  while (idx !== -1) {
+    let line = buf.slice(0, idx);
+    if (line.endsWith("\\r")) line = line.slice(0, -1);
+    buf = buf.slice(idx + 1);
+    const t = line.trim();
+    if (t.startsWith("{")) {
+      const msg = JSON.parse(t);
+      if (msg.method === "initialize") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.0", agentInfo: { name: "post-init-qwen", version: "0.32.0" } } });
+      } else if (msg.method === "session/new") {
+        newCount += 1;
+        if (attempt === 1 && newCount === 2) {
+          // Wedge after initialization on second session/new
+          return;
+        }
+        send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "pi_" + attempt + "_" + newCount } });
+      }
+    }
+    idx = buf.indexOf("\\n");
+  }
+});
+setInterval(() => {}, 1000);
+`,
+    { mode: 0o755 },
+  );
+
+  const postInitSession = startAdapterSession(qwenPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    QWEN_BINARY: postInitBin,
+    QWEN_ACP_REQUEST_TIMEOUT_MS: "180",
+    QWEN_SHUTDOWN_GRACE_MS: "150",
+  });
+  try {
+    const firstNew = await postInitSession.rpcRaw("session/new", { cwd: "/tmp/qwen-pi1", mcpServers: [] });
+    assert.equal(firstNew.result?.sessionId, "qwen_pi_1_1");
+    const firstChildPid = Number(fs.readFileSync(postInitPidPath, "utf8").trim());
+    assert.ok(Number.isInteger(firstChildPid) && firstChildPid > 0);
+
+    // Second session/new wedges after initialize -> must time out, kill wedged child, and clear state
+    const wedgedNew = await postInitSession.rpcRaw("session/new", { cwd: "/tmp/qwen-pi2", mcpServers: [] });
+    assert.ok(wedgedNew.error, "Expected post-init wedged session/new to time out");
+    assert.ok(/timed out/i.test(wedgedNew.error.message));
+    assert.ok(wedgedNew.error.message.includes("session/new"));
+
+    if (process.platform !== "win32") {
+      const wedgedDead = await waitForPidDead(firstChildPid, 2000);
+      assert.equal(wedgedDead, true, `Expected wedged post-init child PID ${firstChildPid} to be reaped`);
+    }
+
+    // Subsequent session/new must respawn a fresh child and succeed
+    const respawnedNew = await postInitSession.rpcRaw("session/new", { cwd: "/tmp/qwen-pi3", mcpServers: [] });
+    assert.equal(respawnedNew.error, undefined, `Expected respawned session/new to succeed: ${JSON.stringify(respawnedNew.error)}`);
+    assert.equal(respawnedNew.result?.sessionId, "qwen_pi_2_1");
+    assert.equal(fs.readFileSync(postInitStatePath, "utf8").trim(), "2");
+  } finally {
+    await postInitSession.closeGracefully();
   }
 
   console.log("PASS: qwen_code ACP plugin fixture & fake-CLI tests");
