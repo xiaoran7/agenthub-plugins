@@ -41,6 +41,9 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `gitleaks` | [Gitleaks Secret Scanner](plugins/gitleaks) | `tool` | `gitleaks_` | discover, history |
 | `scc` | [SCC Code Metrics](plugins/scc) | `tool` | `scc_` | discover, history |
 | `shellcheck` | [ShellCheck Script Linter](plugins/shellcheck) | `tool` | `shellcheck_` | discover, history |
+| `actionlint` | [actionlint Workflow Linter](plugins/actionlint) | `tool` | `actionlint_` | discover, history |
+
+> **actionlint (`actionlint`)**: Read-only `category: "tool"` plugin targeting upstream [`rhysd/actionlint`](https://github.com/rhysd/actionlint) `v1.7.12` with full (`actionlint_all_*`) and security (`actionlint_security_*`) views over bounded `.github/workflows/*.yml|*.yaml` files, `-shellcheck "" -pyflakes ""` sub-linter isolation, `snippet` omission, and secret redaction. See [plugins/actionlint/README.md](plugins/actionlint/README.md).
 
 ### Pi Coding Agent (`pi_coding_agent`) Usage Notes
 

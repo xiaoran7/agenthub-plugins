@@ -4,6 +4,68 @@
   "generated_at": "2026-11-20T00:00:00.000Z",
   "plugins": [
     {
+      "id": "actionlint",
+      "name": "actionlint",
+      "display_name": "actionlint Workflow Linter",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only actionlint tool plugin providing full and security-focused static analysis reports for GitHub Actions workflows in allowlisted local directories",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/actionlint",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "actionlint_",
+      "icon": "icon.svg",
+      "aliases": [
+        "actionlint-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "actionlint"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/actionlint/adapter.mjs",
+          "sha256": "fbe4c59cccdfb466eb5d37d157c04dc3a4edffadca09c914c28c7f5bb8283756",
+          "size": 12293
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/actionlint/icon.svg",
+          "sha256": "a7bd3f8f9ae3fe595ba76d84db196cf0734407ee7fea1c91ff6d400b28e35cb8",
+          "size": 518
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/actionlint/plugin.json",
+          "sha256": "0ee265ec9ea5ce5c17d9824edce31c4e720d9f6f09f82ad65e8ef978deee2067",
+          "size": 926
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/actionlint/support.mjs",
+          "sha256": "7dcd629579d752bf3d8c90d84aea37a16c3b0f95a5a04bc285ffb5fd4d9c5b4e",
+          "size": 33200
+        }
+      ]
+    },
+    {
       "id": "augment_code",
       "name": "Augment Code",
       "display_name": "Augment Code",
