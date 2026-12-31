@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,9 +6,10 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-zcode-acp";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.2";
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const DEFAULT_SHUTDOWN_GRACE_MS = 500;
 const STDERR_CAPTURE_LIMIT = 4096;
 
 function resolveTimeoutMs(envName, fallbackMs) {
@@ -76,10 +77,46 @@ function discoverZcodeDatabase() {
   return null;
 }
 
+function inspectNodeExecutable(env = process.env, platform = process.platform) {
+  const override = String(env?.NODE_BINARY || "").trim();
+  if (override) {
+    try {
+      if (!fs.existsSync(override)) {
+        return {
+          binary: null,
+          error: `NODE_BINARY points to a path that does not exist: ${override}. Update or unset NODE_BINARY to use the default Node.js executable.`,
+        };
+      }
+      if (!fs.statSync(override).isFile()) {
+        return {
+          binary: null,
+          error: `NODE_BINARY must point to a file, not a directory: ${override}. Update or unset NODE_BINARY to use the default Node.js executable.`,
+        };
+      }
+      if (platform !== "win32") {
+        try {
+          fs.accessSync(override, fs.constants.X_OK);
+        } catch (err) {
+          const code = err && typeof err === "object" && err.code ? err.code : "EACCES";
+          return {
+            binary: null,
+            error: `NODE_BINARY is not executable (permission denied, ${code}): ${override}. Ensure the Node executable has execute permissions (for example, chmod +x) or update NODE_BINARY.`,
+          };
+        }
+      }
+      return { binary: override, error: null };
+    } catch (err) {
+      return {
+        binary: null,
+        error: `NODE_BINARY cannot be accessed (${override}): ${err instanceof Error ? err.message : String(err)}. Update or unset NODE_BINARY and try again.`,
+      };
+    }
+  }
+  return { binary: process.execPath || "node", error: null };
+}
+
 function resolveNodeExecutable() {
-  const override = (process.env.NODE_BINARY || "").trim();
-  if (override && fs.existsSync(override)) return override;
-  return process.execPath || "node";
+  return inspectNodeExecutable().binary;
 }
 
 function inspectZcodeAppServerScript() {
@@ -344,7 +381,7 @@ async function discoverSessions() {
       }
     }
 
-    const hasServer = Boolean(resolveZcodeAppServerScript());
+    const hasServer = Boolean(resolveZcodeAppServerScript() && inspectNodeExecutable().binary);
     return sessions.map((r) => {
       const st = rootStats.get(r.id) || { calls: 0, total: 0, input: 0, output: 0, cache_read: 0 };
       const model = latestModelBySession.get(r.id) || null;
@@ -509,10 +546,114 @@ function sendUpdate(sessionId, update) {
 
 let zcodeChild = null;
 let zcodeNextId = 1;
+let shuttingDown = false;
 const zcodePending = new Map();
 const promptWaiters = new Map();
 const hostPendingPermissions = new Map();
 const sessionCwds = new Map();
+
+function isChildAlive(child) {
+  return Boolean(child && !child.killed && child.exitCode === null && child.signalCode === null);
+}
+
+function isChildWritable(child) {
+  return Boolean(isChildAlive(child) && child.stdin && !child.stdin.destroyed && child.stdin.writable);
+}
+
+function forceKillChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    if (process.platform === "win32" && child.pid) {
+      const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 2000,
+      });
+      if (result.status === 0) return;
+    }
+    child.kill("SIGKILL");
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "ESRCH") return;
+    // ignore other kill errors on already-exited processes
+  }
+}
+
+async function terminateZcodeChild(
+  child,
+  graceMs = resolveTimeoutMs("ZCODE_SHUTDOWN_GRACE_MS", DEFAULT_SHUTDOWN_GRACE_MS),
+) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const waitForExit = (timeoutMs) =>
+    new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      const onDone = () => {
+        clearTimeout(timer);
+        child.removeListener("exit", onDone);
+        child.removeListener("close", onDone);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        child.removeListener("exit", onDone);
+        child.removeListener("close", onDone);
+        resolve();
+      }, timeoutMs);
+      child.once("exit", onDone);
+      child.once("close", onDone);
+    });
+
+  try {
+    child.kill("SIGTERM");
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "ESRCH") return;
+    // ignore
+  }
+  await waitForExit(graceMs);
+  if (child.exitCode === null && child.signalCode === null) {
+    forceKillChild(child);
+    await waitForExit(200);
+  }
+}
+
+async function shutdownAdapter(exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const child = zcodeChild;
+  zcodeChild = null;
+  hostPendingPermissions.clear();
+  await terminateZcodeChild(child);
+  process.exit(exitCode);
+}
+
+function clearPermissionsForChild(child) {
+  for (const [hostReqId, entry] of hostPendingPermissions.entries()) {
+    if (entry.child === child) {
+      hostPendingPermissions.delete(hostReqId);
+    }
+  }
+}
+
+function declineSessionPermissions(nativeSid) {
+  for (const [hostReqId, entry] of hostPendingPermissions.entries()) {
+    if (entry.sessionId !== nativeSid) continue;
+    hostPendingPermissions.delete(hostReqId);
+    zcodeRespond(entry.childReqId, { decision: "decline" }, entry.child);
+  }
+}
+
+function sendZcodeStopIfRunning(nativeId, targetChild = zcodeChild) {
+  if (!nativeId || !isChildWritable(targetChild)) return;
+  const id = String(zcodeNextId++);
+  try {
+    targetChild.stdin.write(
+      JSON.stringify({ method: "session/stop", id, params: { sessionId: nativeId } }) + "\n",
+    );
+  } catch {
+    // ignore write errors if child stdin already closed
+  }
+}
 
 function formatZcodeSpawnError(nodeBin, script, err) {
   const code = err && typeof err === "object" ? err.code : undefined;
@@ -585,14 +726,17 @@ function formatZcodeExitError(code, signal, stderrText) {
 }
 
 function ensureZcodeChild() {
-  if (zcodeChild && !zcodeChild.killed && zcodeChild.exitCode === null && zcodeChild.signalCode === null) {
+  if (isChildAlive(zcodeChild)) {
     return zcodeChild;
   }
   const { script, error } = inspectZcodeAppServerScript();
   if (!script) {
     throw new Error(error);
   }
-  const nodeBin = resolveNodeExecutable();
+  const { binary: nodeBin, error: nodeError } = inspectNodeExecutable();
+  if (!nodeBin) {
+    throw new Error(nodeError);
+  }
   const child = spawn(nodeBin, [script, "app-server"], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -622,14 +766,15 @@ function ensureZcodeChild() {
       clearTimeout(w.timer);
       w.reject(err);
     }
+    clearPermissionsForChild(child);
     if (zcodeChild === child) {
-      hostPendingPermissions.clear();
       zcodeChild = null;
     }
   };
 
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
+    if (zcodeChild !== child) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) return;
     let msg;
@@ -656,7 +801,7 @@ function ensureZcodeChild() {
       }
       return;
     }
-    handleZcodeInbound(msg);
+    handleZcodeInbound(msg, child);
   });
   child.on("error", (err) => {
     if (closed) return;
@@ -679,6 +824,11 @@ function zcodeRequest(method, params) {
     const timer = setTimeout(() => {
       if (!zcodePending.has(id)) return;
       zcodePending.delete(id);
+      clearPermissionsForChild(child);
+      if (zcodeChild === child) {
+        zcodeChild = null;
+      }
+      void terminateZcodeChild(child);
       reject(
         new Error(
           `ZCode app-server request '${method}' timed out after ${formatDuration(timeoutMs)}. Verify ZCode is installed and responsive, then try again.`,
@@ -700,31 +850,43 @@ function zcodeRequest(method, params) {
   });
 }
 
-function zcodeRespond(id, result) {
-  if (!zcodeChild || zcodeChild.killed) return;
-  zcodeChild.stdin.write(JSON.stringify({ id, result }) + "\n");
+function zcodeRespond(id, result, targetChild = zcodeChild) {
+  if (!isChildWritable(targetChild)) return;
+  try {
+    targetChild.stdin.write(JSON.stringify({ id, result }) + "\n");
+  } catch {
+    // ignore write failures if child stdin already closed
+  }
 }
 
-function handleZcodeInbound(msg) {
+function handleZcodeInbound(msg, sourceChild = zcodeChild) {
   const method = msg.method;
   if (method === "session/requestRuntimePreferences") {
-    zcodeRespond(msg.id, {
-      nativeSearchEnhancementsEnabled: false,
-      memoryEnabled: false,
-      askUserQuestionAutoResolutionEnabled: true,
-      modelContextBudgetStrategy: "legacy",
-    });
+    zcodeRespond(
+      msg.id,
+      {
+        nativeSearchEnhancementsEnabled: false,
+        memoryEnabled: false,
+        askUserQuestionAutoResolutionEnabled: true,
+        modelContextBudgetStrategy: "legacy",
+      },
+      sourceChild,
+    );
     return;
   }
   if (method === "interaction/requestOfficialMcpAuthHeaders") {
-    zcodeRespond(msg.id, { ok: false, reason: "official_auth_unavailable" });
+    zcodeRespond(msg.id, { ok: false, reason: "official_auth_unavailable" }, sourceChild);
     return;
   }
   if (method === "interaction/requestPermission") {
     const params = msg.params || {};
     const nativeSid = String(params.sessionId || "");
     const hostReqId = `zperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    hostPendingPermissions.set(hostReqId, msg.id);
+    hostPendingPermissions.set(hostReqId, {
+      childReqId: msg.id,
+      sessionId: nativeSid,
+      child: sourceChild,
+    });
     const input = params.input || {};
     writeOut({
       jsonrpc: "2.0",
@@ -752,6 +914,7 @@ function handleZcodeInbound(msg) {
     const eventType = String(params.type || "");
     const payload = params.payload || {};
     if (eventType === "model.streaming") {
+      if (!promptWaiters.has(nativeSid)) return;
       const delta = String(payload.delta || "");
       if (delta) {
         sendUpdate(nativeSid, {
@@ -760,6 +923,7 @@ function handleZcodeInbound(msg) {
         });
       }
     } else if (eventType === "reasoning.streaming") {
+      if (!promptWaiters.has(nativeSid)) return;
       const delta = String(payload.delta || "");
       if (delta) {
         sendUpdate(nativeSid, {
@@ -768,6 +932,7 @@ function handleZcodeInbound(msg) {
         });
       }
     } else if (eventType === "tool.started" || eventType === "tool.call") {
+      if (!promptWaiters.has(nativeSid)) return;
       const kind = String(payload.kind || "");
       const toolCallId = String(payload.toolCallId || "tool-1");
       if (kind === "started" || eventType === "tool.started") {
@@ -786,7 +951,7 @@ function handleZcodeInbound(msg) {
       }
     } else if (eventType === "turn.completed") {
       const waiter = promptWaiters.get(nativeSid);
-      if (waiter) {
+      if (waiter && waiter.child === sourceChild) {
         promptWaiters.delete(nativeSid);
         clearTimeout(waiter.timer);
         waiter.resolve({ stopReason: "end_turn" });
@@ -794,9 +959,10 @@ function handleZcodeInbound(msg) {
     } else if (eventType === "turn.failed") {
       const errMsg = String(payload.message || payload.error || "ZCode session failed");
       const waiter = promptWaiters.get(nativeSid);
-      if (waiter) {
+      if (waiter && waiter.child === sourceChild) {
         promptWaiters.delete(nativeSid);
         clearTimeout(waiter.timer);
+        declineSessionPermissions(nativeSid);
         waiter.reject(new Error(errMsg));
       }
     }
@@ -805,7 +971,7 @@ function handleZcodeInbound(msg) {
     const status = msg.params?.patch?.status;
     if (status === "idle") {
       const waiter = promptWaiters.get(nativeSid);
-      if (waiter) {
+      if (waiter && waiter.child === sourceChild) {
         promptWaiters.delete(nativeSid);
         clearTimeout(waiter.timer);
         waiter.resolve({ stopReason: "end_turn" });
@@ -850,13 +1016,31 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
-        const { script, error } = inspectZcodeAppServerScript();
-        const dbPath = discoverZcodeDatabase();
+        const { script, error: scriptError } = inspectZcodeAppServerScript();
+        if (!script) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error: scriptError,
+          });
+          break;
+        }
+        const { binary: nodeBin, error: nodeError } = inspectNodeExecutable();
+        if (!nodeBin) {
+          sendResult(id, {
+            available: false,
+            binary_path: null,
+            version: null,
+            error: nodeError,
+          });
+          break;
+        }
         sendResult(id, {
-          available: Boolean(script),
-          binary_path: script || dbPath || null,
-          version: script ? "app-server" : null,
-          error: script ? null : error,
+          available: true,
+          binary_path: script,
+          version: "app-server",
+          error: null,
         });
         break;
       }
@@ -928,7 +1112,12 @@ async function handleRequest(msg) {
         const promptTimeoutMs = resolveTimeoutMs("ZCODE_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_TIMEOUT_MS);
         const turnPromise = new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
+            if (!promptWaiters.has(nativeId)) return;
             promptWaiters.delete(nativeId);
+            declineSessionPermissions(nativeId);
+            if (zcodeChild === child) {
+              sendZcodeStopIfRunning(nativeId, child);
+            }
             reject(
               new Error(
                 `ZCode prompt timed out after ${formatDuration(promptTimeoutMs)}. Check whether ZCode is waiting for input or sign-in, then try again.`,
@@ -977,26 +1166,45 @@ if (isMain) {
       return;
     }
     if (msg.id !== undefined && msg.method === undefined) {
-      const childReqId = hostPendingPermissions.get(String(msg.id));
-      if (childReqId !== undefined) {
+      const pendingPerm = hostPendingPermissions.get(String(msg.id));
+      if (pendingPerm !== undefined) {
         hostPendingPermissions.delete(String(msg.id));
         const outcome = msg.result?.outcome || {};
         const optId = String(outcome.optionId || "");
         const allow =
-          outcome.outcome === "selected" && !optId.startsWith("reject");
-        zcodeRespond(childReqId, { decision: allow ? "accept" : "decline" });
+          !msg.error && outcome.outcome === "selected" && !optId.startsWith("reject");
+        zcodeRespond(pendingPerm.childReqId, { decision: allow ? "accept" : "decline" }, pendingPerm.child);
       }
       return;
     }
     if (msg.method === "session/cancel") {
-      const nativeId = toNativeId(String(msg.params?.sessionId || ""));
+      const hasId = msg.id !== undefined;
+      const rawSessionId = msg.params?.sessionId;
+      if (typeof rawSessionId !== "string" || !rawSessionId.trim()) {
+        if (hasId) {
+          sendError(msg.id, -32602, "Invalid params: sessionId must be a non-empty string.");
+        }
+        return;
+      }
+      const nativeId = toNativeId(rawSessionId.trim());
+      if (!nativeId) {
+        if (hasId) {
+          sendError(msg.id, -32602, "Invalid params: sessionId must be a non-empty string.");
+        }
+        return;
+      }
       const waiter = promptWaiters.get(nativeId);
+      const hadActiveTurn = Boolean(waiter);
       if (waiter) {
         promptWaiters.delete(nativeId);
         clearTimeout(waiter.timer);
         waiter.resolve({ stopReason: "cancelled" });
       }
-      zcodeRequest("session/stop", { sessionId: nativeId }).catch(() => {});
+      declineSessionPermissions(nativeId);
+      sendZcodeStopIfRunning(nativeId);
+      if (hasId) {
+        sendResult(msg.id, { cancelled: hadActiveTurn });
+      }
       return;
     }
     if (msg.id !== undefined && msg.method) {
@@ -1005,13 +1213,14 @@ if (isMain) {
   });
 
   hostRl.on("close", () => {
-    if (zcodeChild && !zcodeChild.killed) {
-      try {
-        zcodeChild.kill();
-      } catch {
-        // ignore
-      }
-    }
-    process.exit(0);
+    void shutdownAdapter(0);
+  });
+
+  process.on("SIGTERM", () => {
+    void shutdownAdapter(0);
+  });
+
+  process.on("SIGINT", () => {
+    void shutdownAdapter(0);
   });
 }

@@ -208,6 +208,10 @@ try {
     ],
   );
   assert.equal(zInit.protocolVersion, "1.0");
+  const zcodeManifest = JSON.parse(
+    fs.readFileSync(path.join(rootDir, "plugins/zcode/plugin.json"), "utf8"),
+  );
+  assert.equal(zInit.agentInfo?.version, zcodeManifest.version);
   assert.equal(typeof zProbe.available, "boolean");
   assert.equal(zDisc.sessions.length, 3);
   assert.deepEqual(
@@ -240,6 +244,407 @@ try {
   assert.ok(!zEntry?.aliases?.includes("opencode"), "zcode must no longer claim opencode alias");
   assert.ok(zEntry?.aliases?.includes("z_code"));
   console.log("PASS: zcode ACP plugin fixture test");
+
+  // 1b. ZCode protocol, probe, permission cleanup, timeout recovery, and child reaping tests
+  {
+    const zcodePluginDir = path.join(rootDir, "plugins/zcode");
+    const zcodeHardeningDir = path.join(tmpHome, "zcode-hardening");
+    fs.mkdirSync(zcodeHardeningDir, { recursive: true });
+    const fakeZcodeScript = path.join(zcodeHardeningDir, "fake-zcode.cjs");
+    fs.writeFileSync(
+      fakeZcodeScript,
+      `const fs = require("node:fs");
+const readline = require("node:readline");
+
+const logFile = process.env.FAKE_ZCODE_LOG || "";
+const pidFile = process.env.FAKE_ZCODE_PID_FILE || "";
+const spawnCountFile = process.env.FAKE_ZCODE_SPAWN_COUNT_FILE || "";
+const ignoreSigterm = process.env.FAKE_ZCODE_IGNORE_SIGTERM === "1";
+const hangFirstCreate = process.env.FAKE_ZCODE_HANG_FIRST_CREATE === "1";
+
+if (ignoreSigterm) {
+  process.on("SIGTERM", () => {});
+}
+
+let spawnIndex = 1;
+if (spawnCountFile) {
+  try {
+    spawnIndex = Number(fs.readFileSync(spawnCountFile, "utf8").trim() || "0") + 1;
+  } catch {
+    spawnIndex = 1;
+  }
+  fs.writeFileSync(spawnCountFile, String(spawnIndex));
+}
+if (pidFile) {
+  fs.appendFileSync(pidFile, String(process.pid) + "\\n");
+}
+
+function logEvent(evt) {
+  if (!logFile) return;
+  fs.appendFileSync(logFile, JSON.stringify({ pid: process.pid, spawnIndex, ...evt }) + "\\n");
+}
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+
+logEvent({ type: "spawn" });
+
+let sessionCounter = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return;
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+  if (msg.method === undefined && msg.id !== undefined) {
+    logEvent({ type: "response", id: msg.id, result: msg.result });
+    return;
+  }
+  logEvent({ type: "request", method: msg.method, id: msg.id, params: msg.params });
+  if (msg.method === "session/create") {
+    if (hangFirstCreate && spawnIndex === 1) {
+      return;
+    }
+    sessionCounter += 1;
+    send({
+      id: msg.id,
+      result: {
+        session: {
+          sessionId: "fake_sess_" + spawnIndex + "_" + sessionCounter,
+          workspace: msg.params?.workspace || {},
+        },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/resume" || msg.method === "session/subscribe" || msg.method === "workspace/updateProviderRegistry") {
+    send({ id: msg.id, result: { ok: true } });
+    return;
+  }
+  if (msg.method === "session/send") {
+    const sid = msg.params?.sessionId || "";
+    const content = String(msg.params?.content || "");
+    send({ id: msg.id, result: { ok: true } });
+    if (content === "WAIT_PERMISSION") {
+      send({
+        id: "perm_cancel_1",
+        method: "interaction/requestPermission",
+        params: { sessionId: sid, toolName: "bash", reason: "Run command", input: { command: "echo hi" } },
+      });
+      return;
+    }
+    if (content === "TIMEOUT_WITH_PERM") {
+      send({
+        id: "perm_timeout_1",
+        method: "interaction/requestPermission",
+        params: { sessionId: sid, toolName: "bash", reason: "Slow command", input: { command: "sleep 10" } },
+      });
+      return;
+    }
+    send({
+      method: "session/event",
+      params: { sessionId: sid, type: "model.streaming", payload: { delta: "ok:" + content } },
+    });
+    send({
+      method: "session/event",
+      params: { sessionId: sid, type: "turn.completed", payload: {} },
+    });
+    return;
+  }
+  if (msg.method === "session/stop") {
+    const sid = msg.params?.sessionId || "";
+    send({ id: msg.id, result: { stopped: true } });
+    setTimeout(() => {
+      send({
+        method: "session/event",
+        params: { sessionId: sid, type: "model.streaming", payload: { delta: "late-after-stop-delta" } },
+      });
+      send({
+        method: "session/event",
+        params: {
+          sessionId: sid,
+          type: "tool.started",
+          payload: { toolCallId: "late-tool-1", toolName: "late-tool" },
+        },
+      });
+    }, 30);
+    return;
+  }
+  send({ id: msg.id, result: {} });
+});
+`,
+    );
+
+    const readJsonl = (filePath) =>
+      fs.existsSync(filePath)
+        ? fs
+            .readFileSync(filePath, "utf8")
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+        : [];
+
+    const waitForPidGone = async (pid, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+        } catch (err) {
+          if (err && err.code === "ESRCH") return true;
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      return false;
+    };
+
+    // Probe: valid script + healthy node -> available: true
+    const [zProbeOk] = await callAdapter(
+      zcodePluginDir,
+      { HOME: tmpHome, USERPROFILE: tmpHome, ZCODE_DB: dbPath, ZCODE_APP_SERVER_PATH: fakeZcodeScript },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(zProbeOk.available, true);
+    assert.equal(zProbeOk.binary_path, fakeZcodeScript);
+    assert.equal(zProbeOk.version, "app-server");
+    assert.equal(zProbeOk.error, null);
+
+    // Probe: missing script -> binary_path: null even when ZCODE_DB exists
+    const [zProbeNoScript] = await callAdapter(
+      zcodePluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        ZCODE_DB: dbPath,
+        ZCODE_APP_SERVER_PATH: path.join(zcodeHardeningDir, "does-not-exist.cjs"),
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(zProbeNoScript.available, false);
+    assert.equal(zProbeNoScript.binary_path, null);
+    assert.equal(zProbeNoScript.version, null);
+    assert.ok(zProbeNoScript.error.includes("ZCODE_APP_SERVER_PATH"));
+
+    // Probe: non-executable NODE_BINARY on POSIX -> available: false, binary_path: null, EACCES/permission denied
+    if (process.platform !== "win32") {
+      const nonExecNode = path.join(zcodeHardeningDir, "non-exec-node");
+      fs.writeFileSync(nonExecNode, "#!/bin/sh\nexit 0\n");
+      fs.chmodSync(nonExecNode, 0o644);
+      const [zProbeNonExecNode] = await callAdapter(
+        zcodePluginDir,
+        {
+          HOME: tmpHome,
+          USERPROFILE: tmpHome,
+          ZCODE_DB: dbPath,
+          ZCODE_APP_SERVER_PATH: fakeZcodeScript,
+          NODE_BINARY: nonExecNode,
+        },
+        [["agenthub/probe", {}]],
+      );
+      assert.equal(zProbeNonExecNode.available, false);
+      assert.equal(zProbeNonExecNode.binary_path, null);
+      assert.equal(zProbeNonExecNode.version, null);
+      assert.ok(zProbeNonExecNode.error.includes("NODE_BINARY"));
+      assert.match(zProbeNonExecNode.error, /EACCES|permission denied/i);
+    }
+
+    // session/cancel validation (-32602), zero spawn on idle cancel, notification silence, and fail-closed permission decline
+    const cancelLogFile = path.join(zcodeHardeningDir, "cancel-events.jsonl");
+    const cancelRawMessages = [];
+    const cancelSession = startAdapterSession(
+      zcodePluginDir,
+      {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        ZCODE_DB: dbPath,
+        ZCODE_APP_SERVER_PATH: fakeZcodeScript,
+        FAKE_ZCODE_LOG: cancelLogFile,
+      },
+      { onRawMessage: (m) => cancelRawMessages.push(m) },
+    );
+    try {
+      const missingSidCancel = await cancelSession.rpcRaw("session/cancel", {});
+      assert.equal(missingSidCancel.error?.code, -32602);
+      const nonStringSidCancel = await cancelSession.rpcRaw("session/cancel", { sessionId: 12345 });
+      assert.equal(nonStringSidCancel.error?.code, -32602);
+
+      const idleCancel = await cancelSession.rpcRaw("session/cancel", { sessionId: "zcode_idle_sess" });
+      assert.deepEqual(idleCancel.result, { cancelled: false });
+      assert.equal(fs.existsSync(cancelLogFile), false, "Idle session/cancel must not spawn zcode.cjs");
+
+      // Notification without id must not emit a response or spawn a child
+      const countBeforeNotify = cancelRawMessages.length;
+      cancelSession.notify("session/cancel", { sessionId: "zcode_idle_notify" });
+      const initAfterNotify = await cancelSession.rpcRaw("initialize", { protocolVersion: "1.0" });
+      assert.equal(initAfterNotify.result?.agentInfo?.version, zcodeManifest.version);
+      assert.equal(
+        cancelRawMessages.length,
+        countBeforeNotify + 1,
+        "Notification-only session/cancel must not emit any JSON-RPC response",
+      );
+      assert.equal(fs.existsSync(cancelLogFile), false, "Idle notification cancel must not spawn zcode.cjs");
+
+      // Active turn with pending permission -> cancel declines permission, sends session/stop, suppresses late chunks
+      const created = await cancelSession.rpc("session/new", { cwd: tmpHome });
+      assert.ok(created.sessionId.startsWith("zcode_fake_sess_"));
+      const promptPromise = cancelSession.rpc("session/prompt", {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "WAIT_PERMISSION" }],
+      });
+      const permReq = await cancelSession.waitForRequest(
+        (m) => m.method === "session/request_permission",
+        3000,
+      );
+      assert.equal(permReq.params?.sessionId, created.sessionId);
+
+      const cancelActive = await cancelSession.rpc("session/cancel", { sessionId: created.sessionId });
+      assert.deepEqual(cancelActive, { cancelled: true });
+      const promptOutcome = await promptPromise;
+      assert.deepEqual(promptOutcome, { stopReason: "cancelled" });
+
+      // Give fake child time to process decline, session/stop, and emit late chunks
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const cancelEvents = readJsonl(cancelLogFile);
+      assert.ok(
+        cancelEvents.some(
+          (e) => e.type === "response" && e.id === "perm_cancel_1" && e.result?.decision === "decline",
+        ),
+        "session/cancel must fail-closed decline pending session permissions",
+      );
+      assert.ok(
+        cancelEvents.some((e) => e.type === "request" && e.method === "session/stop"),
+        "session/cancel must send session/stop to running child",
+      );
+      assert.doesNotMatch(
+        JSON.stringify(cancelSession.notifications),
+        /late-after-stop-delta|late-tool/,
+        "Late session/event updates after cancel must be suppressed",
+      );
+    } finally {
+      await cancelSession.closeGracefully(2000);
+    }
+
+    // Prompt timeout: declines pending permissions, sends session/stop, suppresses late session/event updates
+    const promptTimeoutLogFile = path.join(zcodeHardeningDir, "prompt-timeout.jsonl");
+    const promptTimeoutSession = startAdapterSession(zcodePluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      ZCODE_DB: dbPath,
+      ZCODE_APP_SERVER_PATH: fakeZcodeScript,
+      ZCODE_PROMPT_TIMEOUT_MS: "220",
+      FAKE_ZCODE_LOG: promptTimeoutLogFile,
+    });
+    try {
+      const created = await promptTimeoutSession.rpc("session/new", { cwd: tmpHome });
+      const timedOutResp = await promptTimeoutSession.rpcRaw("session/prompt", {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "TIMEOUT_WITH_PERM" }],
+      });
+      assert.equal(timedOutResp.error?.code, -32000);
+      assert.match(timedOutResp.error?.message || "", /timed out/i);
+
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const timeoutEvents = readJsonl(promptTimeoutLogFile);
+      assert.ok(
+        timeoutEvents.some(
+          (e) => e.type === "response" && e.id === "perm_timeout_1" && e.result?.decision === "decline",
+        ),
+        "session/prompt timeout must decline pending session permissions",
+      );
+      assert.ok(
+        timeoutEvents.some((e) => e.type === "request" && e.method === "session/stop"),
+        "session/prompt timeout must send session/stop to running child",
+      );
+      assert.doesNotMatch(
+        JSON.stringify(promptTimeoutSession.notifications),
+        /late-after-stop-delta|late-tool/,
+        "Late session/event updates after prompt timeout must be suppressed",
+      );
+    } finally {
+      await promptTimeoutSession.closeGracefully(2000);
+    }
+
+    // Control timeout recovery: wedged child is terminated and subsequent session/new spawns a fresh process
+    const controlTimeoutPidFile = path.join(zcodeHardeningDir, "control-timeout.pids");
+    const controlTimeoutSpawnFile = path.join(zcodeHardeningDir, "control-timeout.spawns");
+    const controlTimeoutSession = startAdapterSession(zcodePluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      ZCODE_DB: dbPath,
+      ZCODE_APP_SERVER_PATH: fakeZcodeScript,
+      ZCODE_REQUEST_TIMEOUT_MS: "200",
+      ZCODE_SHUTDOWN_GRACE_MS: "120",
+      FAKE_ZCODE_IGNORE_SIGTERM: "1",
+      FAKE_ZCODE_HANG_FIRST_CREATE: "1",
+      FAKE_ZCODE_PID_FILE: controlTimeoutPidFile,
+      FAKE_ZCODE_SPAWN_COUNT_FILE: controlTimeoutSpawnFile,
+    });
+    try {
+      const firstNew = await controlTimeoutSession.rpcRaw("session/new", { cwd: tmpHome });
+      assert.equal(firstNew.error?.code, -32000);
+      assert.match(firstNew.error?.message || "", /timed out/i);
+
+      const secondNew = await controlTimeoutSession.rpc("session/new", { cwd: tmpHome });
+      assert.ok(secondNew.sessionId.startsWith("zcode_fake_sess_2_"));
+
+      const pids = fs
+        .readFileSync(controlTimeoutPidFile, "utf8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map(Number);
+      assert.equal(pids.length, 2);
+      assert.notEqual(pids[0], pids[1]);
+      if (process.platform !== "win32") {
+        assert.equal(
+          await waitForPidGone(pids[0], 3000),
+          true,
+          "Wedged zcode child after control timeout must be reaped",
+        );
+      }
+    } finally {
+      await controlTimeoutSession.closeGracefully(2000);
+    }
+
+    // Host stdin EOF reaping of a SIGTERM-ignoring child via SIGKILL escalation
+    const eofPidFile = path.join(zcodeHardeningDir, "eof-reap.pids");
+    const eofSession = startAdapterSession(zcodePluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      ZCODE_DB: dbPath,
+      ZCODE_APP_SERVER_PATH: fakeZcodeScript,
+      ZCODE_SHUTDOWN_GRACE_MS: "120",
+      FAKE_ZCODE_IGNORE_SIGTERM: "1",
+      FAKE_ZCODE_PID_FILE: eofPidFile,
+    });
+    try {
+      const created = await eofSession.rpc("session/new", { cwd: tmpHome });
+      assert.ok(created.sessionId.startsWith("zcode_fake_sess_"));
+      const exitCode = await eofSession.closeGracefully(3000);
+      assert.equal(exitCode, 0);
+      const pids = fs
+        .readFileSync(eofPidFile, "utf8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map(Number);
+      assert.equal(pids.length, 1);
+      if (process.platform !== "win32") {
+        assert.equal(
+          await waitForPidGone(pids[0], 3000),
+          true,
+          "SIGTERM-ignoring zcode child must be reaped on host stdin EOF",
+        );
+      }
+    } finally {
+      eofSession.close();
+    }
+
+    console.log("PASS: zcode protocol, probe, timeout recovery, and child reaping tests");
+  }
 
   // 2. Grok Build synthetic fixture
   const grokSessDir = path.join(tmpHome, ".grok", "sessions", "grp1", "s_grok_1");
@@ -7955,6 +8360,7 @@ rl.on("line", async (line) => {
     [["agenthub/probe", {}]],
   );
   assert.equal(zcodeProbeMissing.available, false);
+  assert.equal(zcodeProbeMissing.binary_path, null);
   assert.equal(zcodeProbeMissing.version, null);
   assert.ok(zcodeProbeMissing.error.includes("ZCODE_APP_SERVER_PATH"));
   assert.ok(zcodeProbeMissing.error.includes(missingZcodePath));
