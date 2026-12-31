@@ -210,8 +210,8 @@ process.stdout.write(lines.join("\\n") + "\\n");
   assert.equal(rSessCancel.error?.code, -32601);
   assert.equal(rModels.error?.code, -32601);
 
-  // 4b. Empty allowlist, unselected path, traversal, symlink escape, and remote URL rejection
-  const [rEmptyDisc, rEmptyHist] = await callAdapterRaw(
+  // 4b. Empty allowlist, unselected path, relative path, traversal, symlink escape, and remote URL rejection
+  const [rEmptyProbe, rEmptyDisc, rEmptyHist] = await callAdapterRaw(
     repomixPluginDir,
     {
       HOME: tmpHome,
@@ -221,15 +221,130 @@ process.stdout.write(lines.join("\\n") + "\\n");
       MOCK_REPOMIX_LOG: mockRepomixLog,
     },
     [
+      ["agenthub/probe", {}],
       ["agenthub/discover", {}],
       ["agenthub/history", { cwd: repomixRepoA }],
     ],
   );
+  assert.equal(rEmptyProbe.result?.available, true);
+  assert.equal(rEmptyProbe.result?.binary_path, mockRepomixBin);
+  assert.equal(rEmptyProbe.result?.error, null);
+  assert.equal(rEmptyProbe.result?.allowlist?.status, "unconfigured");
+  assert.equal(rEmptyProbe.result?.allowlist?.source, "none");
+  assert.equal(rEmptyProbe.result?.allowlist?.configured_count, 0);
+  assert.equal(rEmptyProbe.result?.allowlist?.parse_error, null);
+  assert.deepEqual(rEmptyProbe.result?.allowlist?.rejected_entries, []);
+  assert.match(rEmptyProbe.result?.allowlist?.setup_hint || "", /REPOMIX_ALLOWED_DIRS/);
+  assert.match(rEmptyProbe.result?.allowlist?.setup_hint || "", /~\/\.agenthub\/repomix-dirs\.json/);
   assert.deepEqual(rEmptyDisc.result?.sessions, []);
+  assert.deepEqual(rEmptyDisc.result?.allowlist, rEmptyProbe.result?.allowlist);
   assert.equal(rEmptyHist.error?.code, -32602);
+  assert.ok(
+    (rEmptyHist.error?.message || "").includes(rEmptyProbe.result.allowlist.setup_hint),
+    "agenthub/history empty-allowlist error must reuse the same setup_hint",
+  );
+
+  // 4b-ii. Malformed JSON (file & env) and rejected entry diagnostics with strict path parity & secret redaction
+  const malformedFile = path.join(tmpHome, "malformed-repomix-dirs.json");
+  const malformedSecretCanary = "ghp_malformedAllowlistSecret1234567890";
+  const malformedPayload = `{"allowed_dirs": ["${malformedSecretCanary}"`;
+  fs.writeFileSync(malformedFile, malformedPayload, "utf8");
+  const [rBadFileProbe, rBadFileDisc] = await callAdapter(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWLIST_FILE: malformedFile,
+      MOCK_REPOMIX_LOG: mockRepomixLog,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(rBadFileProbe.available, true);
+  assert.equal(rBadFileProbe.allowlist?.status, "invalid");
+  assert.equal(rBadFileProbe.allowlist?.source, "file");
+  assert.equal(rBadFileProbe.allowlist?.configured_count, 0);
+  assert.match(rBadFileProbe.allowlist?.parse_error || "", /Malformed JSON/i);
+  assert.deepEqual(rBadFileDisc.sessions, []);
+  assert.deepEqual(rBadFileDisc.allowlist, rBadFileProbe.allowlist);
+  assert.ok(!JSON.stringify([rBadFileProbe, rBadFileDisc]).includes(malformedSecretCanary));
+  assert.ok(!JSON.stringify([rBadFileProbe, rBadFileDisc]).includes(malformedPayload));
+
+  const [rBadEnvProbe, rBadEnvDisc] = await callAdapter(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWED_DIRS: `["${malformedSecretCanary}"`,
+      MOCK_REPOMIX_LOG: mockRepomixLog,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(rBadEnvProbe.available, true);
+  assert.equal(rBadEnvProbe.allowlist?.status, "invalid");
+  assert.equal(rBadEnvProbe.allowlist?.source, "env");
+  assert.match(rBadEnvProbe.allowlist?.parse_error || "", /Malformed JSON/i);
+  assert.deepEqual(rBadEnvDisc.sessions, []);
+  assert.ok(!JSON.stringify([rBadEnvProbe, rBadEnvDisc]).includes(malformedSecretCanary));
+
+  const regularFilePath = path.join(repomixWorkspaceRoot, "not-a-directory.txt");
+  fs.writeFileSync(regularFilePath, "hello\n", "utf8");
+  const missingSecretPath = path.join(repomixWorkspaceRoot, `missing-${malformedSecretCanary}`);
+  const invalidOnlyFile = path.join(tmpHome, "invalid-only-repomix-dirs.json");
+  fs.writeFileSync(
+    invalidOnlyFile,
+    JSON.stringify({
+      allowed_dirs: [
+        "./repo-alpha",
+        missingSecretPath,
+        regularFilePath,
+        ...(repomixSymlinkCreated ? [symlinkOutside] : []),
+      ],
+    }),
+    "utf8",
+  );
+  const [rInvalidOnlyProbe, rInvalidOnlyDisc] = await callAdapter(
+    repomixPluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      REPOMIX_BINARY: mockRepomixBin,
+      REPOMIX_ALLOWLIST_FILE: invalidOnlyFile,
+      MOCK_REPOMIX_LOG: mockRepomixLog,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(rInvalidOnlyProbe.available, true);
+  assert.equal(rInvalidOnlyProbe.allowlist?.status, "invalid");
+  assert.equal(rInvalidOnlyProbe.allowlist?.source, "file");
+  assert.equal(rInvalidOnlyProbe.allowlist?.configured_count, 0);
+  assert.equal(rInvalidOnlyProbe.allowlist?.parse_error, null);
+  assert.deepEqual(rInvalidOnlyDisc.sessions, []);
+  assert.deepEqual(rInvalidOnlyDisc.allowlist, rInvalidOnlyProbe.allowlist);
+  const invalidReasons = rInvalidOnlyProbe.allowlist.rejected_entries.map((r) => r.reason);
+  assert.ok(invalidReasons.includes("relative_path"));
+  assert.ok(invalidReasons.includes("missing_path"));
+  assert.ok(invalidReasons.includes("not_a_directory"));
+  if (repomixSymlinkCreated) {
+    assert.ok(invalidReasons.includes("symlink"));
+  }
+  assert.ok(!JSON.stringify([rInvalidOnlyProbe, rInvalidOnlyDisc]).includes(malformedSecretCanary));
+  assert.equal(fs.existsSync(mockRepomixLog), false, "Mock repomix CLI must never be spawned during allowlist diagnostics");
 
   const repomixSecReqs = [
     ["agenthub/history", { cwd: outsideRepo }],
+    ["agenthub/history", { cwd: "./repo-alpha" }],
+    ["agenthub/history", { cwd: "repo-alpha" }],
     ["agenthub/history", { cwd: path.join(repomixRepoA, "..", "outside-secret-repo") }],
     ["agenthub/history", { sessionId: "repomix_../../../outside-secret-repo" }],
     ["agenthub/history", { cwd: "https://github.com/yamadashy/repomix" }],
@@ -246,7 +361,13 @@ process.stdout.write(lines.join("\\n") + "\\n");
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       REPOMIX_BINARY: mockRepomixBin,
-      REPOMIX_ALLOWED_DIRS: [repomixRepoA, "https://github.com/yamadashy/repomix", "--remote"].join(path.delimiter),
+      REPOMIX_ALLOWED_DIRS: [
+        repomixRepoA,
+        "./relative-ignored",
+        "https://github.com/yamadashy/repomix",
+        "--remote",
+        ...(repomixSymlinkCreated ? [symlinkOutside] : []),
+      ].join(path.delimiter),
       MOCK_REPOMIX_LOG: mockRepomixLog,
     },
     repomixSecReqs,
@@ -453,6 +574,12 @@ process.stdout.write(lines.join("\\n") + "\\n");
   );
   assert.equal(rProbeOk.available, true);
   assert.equal(rProbeOk.version, "1.19.0");
+  assert.equal(rProbeOk.allowlist?.status, "configured");
+  assert.equal(rProbeOk.allowlist?.source, "file");
+  assert.equal(rProbeOk.allowlist?.configured_count, 2);
+  assert.equal(rProbeOk.allowlist?.parse_error, null);
+  assert.deepEqual(rProbeOk.allowlist?.rejected_entries, []);
+  assert.deepEqual(rDiscRound1.allowlist, rProbeOk.allowlist);
   assert.equal(rDiscRound1.sessions.length, 2);
   assert.ok(rDiscRound1.sessions.every((s) => s.id.startsWith("repomix_") && s.resumable === false));
   assert.equal(fs.existsSync(mockRepomixLog), false, "agenthub/discover must not eagerly spawn repomix");

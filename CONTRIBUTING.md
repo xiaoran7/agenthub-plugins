@@ -104,13 +104,24 @@ Only set a capability flag to `true` in `plugin.json` (and `initialize`) when yo
 | Capability | Triggered RPC Method(s) | Request Params | Expected Result | Notes |
 | --- | --- | --- | --- | --- |
 | *(always)* | `initialize` | `{ protocolVersion }` | `{ protocolVersion, agentInfo, agentCapabilities, capabilities }` | Must return a non-empty string or positive integer `protocolVersion` and matching `capabilities`. |
-| `launch` or `discover` | `agenthub/probe` | `{}` | `{ available: boolean, binary_path: string \| null, version: string \| null, error: string \| null }` | Runner calls `agenthub/probe` whenever `discover \|\| launch` is `true`. Return `available: false` and an actionable `error` when the CLI is missing. |
+| `launch` or `discover` | `agenthub/probe` | `{}` | `{ available: boolean, binary_path: string \| null, version: string \| null, error: string \| null, allowlist?: { ... } }` | Runner calls `agenthub/probe` whenever `discover \|\| launch` is `true`. Return `available: false` and an actionable `error` when the CLI is missing. Directory-scoped `tool` plugins may include an additive `allowlist` diagnostic object while keeping CLI readiness fields unchanged. |
 | `launch` | `session/new`, `session/prompt`, `session/cancel` | `session/new`: `{ cwd, mcpServers, _meta? }`<br>`session/prompt`: `{ sessionId, prompt, _meta? }`<br>`session/cancel`: `{ sessionId }` | `session/new`: `{ sessionId }`<br>`session/prompt`: `{ stopReason: "end_turn" \| "cancelled" }` | `session/prompt` streams `session/update` notifications. `session/cancel` is sent as a notification and resolves the in-flight prompt with `stopReason: "cancelled"`. |
 | `resume` | `session/load` | `{ sessionId, cwd, mcpServers }` | `{ sessionId, cwd }` | Validate `sessionId` strictly and return JSON-RPC `-32602` on invalid IDs or path traversal attempts. |
-| `discover` | `agenthub/discover` | `{}` | `{ sessions: [{ id, cwd, title?, model?, last_activity_at_ms?, resumable?, status? }] }` | Session IDs should use the plugin's `session_prefix`. |
+| `discover` | `agenthub/discover` | `{}` | `{ sessions: [{ id, cwd, title?, model?, last_activity_at_ms?, resumable?, status? }], allowlist?: { ... } }` | Session IDs should use the plugin's `session_prefix`. Directory-scoped `tool` plugins may include an additive `allowlist` diagnostic object alongside `sessions` without spawning the target CLI. |
 | `models` | `agenthub/models` | `{}` | `{ models: [{ id, name?, display_name? }] }` | Runner deduplicates models by lowercase `id`. |
 | `history` | `agenthub/history` | `{ sessionId, cwd? }` | `{ items: [...] }` | Return `{ items: [] }` for unknown or invalid session IDs without leaking files outside session storage. |
 | `approvals` | `session/request_permission` | Bidirectional JSON-RPC request from adapter to runner | Permission decision object from runner | Set `approvals: false` unless your adapter actively bridges interactive tool approvals. |
+
+### Optional Allowlist Diagnostics (`tool` Plugins)
+
+Directory-scoped read-only `tool` plugins (such as `scc`, `shellcheck`, `gitleaks`, and `repomix`) may include an additive `allowlist` diagnostic object in both `agenthub/probe` and `agenthub/discover` results:
+
+- `status`: `"configured"`, `"unconfigured"`, or `"invalid"`.
+- `source`: `"env"`, `"file"`, or `"none"`.
+- `configured_count`: number of valid canonical allowlisted directories.
+- `parse_error`: sanitized parse or structure error string when the allowlist source cannot be parsed, or `null` (never echo raw file contents, raw malformed JSON payloads, or secrets).
+- `rejected_entries`: bounded array of sanitized skipped entries (`{ entry, reason, message }`) with machine-readable reason codes (`invalid_entry`, `empty_path`, `remote_or_flag`, `path_traversal`, `relative_path`, `missing_path`, `symlink`, `not_a_directory`, `unreadable_path`).
+- `setup_hint`: plain-language setup instruction naming the plugin's environment variable and `~/.agenthub/<tool>-dirs.json`, reused across `agenthub/probe`, `agenthub/discover`, and `agenthub/history` errors.
 
 ### Standard JSON-RPC Error Codes
 

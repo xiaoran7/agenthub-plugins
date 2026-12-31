@@ -23,9 +23,10 @@ import {
   formatRepomixExitError,
   formatRepomixSpawnError,
   classifyRepomixProbeSpawnError,
-  discoverEntries,
+  inspectAllowlist,
+  discoverWithDiagnostics,
 } from "./support.mjs";
-export { DEFAULT_TOP_FILES_LEN, DEFAULT_SENSITIVE_IGNORE_PATTERNS, FORBIDDEN_CLI_FLAGS, LEGACY_REPOPACK_FILES, resolveSpawnSpec, discoverRepomixBinary, redactSecrets, loadAllowlistedDirectories, detectLegacyRepopackFiles, buildIsolatedRepomixConfig, buildRepomixArgs, stripAnsi, sanitizeTempPaths, parseTotalTokens, evaluateTokenBudget, classifyRepomixExitDiagnostics, formatRepomixExitError } from "./support.mjs";
+export { ALLOWLIST_SETUP_HINT, DEFAULT_TOP_FILES_LEN, DEFAULT_SENSITIVE_IGNORE_PATTERNS, FORBIDDEN_CLI_FLAGS, LEGACY_REPOPACK_FILES, resolveSpawnSpec, discoverRepomixBinary, redactSecrets, inspectAllowlist, loadAllowlistedDirectories, discoverEntries, discoverWithDiagnostics, detectLegacyRepopackFiles, buildIsolatedRepomixConfig, buildRepomixArgs, stripAnsi, sanitizeTempPaths, parseTotalTokens, evaluateTokenBudget, classifyRepomixExitDiagnostics, formatRepomixExitError } from "./support.mjs";
 
 
 const PLUGIN_NAME = "agenthub-repomix-tool";
@@ -288,6 +289,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/probe": {
+        const allowlist = inspectAllowlist().diagnostic;
         const binary = discoverRepomixBinary();
         if (!binary) {
           sendResult(id, {
@@ -295,6 +297,7 @@ async function handleRequest(msg) {
             binary_path: null,
             version: null,
             error: "repomix CLI not found in REPOMIX_BINARY, ~/.local/bin, or PATH. Install with: npm install -g repomix",
+            allowlist,
           });
           break;
         }
@@ -339,11 +342,12 @@ async function handleRequest(msg) {
           binary_path: binary,
           version,
           error: probeError,
+          allowlist,
         });
         break;
       }
       case "agenthub/discover": {
-        sendResult(id, { sessions: discoverEntries() });
+        sendResult(id, discoverWithDiagnostics());
         break;
       }
       case "agenthub/history": {

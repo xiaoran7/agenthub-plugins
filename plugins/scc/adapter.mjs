@@ -12,10 +12,11 @@ import {
   buildSccArgs,
   classifySccExitDiagnostics,
   classifySccProbeSpawnError,
-  discoverEntries,
   discoverSccBinary,
+  discoverWithDiagnostics,
   formatSccExitError,
   formatSccSpawnError,
+  inspectAllowlist,
   parseAndFormatSccOutput,
   parsePositiveInt,
   redactSecrets,
@@ -24,6 +25,7 @@ import {
 } from "./support.mjs";
 
 export {
+  ALLOWLIST_SETUP_HINT,
   DEFAULT_HOTSPOTS_LIMIT,
   DEFAULT_MAX_STDOUT_BYTES,
   DEFAULT_PROBE_TIMEOUT_MS,
@@ -36,7 +38,9 @@ export {
   directoryViewIds,
   discoverEntries,
   discoverSccBinary,
+  discoverWithDiagnostics,
   formatSccExitError,
+  inspectAllowlist,
   loadAllowlistedDirectories,
   parseAndFormatSccOutput,
   redactSecrets,
@@ -234,6 +238,7 @@ async function runHistoryScan(params) {
 }
 
 function handleProbe() {
+  const allowlist = inspectAllowlist().diagnostic;
   const binary = discoverSccBinary();
   if (!binary) {
     return {
@@ -241,6 +246,7 @@ function handleProbe() {
       binary_path: null,
       version: null,
       error: MISSING_CLI_GUIDANCE,
+      allowlist,
     };
   }
   let version = null;
@@ -284,6 +290,7 @@ function handleProbe() {
     binary_path: available ? binary : null,
     version,
     error: probeError ? redactSecrets(probeError) : null,
+    allowlist,
   };
 }
 
@@ -324,7 +331,7 @@ async function handleRequest(msg) {
         break;
       }
       case "agenthub/discover": {
-        sendResult(id, { sessions: discoverEntries() });
+        sendResult(id, discoverWithDiagnostics());
         break;
       }
       case "agenthub/history": {

@@ -374,7 +374,7 @@ process.exit(filtered.length > 0 ? 1 : 0);
   assert.equal(rCancelIdle.result?.cancelled, false);
 
   // 3. Allowlist, relative path, traversal, symlink, flag, and remote URL rejection (-32602, zero CLI spawns)
-  const [rEmptyDisc, rEmptyHist] = await callAdapterRaw(
+  const [rEmptyProbe, rEmptyDisc, rEmptyHist] = await callAdapterRaw(
     pluginDir,
     {
       HOME: tmpHome,
@@ -384,12 +384,125 @@ process.exit(filtered.length > 0 ? 1 : 0);
       MOCK_SHELLCHECK_LOG: mockLog,
     },
     [
+      ["agenthub/probe", {}],
       ["agenthub/discover", {}],
       ["agenthub/history", { cwd: scriptsRepo }],
     ],
   );
+  assert.equal(rEmptyProbe.result?.available, true);
+  assert.equal(rEmptyProbe.result?.binary_path, mockBin);
+  assert.equal(rEmptyProbe.result?.error, null);
+  assert.equal(rEmptyProbe.result?.allowlist?.status, "unconfigured");
+  assert.equal(rEmptyProbe.result?.allowlist?.source, "none");
+  assert.equal(rEmptyProbe.result?.allowlist?.configured_count, 0);
+  assert.equal(rEmptyProbe.result?.allowlist?.parse_error, null);
+  assert.deepEqual(rEmptyProbe.result?.allowlist?.rejected_entries, []);
+  assert.match(rEmptyProbe.result?.allowlist?.setup_hint || "", /SHELLCHECK_ALLOWED_DIRS/);
+  assert.match(rEmptyProbe.result?.allowlist?.setup_hint || "", /~\/\.agenthub\/shellcheck-dirs\.json/);
   assert.deepEqual(rEmptyDisc.result?.sessions, []);
+  assert.deepEqual(rEmptyDisc.result?.allowlist, rEmptyProbe.result?.allowlist);
   assert.equal(rEmptyHist.error?.code, -32602);
+  assert.ok(
+    (rEmptyHist.error?.message || "").includes(rEmptyProbe.result.allowlist.setup_hint),
+    "agenthub/history empty-allowlist error must reuse the same setup_hint",
+  );
+
+  // 3b. Malformed JSON (file & env) and rejected entry diagnostics with secret redaction (zero CLI spawns)
+  const malformedFile = path.join(tmpHome, "malformed-shellcheck-dirs.json");
+  const malformedSecretCanary = "ghp_malformedAllowlistSecret1234567890";
+  const malformedPayload = `{"allowed_dirs": ["${malformedSecretCanary}"`;
+  fs.writeFileSync(malformedFile, malformedPayload, "utf8");
+  const [rBadFileProbe, rBadFileDisc] = await callAdapter(
+    pluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      SHELLCHECK_BINARY: mockBin,
+      SHELLCHECK_ALLOWLIST_FILE: malformedFile,
+      MOCK_SHELLCHECK_LOG: mockLog,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(rBadFileProbe.available, true);
+  assert.equal(rBadFileProbe.allowlist?.status, "invalid");
+  assert.equal(rBadFileProbe.allowlist?.source, "file");
+  assert.equal(rBadFileProbe.allowlist?.configured_count, 0);
+  assert.match(rBadFileProbe.allowlist?.parse_error || "", /Malformed JSON/i);
+  assert.deepEqual(rBadFileDisc.sessions, []);
+  assert.deepEqual(rBadFileDisc.allowlist, rBadFileProbe.allowlist);
+  assert.ok(!JSON.stringify([rBadFileProbe, rBadFileDisc]).includes(malformedSecretCanary));
+  assert.ok(!JSON.stringify([rBadFileProbe, rBadFileDisc]).includes(malformedPayload));
+
+  const [rBadEnvProbe, rBadEnvDisc] = await callAdapter(
+    pluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      SHELLCHECK_BINARY: mockBin,
+      SHELLCHECK_ALLOWED_DIRS: `["${malformedSecretCanary}"`,
+      MOCK_SHELLCHECK_LOG: mockLog,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(rBadEnvProbe.available, true);
+  assert.equal(rBadEnvProbe.allowlist?.status, "invalid");
+  assert.equal(rBadEnvProbe.allowlist?.source, "env");
+  assert.match(rBadEnvProbe.allowlist?.parse_error || "", /Malformed JSON/i);
+  assert.deepEqual(rBadEnvDisc.sessions, []);
+  assert.ok(!JSON.stringify([rBadEnvProbe, rBadEnvDisc]).includes(malformedSecretCanary));
+
+  const regularFilePath = path.join(wsRoot, "not-a-directory.sh");
+  fs.writeFileSync(regularFilePath, "#!/usr/bin/env sh\necho hi\n", "utf8");
+  const missingSecretPath = path.join(wsRoot, `missing-${malformedSecretCanary}`);
+  const invalidOnlyFile = path.join(tmpHome, "invalid-only-shellcheck-dirs.json");
+  fs.writeFileSync(
+    invalidOnlyFile,
+    JSON.stringify({
+      allowed_dirs: [
+        "./relative-entry",
+        missingSecretPath,
+        regularFilePath,
+        ...(symlinkCreated ? [symlinkDir] : []),
+      ],
+    }),
+    "utf8",
+  );
+  const [rInvalidOnlyProbe, rInvalidOnlyDisc] = await callAdapter(
+    pluginDir,
+    {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      SHELLCHECK_BINARY: mockBin,
+      SHELLCHECK_ALLOWLIST_FILE: invalidOnlyFile,
+      MOCK_SHELLCHECK_LOG: mockLog,
+    },
+    [
+      ["agenthub/probe", {}],
+      ["agenthub/discover", {}],
+    ],
+  );
+  assert.equal(rInvalidOnlyProbe.available, true);
+  assert.equal(rInvalidOnlyProbe.allowlist?.status, "invalid");
+  assert.equal(rInvalidOnlyProbe.allowlist?.source, "file");
+  assert.equal(rInvalidOnlyProbe.allowlist?.configured_count, 0);
+  assert.equal(rInvalidOnlyProbe.allowlist?.parse_error, null);
+  assert.deepEqual(rInvalidOnlyDisc.sessions, []);
+  assert.deepEqual(rInvalidOnlyDisc.allowlist, rInvalidOnlyProbe.allowlist);
+  const invalidReasons = rInvalidOnlyProbe.allowlist.rejected_entries.map((r) => r.reason);
+  assert.ok(invalidReasons.includes("relative_path"));
+  assert.ok(invalidReasons.includes("missing_path"));
+  assert.ok(invalidReasons.includes("not_a_directory"));
+  if (symlinkCreated) {
+    assert.ok(invalidReasons.includes("symlink"));
+  }
+  assert.ok(!JSON.stringify([rInvalidOnlyProbe, rInvalidOnlyDisc]).includes(malformedSecretCanary));
+  assert.equal(fs.existsSync(mockLog), false, "Mock shellcheck CLI must never be spawned during allowlist diagnostics");
 
   const secReqs = [
     ["agenthub/history", { cwd: outsideRepo }],
@@ -457,6 +570,15 @@ process.exit(filtered.length > 0 ? 1 : 0);
   assert.equal(rProbeOk.binary_path, mockBin);
   assert.equal(rProbeOk.version, "0.12.0");
   assert.equal(rProbeOk.error, null);
+  assert.equal(rProbeOk.allowlist?.status, "configured");
+  assert.equal(rProbeOk.allowlist?.source, "file");
+  assert.equal(rProbeOk.allowlist?.configured_count, 2);
+  assert.equal(rProbeOk.allowlist?.parse_error, null);
+  assert.deepEqual(
+    rProbeOk.allowlist?.rejected_entries?.map((r) => r.reason),
+    ["relative_path", "remote_or_flag"],
+  );
+  assert.deepEqual(rDisc.allowlist, rProbeOk.allowlist);
 
   assert.equal(fs.existsSync(mockLog), false, "agenthub/discover must not spawn shellcheck");
   assert.equal(rDisc.sessions.length, 4, "Expected 2 views (all + warn) per allowlisted directory");

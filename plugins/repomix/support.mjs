@@ -4,6 +4,9 @@ import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_TOP_FILES_LEN = 10;
+export const ALLOWLIST_SETUP_HINT =
+  "Configure REPOMIX_ALLOWED_DIRS or ~/.agenthub/repomix-dirs.json with one or more canonical absolute directory paths.";
+const MAX_REJECTED_DIAGNOSTIC_ENTRIES = 20;
 
 export const DEFAULT_SENSITIVE_IGNORE_PATTERNS = Object.freeze([
   ".env*",
@@ -143,6 +146,7 @@ export function redactSecrets(input) {
     /\bAKIA[0-9A-Z]{16}\b/g,
     /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
     /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+    /\bglpat-[A-Za-z0-9_-]{16,}\b/g,
     /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b/gi,
     /(\b(?:api[_-]?key|secret|token|password|passwd|private[_-]?key)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
   ];
@@ -156,7 +160,7 @@ function isRemoteOrFlagInput(value) {
   if (typeof value !== "string") return true;
   const trimmed = value.trim();
   if (!trimmed || trimmed.includes("\0")) return true;
-  if (trimmed.startsWith("-")) return true;
+  if (trimmed.startsWith("-") || /^[\\/]{2}/.test(trimmed)) return true;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return true;
   if (/^git@[^:\s]+:/i.test(trimmed)) return true;
   if (/^--remote(?:\s|=|$)/i.test(trimmed)) return true;
@@ -167,6 +171,13 @@ function isRemoteOrFlagInput(value) {
 function hasPathTraversal(value) {
   if (typeof value !== "string") return true;
   return /(^|[\\/])\.\.([\\/]|$)/.test(value);
+}
+
+function isAbsoluteLocalPath(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return path.isAbsolute(trimmed);
 }
 
 function isContainedOrEqual(parentDir, targetPath) {
@@ -186,73 +197,209 @@ function directorySessionId(realPath) {
   return base ? `repomix_${base}_${hash}` : `repomix_${hash}`;
 }
 
+function sanitizeDiagnosticEntry(value) {
+  if (typeof value !== "string") return "(non-string)";
+  return redactSecrets(stripAnsi(value))
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+}
+
 function parseRawAllowlistEntries() {
   if (process.env.REPOMIX_ALLOWED_DIRS !== undefined) {
     const raw = process.env.REPOMIX_ALLOWED_DIRS.trim();
-    if (!raw) return [];
-    if (raw.startsWith("[")) {
+    if (!raw) {
+      return { source: "none", entries: [], parseError: null };
+    }
+    if (raw.startsWith("[") || raw.startsWith("{")) {
       try {
         const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed.filter((v) => typeof v === "string") : [];
+        if (Array.isArray(parsed)) {
+          return { source: "env", entries: parsed, parseError: null };
+        }
+        if (parsed && typeof parsed === "object") {
+          const list = parsed.allowed_dirs ?? parsed.dirs ?? parsed.directories;
+          if (Array.isArray(list)) {
+            return { source: "env", entries: list, parseError: null };
+          }
+        }
+        return {
+          source: "env",
+          entries: [],
+          parseError: "Invalid JSON structure in REPOMIX_ALLOWED_DIRS: expected a JSON array of absolute directory paths.",
+        };
       } catch {
-        return [];
+        return {
+          source: "env",
+          entries: [],
+          parseError: "Malformed JSON in REPOMIX_ALLOWED_DIRS: expected a JSON array of absolute directory paths.",
+        };
       }
     }
-    return raw
+    const entries = raw
       .split(path.delimiter)
       .map((item) => item.trim())
       .filter(Boolean);
+    return {
+      source: entries.length > 0 ? "env" : "none",
+      entries,
+      parseError: null,
+    };
   }
 
   const filePath = defaultAllowlistFile();
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (Array.isArray(parsed)) {
-      return parsed.filter((v) => typeof v === "string");
-    }
-    if (parsed && typeof parsed === "object") {
-      const list = parsed.allowed_dirs || parsed.dirs || parsed.directories;
-      if (Array.isArray(list)) {
-        return list.filter((v) => typeof v === "string");
-      }
-    }
-  } catch {
-    return [];
+  if (!fs.existsSync(filePath)) {
+    return { source: "none", entries: [], parseError: null };
   }
-  return [];
+  let rawText;
+  try {
+    rawText = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return {
+      source: "file",
+      entries: [],
+      parseError: "Unable to read allowlist file.",
+    };
+  }
+  if (!rawText.trim()) {
+    return {
+      source: "file",
+      entries: [],
+      parseError: "Allowlist file is empty: expected a JSON array or an object with an allowed_dirs array.",
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return {
+      source: "file",
+      entries: [],
+      parseError: "Malformed JSON in allowlist file: expected a JSON array or an object with an allowed_dirs array.",
+    };
+  }
+  if (Array.isArray(parsed)) {
+    return { source: "file", entries: parsed, parseError: null };
+  }
+  if (parsed && typeof parsed === "object") {
+    const list = parsed.allowed_dirs ?? parsed.dirs ?? parsed.directories;
+    if (Array.isArray(list)) {
+      return { source: "file", entries: list, parseError: null };
+    }
+  }
+  return {
+    source: "file",
+    entries: [],
+    parseError: "Invalid JSON structure in allowlist file: expected a JSON array or an object with an allowed_dirs array.",
+  };
 }
 
-export function loadAllowlistedDirectories() {
-  const rawEntries = parseRawAllowlistEntries();
+export function inspectAllowlist() {
+  const { source, entries: rawEntries, parseError } = parseRawAllowlistEntries();
   const seen = new Set();
-  const out = [];
+  const directories = [];
+  const rejectedEntries = [];
+  const pushRejected = (entry, reason, message) => {
+    if (rejectedEntries.length < MAX_REJECTED_DIAGNOSTIC_ENTRIES) {
+      rejectedEntries.push({
+        entry: sanitizeDiagnosticEntry(entry),
+        reason,
+        message,
+      });
+    }
+  };
 
   for (const rawEntry of rawEntries) {
-    const trimmed = String(rawEntry || "").trim();
-    if (!trimmed || isRemoteOrFlagInput(trimmed) || hasPathTraversal(trimmed)) {
+    if (typeof rawEntry !== "string") {
+      pushRejected("(non-string)", "invalid_entry", "Allowlist entry must be a string path.");
+      continue;
+    }
+    const trimmed = rawEntry.trim();
+    if (!trimmed) {
+      pushRejected("", "empty_path", "Allowlist entry is empty.");
+      continue;
+    }
+    if (isRemoteOrFlagInput(trimmed)) {
+      pushRejected(trimmed, "remote_or_flag", "Remote URLs, CLI flags, UNC paths, and NUL bytes are rejected.");
+      continue;
+    }
+    if (hasPathTraversal(trimmed)) {
+      pushRejected(trimmed, "path_traversal", "Path traversal segments ('..') are rejected.");
+      continue;
+    }
+    if (!isAbsoluteLocalPath(trimmed)) {
+      pushRejected(trimmed, "relative_path", "Relative paths are rejected; specify a canonical absolute directory path.");
       continue;
     }
     const resolved = path.resolve(trimmed);
-    let realPath;
+    let lstat;
     try {
-      realPath = fs.realpathSync(resolved);
-      const stat = fs.statSync(realPath);
-      if (!stat.isDirectory()) continue;
-      if (seen.has(realPath)) continue;
-      seen.add(realPath);
-      out.push({
-        id: directorySessionId(realPath),
-        realPath,
-        name: path.basename(realPath) || realPath,
-        mtimeMs: Math.floor(stat.mtimeMs || 0),
-      });
-    } catch {
+      lstat = fs.lstatSync(resolved);
+    } catch (err) {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        pushRejected(trimmed, "missing_path", "Allowlisted directory does not exist.");
+      } else {
+        pushRejected(trimmed, "unreadable_path", "Unable to inspect allowlisted path.");
+      }
       continue;
     }
+    if (lstat.isSymbolicLink()) {
+      pushRejected(trimmed, "symlink", "Symlinked directories are rejected; specify the canonical absolute directory path.");
+      continue;
+    }
+    if (!lstat.isDirectory()) {
+      pushRejected(trimmed, "not_a_directory", "Allowlisted path must be a directory, not a file.");
+      continue;
+    }
+    let realPath;
+    let stat;
+    try {
+      realPath = fs.realpathSync(resolved);
+      stat = fs.statSync(realPath);
+    } catch {
+      pushRejected(trimmed, "unreadable_path", "Unable to canonicalize allowlisted directory.");
+      continue;
+    }
+    if (!stat.isDirectory()) {
+      pushRejected(trimmed, "not_a_directory", "Allowlisted path must be a directory, not a file.");
+      continue;
+    }
+    if (seen.has(realPath)) continue;
+    seen.add(realPath);
+    directories.push({
+      id: directorySessionId(realPath),
+      realPath,
+      name: path.basename(realPath) || realPath,
+      mtimeMs: Math.floor(stat.mtimeMs || 0),
+    });
   }
 
-  return out;
+  let status = "unconfigured";
+  if (parseError) {
+    status = "invalid";
+  } else if (directories.length > 0) {
+    status = "configured";
+  } else if (rejectedEntries.length > 0) {
+    status = "invalid";
+  }
+
+  return {
+    directories,
+    diagnostic: {
+      status,
+      source,
+      configured_count: directories.length,
+      parse_error: parseError ? redactSecrets(parseError) : null,
+      rejected_entries: rejectedEntries,
+      setup_hint: ALLOWLIST_SETUP_HINT,
+    },
+  };
+}
+
+export function loadAllowlistedDirectories() {
+  return inspectAllowlist().directories;
 }
 
 function resolveTargetDirectory(params) {
@@ -266,15 +413,20 @@ function resolveTargetDirectory(params) {
   if (rawSessionId && (isRemoteOrFlagInput(rawSessionId) || hasPathTraversal(rawSessionId))) {
     throw { code: -32602, message: "Invalid sessionId: remote URLs, flags, and path traversal are rejected" };
   }
-  if (rawCwd && (isRemoteOrFlagInput(rawCwd) || hasPathTraversal(rawCwd))) {
-    throw { code: -32602, message: "Invalid cwd: remote URLs, flags, and path traversal are rejected" };
+  if (rawCwd) {
+    if (isRemoteOrFlagInput(rawCwd) || hasPathTraversal(rawCwd)) {
+      throw { code: -32602, message: "Invalid cwd: remote URLs, flags, and path traversal are rejected" };
+    }
+    if (!isAbsoluteLocalPath(rawCwd)) {
+      throw { code: -32602, message: "Invalid cwd: relative paths are rejected; specify an absolute allowlisted directory" };
+    }
   }
 
   const allowed = loadAllowlistedDirectories();
   if (allowed.length === 0) {
     throw {
       code: -32602,
-      message: "No local directories are allowlisted. Configure REPOMIX_ALLOWED_DIRS or ~/.agenthub/repomix-dirs.json.",
+      message: `No local directories are allowlisted. ${ALLOWLIST_SETUP_HINT}`,
     };
   }
 
@@ -783,8 +935,8 @@ function classifyRepomixProbeSpawnError(err, timeoutMs) {
   return `Repomix CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that Repomix CLI is installed and REPOMIX_BINARY points to a valid executable.`;
 }
 
-function discoverEntries() {
-  return loadAllowlistedDirectories().map((entry) => ({
+function buildDiscoverSessions(directories) {
+  return directories.map((entry) => ({
     id: entry.id,
     cwd: entry.realPath,
     title: `Repomix: ${entry.name}`,
@@ -793,6 +945,18 @@ function discoverEntries() {
     resumable: false,
     status: { type: "idle" },
   }));
+}
+
+export function discoverWithDiagnostics() {
+  const { directories, diagnostic } = inspectAllowlist();
+  return {
+    sessions: buildDiscoverSessions(directories),
+    allowlist: diagnostic,
+  };
+}
+
+function discoverEntries() {
+  return discoverWithDiagnostics().sessions;
 }
 
 export { parsePositiveInt, isContainedOrEqual, resolveTargetDirectory, collectIgnorePatterns, preflightDirectory, formatRepomixSpawnError, classifyRepomixProbeSpawnError, discoverEntries };
