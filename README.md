@@ -43,6 +43,7 @@ AgentHub core natively supports 5 first-party agents (`antigravity`, `codex`, `c
 | `shellcheck` | [ShellCheck Script Linter](plugins/shellcheck) | `tool` | `shellcheck_` | discover, history |
 | `actionlint` | [actionlint Workflow Linter](plugins/actionlint) | `tool` | `actionlint_` | discover, history |
 | `hadolint` | [Hadolint Dockerfile Linter](plugins/hadolint) | `tool` | `hadolint_` | discover, history |
+| `ruff` | [Ruff Python Linter](plugins/ruff) | `tool` | `ruff_` | discover, history |
 
 > **actionlint (`actionlint`)**: Read-only `category: "tool"` plugin targeting upstream [`rhysd/actionlint`](https://github.com/rhysd/actionlint) `v1.7.12` with full (`actionlint_all_*`) and security (`actionlint_security_*`) views over bounded `.github/workflows/*.yml|*.yaml` files, `-shellcheck "" -pyflakes ""` sub-linter isolation, `snippet` omission, and secret redaction. See [plugins/actionlint/README.md](plugins/actionlint/README.md).
 

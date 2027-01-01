@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "ruff",
+  "name": "Ruff",
+  "display_name": "Ruff Python Linter",
+  "version": "1.0.0",
+  "category": "tool",
+  "description": "Read-only Ruff tool plugin providing isolated default lint and flake8-bandit security audit reports for Python projects in allowlisted local directories",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/ruff",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "ruff_",
+  "icon": "icon.svg",
+  "aliases": [
+    "ruff-cli"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "ruff"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": false,
+    "resume": false,
+    "models": false,
+    "history": true,
+    "approvals": false
+  }
+}

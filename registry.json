@@ -1843,6 +1843,74 @@
       ]
     },
     {
+      "id": "ruff",
+      "name": "Ruff",
+      "display_name": "Ruff Python Linter",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only Ruff tool plugin providing isolated default lint and flake8-bandit security audit reports for Python projects in allowlisted local directories",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/ruff",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "ruff_",
+      "icon": "icon.svg",
+      "aliases": [
+        "ruff-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "ruff"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "CHANGELOG.md",
+          "url": "plugins/ruff/CHANGELOG.md",
+          "sha256": "265e6008403b2560f01418ff42006e70ec92f891400fc91bf02e3efee1384a6d",
+          "size": 2032
+        },
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/ruff/adapter.mjs",
+          "sha256": "55fee84e4f8f9a8e878282840921833fe74234b59a482d4d2946ab41c606f27e",
+          "size": 11945
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/ruff/icon.svg",
+          "sha256": "00ae8470f7a050c382e2c33d91947c63a99cffbb6d800462cdcab0243ffb7a6c",
+          "size": 438
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/ruff/plugin.json",
+          "sha256": "cdef6731e40465ee76fe0606df54ae06540033b22134b3cac7878f3bb7cfbc26",
+          "size": 880
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/ruff/support.mjs",
+          "sha256": "5b58c84194b03b28f0b14df0196a8252adeada4654ad995c84ef46f3f49be4c7",
+          "size": 28890
+        }
+      ]
+    },
+    {
       "id": "scc",
       "name": "SCC",
       "display_name": "SCC Code Metrics",
