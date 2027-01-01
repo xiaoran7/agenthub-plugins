@@ -1595,6 +1595,68 @@
       ]
     },
     {
+      "id": "oxlint",
+      "name": "Oxlint",
+      "display_name": "Oxlint JS/TS Linter",
+      "version": "1.0.0",
+      "category": "tool",
+      "description": "Read-only Oxlint tool plugin providing baseline correctness and strict suspicious/performance static analysis reports for JavaScript and TypeScript files in allowlisted local directories",
+      "author": "Tanner",
+      "license": "MIT",
+      "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/oxlint",
+      "min_runner_version": "2.8.0",
+      "session_prefix": "oxlint_",
+      "icon": "icon.svg",
+      "aliases": [
+        "oxlint-cli"
+      ],
+      "capabilities": {
+        "discover": true,
+        "launch": false,
+        "resume": false,
+        "models": false,
+        "history": true,
+        "approvals": false
+      },
+      "runtime": {
+        "protocol": "acp",
+        "command": "node",
+        "args": [
+          "adapter.mjs"
+        ],
+        "binary_hints": [
+          "oxlint"
+        ],
+        "env": {}
+      },
+      "files": [
+        {
+          "path": "adapter.mjs",
+          "url": "plugins/oxlint/adapter.mjs",
+          "sha256": "02bd0533985c94e78ceae8e387cf5b3d830bac8385166182abe971854a86b037",
+          "size": 12676
+        },
+        {
+          "path": "icon.svg",
+          "url": "plugins/oxlint/icon.svg",
+          "sha256": "27568316a690b383ac3388469e54c998dbf29cbb52e6d965419d06ef221bb1b2",
+          "size": 404
+        },
+        {
+          "path": "plugin.json",
+          "url": "plugins/oxlint/plugin.json",
+          "sha256": "eb07222985f12008c99ce2ba07b16041084555e8abe73b19bfdd6608292a1f26",
+          "size": 927
+        },
+        {
+          "path": "support.mjs",
+          "url": "plugins/oxlint/support.mjs",
+          "sha256": "a1a6fad75f1041e46c6f91d94c0e75c8d20057bb9710890dc54a93f08a2a8c10",
+          "size": 33602
+        }
+      ]
+    },
+    {
       "id": "pi_coding_agent",
       "name": "Pi",
       "display_name": "Pi Coding Agent",

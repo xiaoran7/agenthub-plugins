@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "oxlint",
+  "name": "Oxlint",
+  "display_name": "Oxlint JS/TS Linter",
+  "version": "1.0.0",
+  "category": "tool",
+  "description": "Read-only Oxlint tool plugin providing baseline correctness and strict suspicious/performance static analysis reports for JavaScript and TypeScript files in allowlisted local directories",
+  "author": "Tanner",
+  "license": "MIT",
+  "homepage": "https://github.com/xiaoran7/agenthub-plugins/tree/main/plugins/oxlint",
+  "min_runner_version": "2.8.0",
+  "session_prefix": "oxlint_",
+  "icon": "icon.svg",
+  "aliases": [
+    "oxlint-cli"
+  ],
+  "runtime": {
+    "protocol": "acp",
+    "command": "node",
+    "args": [
+      "adapter.mjs"
+    ],
+    "binary_hints": [
+      "oxlint"
+    ],
+    "env": {}
+  },
+  "capabilities": {
+    "discover": true,
+    "launch": false,
+    "resume": false,
+    "models": false,
+    "history": true,
+    "approvals": false
+  }
+}
