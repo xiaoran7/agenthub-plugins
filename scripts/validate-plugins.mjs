@@ -10870,6 +10870,7 @@ setInterval(() => {}, 60_000);
   await (await import("./validate-shellcheck.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-actionlint.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
   await (await import("./validate-hadolint.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
+  await (await import("./validate-ruff.mjs")).default({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter });
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
