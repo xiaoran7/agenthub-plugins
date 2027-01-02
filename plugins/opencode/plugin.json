@@ -3,7 +3,7 @@
   "id": "opencode",
   "name": "OpenCode",
   "display_name": "OpenCode",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "agent",
   "description": "OpenCode 原生 ACP 适配插件，支持 opencode acp 会话发现、历史回放、模型列表与双向权限审批",
   "author": "Tanner",
