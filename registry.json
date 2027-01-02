@@ -1479,7 +1479,7 @@
       "id": "opencode",
       "name": "OpenCode",
       "display_name": "OpenCode",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "agent",
       "description": "OpenCode 原生 ACP 适配插件，支持 opencode acp 会话发现、历史回放、模型列表与双向权限审批",
       "author": "Tanner",
@@ -1514,8 +1514,8 @@
         {
           "path": "adapter.mjs",
           "url": "plugins/opencode/adapter.mjs",
-          "sha256": "33f90192e8572744fec483fce43aa61678acdce871c657018c439e40f3259626",
-          "size": 36783
+          "sha256": "66e03aa03430997d93642061be70cb92b5f92616f8b24e5cd2d0c7f7d4189cf7",
+          "size": 41047
         },
         {
           "path": "icon.svg",
@@ -1526,7 +1526,7 @@
         {
           "path": "plugin.json",
           "url": "plugins/opencode/plugin.json",
-          "sha256": "a7e57045baa12c0afa94f3bf69b5ec11f059e37c41dbc2bc41f2df7b1fdbc49b",
+          "sha256": "c285b48d7fe831b8216005f81a008c67bdb7eed547d33f4c9b7e8acda004baa4",
           "size": 857
         }
       ]

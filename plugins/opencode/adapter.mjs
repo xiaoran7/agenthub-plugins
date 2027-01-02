@@ -6,12 +6,13 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agenthub-opencode-acp";
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 const SESSION_PREFIX = "opencode_";
 const DEFAULT_METADATA_TIMEOUT_MS = 4500;
 const DEFAULT_PROBE_TIMEOUT_MS = 2500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const DEFAULT_SHUTDOWN_GRACE_MS = 500;
 const STDERR_CAPTURE_LIMIT = 4096;
 
 function resolveTimeoutMs(envName, fallbackMs) {
@@ -65,9 +66,9 @@ function parseNpmCmdTarget(cmdPath) {
   try {
     const content = fs.readFileSync(cmdPath, "utf8").slice(0, 8192);
     const patterns = [
-      /"%(?:dp0|~dp0)%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
+      /"%(?:dp0%|~dp0)[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
       /"%_basedir%[\\/]?([^"\r\n]+\.(?:mjs|cjs|js))"/i,
-      /%(?:dp0|~dp0)%[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
+      /%(?:dp0%|~dp0)[\\/]?([^\s"\r\n]+\.(?:mjs|cjs|js))/i,
     ];
     for (const re of patterns) {
       const match = re.exec(content);
@@ -113,9 +114,15 @@ export function resolveSpawnSpec(bin, args = [], platform = process.platform) {
   };
 }
 
-function isRegularFile(filePath) {
+function isExecutableFile(filePath) {
   try {
-    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      return false;
+    }
+    if (process.platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
@@ -158,14 +165,14 @@ function inspectOpencodeBinary() {
     path.join(home, "AppData", "Roaming", "npm", "opencode.cmd"),
   ];
   for (const c of candidates) {
-    if (isRegularFile(c)) return { binary: c, error: null };
+    if (isExecutableFile(c)) return { binary: c, error: null };
   }
   const pathEnv = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv) {
     for (const ext of exts) {
       const full = path.join(dir, `opencode${ext}`);
-      if (isRegularFile(full)) return { binary: full, error: null };
+      if (isExecutableFile(full)) return { binary: full, error: null };
     }
   }
   return {
@@ -265,6 +272,24 @@ function classifyOpencodeProbeSpawnError(err, timeoutMs) {
   return `OpenCode CLI version probe failed (spawn error${code ? `: ${code}` : ""}). Verify that OpenCode CLI is installed and OPENCODE_BINARY points to a valid executable.`;
 }
 
+function extractOpencodeVersion(stdout) {
+  const lines = String(stdout || "").split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const prefixedMatch =
+      /^(opencode\s+v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/i.exec(line);
+    if (prefixedMatch) {
+      return prefixedMatch[1].replace(/\s+/g, " ").slice(0, 80);
+    }
+    const bareMatch = /^(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(line);
+    if (bareMatch) {
+      return bareMatch[1].slice(0, 80);
+    }
+  }
+  return null;
+}
+
 function probeOpencodeBinary(bin) {
   const probeTimeoutMs = resolveTimeoutMs("OPENCODE_PROBE_TIMEOUT_MS", DEFAULT_PROBE_TIMEOUT_MS);
   let probeSpec;
@@ -313,11 +338,10 @@ function probeOpencodeBinary(bin) {
       error: `OpenCode CLI version probe exited with code ${out.status ?? "unknown"} (${category}). ${hint}`,
     };
   }
-  const firstLine = (out.stdout || "").trim().split(/\r?\n/)[0] || "";
   return {
     available: true,
     binary_path: bin,
-    version: firstLine.slice(0, 80) || null,
+    version: extractOpencodeVersion(out.stdout),
     error: null,
   };
 }
@@ -571,15 +595,100 @@ function cacheConfigOptions(res) {
   }
 }
 
+function isChildRunning(targetProc) {
+  return Boolean(targetProc && targetProc.exitCode === null && targetProc.signalCode === null);
+}
+
+function forceKillChild(targetProc) {
+  if (!isChildRunning(targetProc)) return;
+  try {
+    if (process.platform === "win32" && targetProc.pid) {
+      const result = spawnSync("taskkill", ["/PID", String(targetProc.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 2000,
+      });
+      if (result.status === 0) return;
+    }
+    targetProc.kill("SIGKILL");
+  } catch {
+    // ignore
+  }
+}
+
+function terminateChild(
+  targetProc,
+  {
+    graceMs = resolveTimeoutMs("OPENCODE_SHUTDOWN_GRACE_MS", DEFAULT_SHUTDOWN_GRACE_MS),
+    keepAlive = false,
+  } = {},
+) {
+  if (!isChildRunning(targetProc)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    let killTimer = null;
+    let postKillTimer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (postKillTimer) {
+        clearTimeout(postKillTimer);
+        postKillTimer = null;
+      }
+      targetProc.removeListener("exit", finish);
+      targetProc.removeListener("close", finish);
+      resolve();
+    };
+    targetProc.once("exit", finish);
+    targetProc.once("close", finish);
+    try {
+      targetProc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    if (!isChildRunning(targetProc)) {
+      finish();
+      return;
+    }
+    const delay = Math.max(0, Number.isFinite(graceMs) ? Math.floor(graceMs) : DEFAULT_SHUTDOWN_GRACE_MS);
+    if (delay === 0) {
+      forceKillChild(targetProc);
+      postKillTimer = setTimeout(finish, 100);
+      if (!keepAlive) postKillTimer.unref?.();
+      return;
+    }
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      forceKillChild(targetProc);
+      postKillTimer = setTimeout(finish, 200);
+      if (!keepAlive) postKillTimer.unref?.();
+    }, delay);
+    if (!keepAlive) killTimer.unref?.();
+  });
+}
+
 function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {}) {
   let proc = null;
   let initialized = false;
   let initPromise = null;
   let nextId = 1;
   const pending = new Map();
+  const activeProcs = new Set();
 
   function isAlive() {
-    return Boolean(proc && !proc.killed && proc.exitCode === null && proc.signalCode === null);
+    return Boolean(
+      proc &&
+        !proc.killed &&
+        proc.exitCode === null &&
+        proc.signalCode === null &&
+        proc.stdin &&
+        !proc.stdin.destroyed &&
+        proc.stdin.writable,
+    );
   }
 
   function failPendingForChild(targetProc, err) {
@@ -615,6 +724,10 @@ function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {})
     initPromise = null;
 
     const currentProc = proc;
+    activeProcs.add(currentProc);
+    const removeProc = () => activeProcs.delete(currentProc);
+    currentProc.once("exit", removeProc);
+    currentProc.once("close", removeProc);
     const stderrCollector = createStderrCollector();
     if (currentProc.stderr) {
       currentProc.stderr.on("data", (chunk) => stderrCollector.append(chunk));
@@ -627,6 +740,7 @@ function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {})
 
     const rl = readline.createInterface({ input: currentProc.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
+      if (proc !== currentProc) return;
       const trimmed = line.trim();
       if (!trimmed.startsWith("{")) return;
       let msg;
@@ -703,30 +817,28 @@ function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {})
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!pending.delete(String(id))) return;
-        if (method === "session/prompt" && params?.sessionId && !p.killed) {
-          try {
-            p.stdin.write(
-              JSON.stringify({
-                jsonrpc: "2.0",
-                method: "session/cancel",
-                params: { sessionId: params.sessionId },
-              }) + "\n",
-            );
-          } catch {
-            // ignore
-          }
-        } else if (!initialized && proc === p && !p.killed) {
-          try {
-            p.kill("SIGTERM");
-          } catch {
-            // ignore
-          }
-        }
-        reject(
-          new Error(
-            `OpenCode CLI request '${method}' timed out after ${formatDuration(effectiveTimeoutMs)}. Run 'opencode' in a terminal to verify your installation or authentication.`,
-          ),
+        const timeoutErr = new Error(
+          `OpenCode CLI request '${method}' timed out after ${formatDuration(effectiveTimeoutMs)}. Run 'opencode' in a terminal to verify your installation or authentication.`,
         );
+        if (method === "session/prompt") {
+          if (params?.sessionId && !p.killed) {
+            try {
+              p.stdin.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "session/cancel",
+                  params: { sessionId: params.sessionId },
+                }) + "\n",
+              );
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          failPendingForChild(p, timeoutErr);
+          void terminateChild(p);
+        }
+        reject(timeoutErr);
       }, effectiveTimeoutMs);
       if (typeof timer.unref === "function") timer.unref();
       pending.set(String(id), { resolve, reject, timer, proc: p });
@@ -772,20 +884,29 @@ function createAcpClient({ onSessionUpdate, onPermissionRequest, onReset } = {})
 
   function writeMessage(msg) {
     if (isAlive()) {
-      proc.stdin.write(JSON.stringify(msg) + "\n");
-      return true;
+      try {
+        proc.stdin.write(JSON.stringify(msg) + "\n");
+        return true;
+      } catch {
+        return false;
+      }
     }
     return false;
   }
 
-  function kill() {
-    if (proc && !proc.killed) {
-      try {
-        proc.kill();
-      } catch {
-        // ignore
-      }
+  function kill(options = {}) {
+    const targets = new Set(activeProcs);
+    if (proc) {
+      targets.add(proc);
+      if (onReset) onReset();
+      proc = null;
+      initialized = false;
+      initPromise = null;
     }
+    if (targets.size === 0) return Promise.resolve();
+    return Promise.all(Array.from(targets, (target) => terminateChild(target, options))).then(
+      () => undefined,
+    );
   }
 
   return { isAlive, ensureInit, request, writeMessage, kill };
@@ -802,12 +923,14 @@ const mainClient = createAcpClient({
   },
   onPermissionRequest(msg) {
     const hostReqId = `opencodeperm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const nativeSessionId = msg.params?.sessionId ? toNativeId(String(msg.params.sessionId)) : "";
     hostPermissions.set(hostReqId, {
       childReqId: msg.id,
+      sessionId: nativeSessionId,
       options: Array.isArray(msg.params?.options) ? msg.params.options : [],
     });
     if (msg.params?.sessionId) {
-      msg.params.sessionId = toPrefixedId(String(msg.params.sessionId));
+      msg.params.sessionId = toPrefixedId(nativeSessionId);
     }
     writeOut({ ...msg, id: hostReqId });
   },
@@ -962,6 +1085,15 @@ function forwardCancel(params = {}) {
           hasDispatched = true;
         }
       }
+    }
+    for (const [hostReqId, entry] of hostPermissions.entries()) {
+      if (entry.sessionId !== nativeId) continue;
+      hostPermissions.delete(hostReqId);
+      mainClient.writeMessage({
+        jsonrpc: "2.0",
+        id: entry.childReqId,
+        result: { outcome: { outcome: "cancelled" } },
+      });
     }
   }
   if (mainClient.isAlive() && (hasDispatched || !cancelledUndispatched)) {
@@ -1147,9 +1279,25 @@ if (isMain) {
     }
   });
 
+  let shuttingDown = false;
+  const shutdown = (exitCode = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void Promise.all([
+      mainClient.kill({ keepAlive: true }),
+      historyClient.kill({ keepAlive: true }),
+    ]).finally(() => {
+      process.exit(exitCode);
+    });
+  };
+
   rl.on("close", () => {
-    mainClient.kill();
-    historyClient.kill();
-    process.exit(0);
+    shutdown(0);
+  });
+  process.on("SIGTERM", () => {
+    shutdown(0);
+  });
+  process.on("SIGINT", () => {
+    shutdown(0);
   });
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { startAdapterSession } from "./adapter-rpc-client.mjs";
 
 export default async function validate({ rootDir, registry, tmpHome, callAdapterRaw, callAdapter }) {
@@ -917,6 +918,289 @@ rl.on("line", (line) => {
       fs.readFileSync(promptTimeoutCancelLog, "utf8").trim().split(/\r?\n/).includes("ses_new_1"),
     "session/prompt timeout must send session/cancel with native sessionId to child",
   );
+
+  // 3b-vi. Hardening regressions: PATH 0644 shadowing, noisy stdout version filtering,
+  // Windows %~dp0 shim parsing, SIGTERM-ignoring child reaping, post-init control timeout
+  // recovery, and session/cancel pending permission decline.
+  const ocHardeningDir = path.join(tmpHome, "opencode-hardening-fixtures");
+  fs.mkdirSync(ocHardeningDir, { recursive: true });
+
+  const waitForPidGone = async (pid, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if (err && err.code === "ESRCH") return;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error(`Expected child PID ${pid} to be reaped within ${timeoutMs}ms`);
+  };
+
+  // (1) POSIX PATH discovery skips 0644 non-executable files and finds later executable
+  if (process.platform !== "win32") {
+    const emptyHome = path.join(ocHardeningDir, "empty-home");
+    const pathDir1 = path.join(ocHardeningDir, "path-nonexec");
+    const pathDir2 = path.join(ocHardeningDir, "path-exec");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    fs.mkdirSync(pathDir1, { recursive: true });
+    fs.mkdirSync(pathDir2, { recursive: true });
+
+    const shadowedBin = path.join(pathDir1, "opencode");
+    fs.writeFileSync(shadowedBin, "#!/bin/sh\necho opencode 0.0.0\n");
+    fs.chmodSync(shadowedBin, 0o644);
+
+    const validPathBin = path.join(pathDir2, "opencode");
+    fs.writeFileSync(validPathBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeOcScript}" "$@"\n`);
+    fs.chmodSync(validPathBin, 0o755);
+
+    const [ocPathProbe] = await callAdapter(
+      ocPluginDir,
+      {
+        HOME: emptyHome,
+        USERPROFILE: emptyHome,
+        OPENCODE_BINARY: "",
+        PATH: `${pathDir1}${path.delimiter}${pathDir2}`,
+      },
+      [["agenthub/probe", {}]],
+    );
+    assert.equal(ocPathProbe.available, true, "PATH discovery must skip 0644 file and find later executable");
+    assert.equal(ocPathProbe.binary_path, validPathBin);
+    assert.equal(ocPathProbe.version, "opencode 2.6.7");
+    assert.equal(ocPathProbe.error, null);
+  }
+
+  // (2) Semver extraction in probeOpencodeBinary filters noisy banners and secrets
+  const noisyCanary1 = "OPENCODE_NOISY_BANNER_CANARY_1";
+  const noisyCanary2 = "OPENCODE_NOISY_BANNER_CANARY_2";
+  const noisyWithVersionBin = makeRunnableFixture(
+    "noisy-with-version",
+    `process.stdout.write("WARNING: token=${noisyCanary1}\\nChecking updates...\\nopencode 2.6.7\\n");\nprocess.exit(0);\n`,
+  );
+  const bareSemverBin = makeRunnableFixture(
+    "bare-semver",
+    `process.stdout.write("2.6.7\\n");\nprocess.exit(0);\n`,
+  );
+  const noiseOnlyBin = makeRunnableFixture(
+    "noise-only",
+    `process.stdout.write("Welcome to OpenCode! secret=${noisyCanary2}\\n");\nprocess.exit(0);\n`,
+  );
+
+  const [ocNoisyVerProbe] = await callAdapter(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: noisyWithVersionBin },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocNoisyVerProbe.available, true);
+  assert.equal(ocNoisyVerProbe.version, "opencode 2.6.7");
+  assert.ok(!JSON.stringify(ocNoisyVerProbe).includes(noisyCanary1));
+
+  const [ocBareVerProbe] = await callAdapter(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: bareSemverBin },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocBareVerProbe.available, true);
+  assert.equal(ocBareVerProbe.version, "2.6.7");
+
+  const [ocNoiseOnlyProbe] = await callAdapter(
+    ocPluginDir,
+    { HOME: tmpHome, USERPROFILE: tmpHome, OPENCODE_BINARY: noiseOnlyBin },
+    [["agenthub/probe", {}]],
+  );
+  assert.equal(ocNoiseOnlyProbe.available, true);
+  assert.equal(ocNoiseOnlyProbe.version, null, "noise-only stdout must produce version=null");
+  assert.ok(!JSON.stringify(ocNoiseOnlyProbe).includes(noisyCanary2));
+
+  // (3) Windows %~dp0 and %dp0% .cmd shim parsing resolves directly to node without shell: true
+  const { resolveSpawnSpec } = await import(pathToFileURL(path.join(ocPluginDir, "adapter.mjs")).href);
+  const shimDir = path.join(ocHardeningDir, "win-shim");
+  const shimTargetDir = path.join(shimDir, "node_modules", "opencode", "bin");
+  fs.mkdirSync(shimTargetDir, { recursive: true });
+  const shimTargetJs = path.join(shimTargetDir, "opencode.mjs");
+  fs.writeFileSync(shimTargetJs, "console.log('opencode 2.6.7');\n");
+
+  const tildeShimPath = path.join(shimDir, "opencode-tilde.cmd");
+  fs.writeFileSync(
+    tildeShimPath,
+    `@ECHO off\r\n"%~dp0\\node_modules\\opencode\\bin\\opencode.mjs" %*\r\n`,
+  );
+  const tildeSpec = resolveSpawnSpec(tildeShimPath, ["acp"], "win32");
+  assert.equal(tildeSpec.command, process.execPath);
+  assert.deepEqual(tildeSpec.args, [shimTargetJs, "acp"]);
+  assert.equal(Boolean(tildeSpec.options?.shell), false, "%~dp0 .cmd shim must not fall back to shell: true");
+
+  const dp0ShimPath = path.join(shimDir, "opencode-dp0.cmd");
+  fs.writeFileSync(
+    dp0ShimPath,
+    `@ECHO off\r\n"%dp0%\\node_modules\\opencode\\bin\\opencode.mjs" %*\r\n`,
+  );
+  const dp0Spec = resolveSpawnSpec(dp0ShimPath, ["acp"], "win32");
+  assert.equal(dp0Spec.command, process.execPath);
+  assert.deepEqual(dp0Spec.args, [shimTargetJs, "acp"]);
+  assert.equal(Boolean(dp0Spec.options?.shell), false, "%dp0% .cmd shim must not fall back to shell: true");
+
+  // (4) stdin EOF reaping of SIGTERM-ignoring child processes via SIGKILL escalation
+  if (process.platform !== "win32") {
+    const reapPidFile = path.join(ocHardeningDir, "reap-child.pid");
+    const sigtermIgnoreBin = makeRunnableFixture(
+      "sigterm-ignore",
+      `import fs from "node:fs";
+import readline from "node:readline";
+process.on("SIGTERM", () => {});
+fs.writeFileSync(process.env.FAKE_OPENCODE_PID_FILE, String(process.pid));
+setInterval(() => {}, 60_000);
+const write = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "opencode", version: "2.6.7" } } });
+  } else if (msg.method === "session/new") {
+    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "ses_reap_1" } });
+  }
+});
+`,
+    );
+    const reapSession = startAdapterSession(ocPluginDir, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      OPENCODE_BINARY: sigtermIgnoreBin,
+      OPENCODE_SHUTDOWN_GRACE_MS: "120",
+      FAKE_OPENCODE_PID_FILE: reapPidFile,
+    });
+    try {
+      await reapSession.rpc("initialize", { protocolVersion: "1.0" });
+      const reapNew = await reapSession.rpc("session/new", { cwd: tmpHome });
+      assert.equal(reapNew.sessionId, "opencode_ses_reap_1");
+      const childPid = Number(fs.readFileSync(reapPidFile, "utf8").trim());
+      assert.ok(Number.isInteger(childPid) && childPid > 0, "expected valid child PID");
+      process.kill(childPid, 0);
+      const exitCode = await reapSession.closeGracefully(4000);
+      assert.equal(exitCode, 0, "adapter must exit cleanly after reaping SIGTERM-ignoring child");
+      await waitForPidGone(childPid, 3000);
+    } finally {
+      reapSession.close();
+    }
+  }
+
+  // (5) Post-init control RPC timeout recovery kills wedged child and respawns cleanly
+  const wedgeCountFile = path.join(ocHardeningDir, "wedge-count.txt");
+  const wedgePidFile = path.join(ocHardeningDir, "wedge-first.pid");
+  const postInitHangOnceBin = makeRunnableFixture(
+    "post-init-hang-once",
+    `import fs from "node:fs";
+import readline from "node:readline";
+const countFile = process.env.FAKE_OPENCODE_COUNT_FILE;
+const prev = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8").trim() || "0") : 0;
+const spawnNum = prev + 1;
+fs.writeFileSync(countFile, String(spawnNum));
+if (spawnNum === 1) {
+  process.on("SIGTERM", () => {});
+  fs.writeFileSync(process.env.FAKE_OPENCODE_WEDGE_PID_FILE, String(process.pid));
+  setInterval(() => {}, 60_000);
+}
+const write = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t.startsWith("{")) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "opencode", version: "2.6.7" } } });
+  } else if (msg.method === "session/new") {
+    if (spawnNum === 1) return;
+    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "ses_recovered_1" } });
+  }
+});
+`,
+  );
+  const recoverySession = startAdapterSession(ocPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    OPENCODE_BINARY: postInitHangOnceBin,
+    OPENCODE_REQUEST_TIMEOUT_MS: "150",
+    OPENCODE_SHUTDOWN_GRACE_MS: "120",
+    FAKE_OPENCODE_COUNT_FILE: wedgeCountFile,
+    FAKE_OPENCODE_WEDGE_PID_FILE: wedgePidFile,
+  });
+  try {
+    await recoverySession.rpc("initialize", { protocolVersion: "1.0" });
+    const firstNewRaw = await recoverySession.rpcRaw("session/new", { cwd: tmpHome });
+    assert.equal(firstNewRaw.error?.code, -32000);
+    assert.match(firstNewRaw.error?.message || "", /timed out/i);
+    assert.match(firstNewRaw.error?.message || "", /session\/new/i);
+
+    const recoveredNew = await recoverySession.rpc("session/new", { cwd: tmpHome });
+    assert.equal(
+      recoveredNew.sessionId,
+      "opencode_ses_recovered_1",
+      "subsequent session/new after post-init control timeout must respawn fresh child",
+    );
+    if (process.platform !== "win32") {
+      const wedgedPid = Number(fs.readFileSync(wedgePidFile, "utf8").trim());
+      await waitForPidGone(wedgedPid, 3000);
+    }
+  } finally {
+    await recoverySession.closeGracefully(4000);
+  }
+
+  // (6) session/cancel declines and removes matching pending permissions without affecting other sessions
+  const permCancelSession = startAdapterSession(ocPluginDir, {
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    OPENCODE_BINARY: fakeOcBin,
+  });
+  try {
+    await permCancelSession.rpc("initialize", { protocolVersion: "1.0" });
+    const sessA = await permCancelSession.rpc("session/new", { cwd: tmpHome });
+    const sessB = await permCancelSession.rpc("session/new", { cwd: tmpHome });
+    assert.equal(sessA.sessionId, "opencode_ses_new_1");
+    assert.equal(sessB.sessionId, "opencode_ses_new_2");
+
+    let promptASettled = false;
+    const promptAPromise = permCancelSession
+      .rpc("session/prompt", {
+        sessionId: sessA.sessionId,
+        prompt: [{ type: "text", text: "approve:once" }],
+      })
+      .then((res) => {
+        promptASettled = true;
+        return res;
+      });
+
+    const permReqA = await permCancelSession.waitForRequest(
+      (m) => m.method === "session/request_permission" && m.params?.sessionId === sessA.sessionId,
+      3000,
+    );
+
+    // Cancelling unrelated session B must not decline session A's pending permission
+    await permCancelSession.rpc("session/cancel", { sessionId: sessB.sessionId });
+    await permCancelSession.rpc("initialize", { protocolVersion: "1.0" });
+    assert.equal(promptASettled, false, "cancelling session B must not decline session A's pending permission");
+
+    // Cancelling session A must decline session A's pending permission so prompt resolves cleanly
+    await permCancelSession.rpc("session/cancel", { sessionId: sessA.sessionId });
+    const promptARes = await promptAPromise;
+    assert.equal(
+      promptARes.permissionOption,
+      "cancelled",
+      "session/cancel must decline pending permission for cancelled session",
+    );
+
+    // Late host reply to the already-declined permission ID must be ignored safely
+    permCancelSession.respond(permReqA.id, { outcome: { outcome: "selected", optionId: "once" } });
+    const followupRes = await permCancelSession.rpc("session/prompt", {
+      sessionId: sessA.sessionId,
+      prompt: [{ type: "text", text: "echo:after-cancel-decline" }],
+    });
+    assert.equal(followupRes.stopReason, "end_turn");
+  } finally {
+    await permCancelSession.closeGracefully(4000);
+  }
 
   console.log("PASS: opencode ACP plugin fake-CLI fixture test");
   }
